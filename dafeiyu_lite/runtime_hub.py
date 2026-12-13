@@ -42,6 +42,7 @@ class TurnMetric:
     sticker: str
     ok: bool
     note: str = ""
+    memory_op: str = ""
 
 
 class RuntimeHub:
@@ -754,8 +755,17 @@ class RuntimeHub:
                         content=res.reply or f"[表情包:{chosen_alias}]",
                         sticker=chosen_alias,
                     )
+                    memory_op_label = ""
+                    memory_saved = False
                     if allow_memory:
-                        self.store.apply_memory_op(scope_key, res.memory_op)
+                        mem_id = self.store.apply_memory_op(scope_key, res.memory_op)
+                        if mem_id is not None:
+                            memory_saved = True
+                            act = (res.memory_op or {}).get("action", "")
+                            memory_op_label = "更新记忆" if act == "update" else "新增记忆"
+                else:
+                    memory_op_label = ""
+                    memory_saved = False
 
                 metric_note = f"已路由({primary_model} -> {res.model_name}: {routed_reason})"[:240] if routed_reason else ""
                 self.metrics.append(
@@ -769,6 +779,7 @@ class RuntimeHub:
                         sticker=chosen_alias,
                         ok=True,
                         note=metric_note,
+                        memory_op=memory_op_label,
                     )
                 )
                 return {
@@ -776,6 +787,7 @@ class RuntimeHub:
                     "sticker": chosen_alias,
                     "sticker_file": chosen_file,
                     "memory_op": res.memory_op,
+                    "memory_saved": memory_saved,
                     "latency_ms": round(res.latency_ms, 1),
                     "backend": res.backend_name,
                     "model": res.model_name,
@@ -833,6 +845,7 @@ class RuntimeHub:
                     "sticker": m.sticker,
                     "ok": m.ok,
                     "note": m.note,
+                    "memory_op": m.memory_op,
                 }
                 for m in reversed(self.metrics)
             ],

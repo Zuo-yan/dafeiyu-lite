@@ -495,6 +495,7 @@ class LiteStore:
             return None
         ts = time.time() if now is None else float(now)
         toks = _tokenize_zh(text)
+        tok_set = set(toks.split())
         with closing(self._connect()) as db, db:
             dup = db.execute(
                 "SELECT id FROM memories WHERE scope_key = ? AND status = 'active' AND content = ?",
@@ -502,6 +503,27 @@ class LiteStore:
             ).fetchone()
             if dup:
                 return None
+            # 近重复词元检测：防止自主学习反复写入高度雷同的记忆
+            if len(text) >= 6 and tok_set:
+                existing_rows = db.execute(
+                    "SELECT content, tokens FROM memories WHERE scope_key = ? AND status = 'active' ORDER BY id DESC LIMIT 120",
+                    (scope_key,),
+                ).fetchall()
+                for row in existing_rows:
+                    existing_text = str(row["content"] or "").strip()
+                    if len(existing_text) < 6:
+                        continue
+                    if (len(text) >= 8 and len(existing_text) >= 8) and (
+                        text in existing_text or existing_text in text
+                    ):
+                        return None
+                    other_toks_str = str(row["tokens"] or "") or _tokenize_zh(existing_text)
+                    other_set = set(other_toks_str.split())
+                    if not other_set:
+                        continue
+                    union_len = len(tok_set | other_set)
+                    if union_len and (len(tok_set & other_set) / union_len) >= 0.78:
+                        return None
             cur = db.execute(
                 """
                 INSERT INTO memories (
@@ -610,13 +632,13 @@ class LiteStore:
                 except sqlite3.OperationalError:
                     pass
 
-            # 2) 保底携带最新 2 条本作用域新学记忆（避免刚教的新梗或约定在短问句中漏召回）
+            # 2) 保底携带最新 3 条本作用域新学或手动新增记忆（避免刚教的新梗或约定在短问句中漏召回）
             learned_rows = db.execute(
                 """
                 SELECT * FROM memories
-                WHERE scope_key = ? AND status = 'active' AND source = 'learned'
-                ORDER BY id DESC
-                LIMIT 2
+                WHERE scope_key = ? AND status = 'active' AND source IN ('learned', 'manual')
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 3
                 """,
                 (scope_key,),
             ).fetchall()
@@ -645,13 +667,37 @@ class LiteStore:
 
         return [records_by_id[mid] for mid in picked_ids[:limit]]
 
-    def list_memories(self, scope_key: str, *, status: str = "active") -> list[MemoryRecord]:
+    def list_memories(self, scope_key: str, *, status: str = "active", source: str = "") -> list[MemoryRecord]:
+        """按最近更新倒序列出指定作用域的记忆，支持按来源筛选。"""
+        clean_source = source.strip()
+        with closing(self._connect()) as db:
+            if clean_source:
+                rows = db.execute(
+                    "SELECT * FROM memories WHERE scope_key = ? AND status = ? AND source = ? ORDER BY updated_at DESC, id DESC",
+                    (scope_key, status, clean_source),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM memories WHERE scope_key = ? AND status = ? ORDER BY updated_at DESC, id DESC",
+                    (scope_key, status),
+                ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def count_memories_by_source(self, scope_key: str, *, status: str = "active") -> dict[str, int]:
+        """统计指定作用域各来源活跃记忆条数。"""
+        counts = {"all": 0, "learned": 0, "manual": 0, "legacy": 0}
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT * FROM memories WHERE scope_key = ? AND status = ? ORDER BY id ASC",
+                "SELECT source, COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = ? GROUP BY source",
                 (scope_key, status),
             ).fetchall()
-        return [self._row_to_memory(r) for r in rows]
+        for r in rows:
+            cnt = int(r["cnt"])
+            counts["all"] += cnt
+            src = str(r["source"] or "")
+            if src in counts:
+                counts[src] += cnt
+        return counts
 
     def archive_memory(self, scope_key: str, memory_id: int) -> bool:
         """将记忆标记为 archived 并移出检索索引。"""
@@ -671,21 +717,55 @@ class LiteStore:
             return int(cur.rowcount)
 
     def list_scopes(self) -> list[dict]:
-        """汇总所有已出现会话作用域的记忆数与轮次数。"""
+        """汇总所有已出现会话作用域的记忆数（含新学数）与轮次数，按最近活跃倒序排列。"""
         with closing(self._connect()) as db:
             mem_rows = db.execute(
-                "SELECT scope_key, COUNT(*) AS cnt FROM memories WHERE status = 'active' GROUP BY scope_key"
+                """
+                SELECT scope_key,
+                       COUNT(*) AS cnt,
+                       SUM(CASE WHEN source = 'learned' THEN 1 ELSE 0 END) AS learned_cnt,
+                       MAX(updated_at) AS latest_at
+                FROM memories
+                WHERE status = 'active'
+                GROUP BY scope_key
+                """
             ).fetchall()
             turn_rows = db.execute(
-                "SELECT scope_key, COUNT(*) AS cnt FROM turns GROUP BY scope_key"
+                """
+                SELECT scope_key,
+                       COUNT(*) AS cnt,
+                       MAX(created_at) AS latest_at
+                FROM turns
+                GROUP BY scope_key
+                """
             ).fetchall()
         merged: dict[str, dict] = {}
         for r in mem_rows:
-            merged[r["scope_key"]] = {"scope_key": r["scope_key"], "memories": int(r["cnt"]), "turns": 0}
+            merged[r["scope_key"]] = {
+                "scope_key": r["scope_key"],
+                "memories": int(r["cnt"]),
+                "learned_memories": int(r["learned_cnt"] or 0),
+                "turns": 0,
+                "latest_at": float(r["latest_at"] or 0.0),
+            }
         for r in turn_rows:
-            entry = merged.setdefault(r["scope_key"], {"scope_key": r["scope_key"], "memories": 0, "turns": 0})
+            entry = merged.setdefault(
+                r["scope_key"],
+                {
+                    "scope_key": r["scope_key"],
+                    "memories": 0,
+                    "learned_memories": 0,
+                    "turns": 0,
+                    "latest_at": 0.0,
+                },
+            )
             entry["turns"] = int(r["cnt"])
-        return sorted(merged.values(), key=lambda x: x["scope_key"])
+            entry["latest_at"] = max(float(entry["latest_at"]), float(r["latest_at"] or 0.0))
+        return sorted(
+            merged.values(),
+            key=lambda x: (x["latest_at"], x["turns"], x["memories"], x["scope_key"]),
+            reverse=True,
+        )
 
     def recent_stickers(self, scope_key: str, *, limit: int = 3) -> list[str]:
         """返回指定作用域最近使用过的表情包别名，用于防复读冷却。"""

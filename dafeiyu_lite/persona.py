@@ -57,7 +57,13 @@ def build_turn_prompt(
     # 1. 当前会话与身份边界
     role_desc = "已确认的唯一主人（佐言）" if is_owner else "普通群友/熟人"
     if scope_type == "private":
-        scope_line = f"当前会话：主人私聊（{scope_name}）。记忆仅限私聊，本轮 memory_op.action 必须为 \"none\"。"
+        if allow_memory_write:
+            scope_line = (
+                f"当前会话：主人私聊（{scope_name}）。当前允许独立记住私聊重要约定；"
+                "记忆仅限本私聊独立存储，绝不与群聊互通。"
+            )
+        else:
+            scope_line = f"当前会话：主人私聊（{scope_name}）。记忆仅限私聊，本轮 memory_op.action 必须为 \"none\"。"
     else:
         scope_line = (
             f"当前会话：群聊「{scope_name}」。发言人：{sender_label}（{role_desc}）。"
@@ -140,9 +146,11 @@ def build_turn_prompt(
         sticker_section = "表情包节奏规则：刚才已连续发过表情包，本轮必须纯文字自然回复休息一下，sticker 必须填为空字符串 \"\"。"
 
     mem_rule = (
-        "若群聊本轮出现了值得长期记住的新群梗/约定，填 action=\"add\"、target_id=null、content=简短自足的一句陈述；"
-        "若群友明确更正了上方某条带 [#id] 的旧记忆错误，填 action=\"update\"、target_id=对应整数id、content=更正后的完整陈述；"
-        "其余普通闲聊、提问或有疑虑时，action=\"none\"、target_id=null、content=\"\"。"
+        "主动学习与记忆纠错规则："
+        "(1) 若本轮对话出现了值得长期记住的明确信息——例如：个人偏好、称呼外号、常用设备与项目、长期约定、新群梗，或对方明确说「帮我记住/以后记得」，"
+        "请主动填 action=\"add\"、target_id=null、content=简短自足的一句陈述（写清主体与核心事实）；"
+        "(2) 若对方明确更正了上方某条带 [#id] 的旧记忆（换设备、改约定、信息有误），请填 action=\"update\"、target_id=对应整数id、content=更正后的完整陈述；"
+        "(3) 其余普通一次性闲聊、打招呼、临时天气时间问答、纯情绪感叹或不确定是否长期有效时，保持 action=\"none\"、target_id=null、content=\"\"。"
         if allow_memory_write
         else "当前会话禁止写入/修改长期记忆：memory_op 必须固定为 {\"action\": \"none\", \"target_id\": null, \"content\": \"\"}。"
     )

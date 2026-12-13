@@ -47,6 +47,7 @@ def _memory_to_dict(m: MemoryRecord) -> dict:
         "content": m.content,
         "status": m.status,
         "supersedes_id": m.supersedes_id,
+        "created_at": m.created_at,
         "updated_at": m.updated_at,
     }
 
@@ -307,14 +308,25 @@ class WebUIServer:
     async def _handle_list_memories(self, request: web.Request) -> web.Response:
         scope_key = request.query.get("scope", "").strip()
         q = request.query.get("q", "").strip()
+        raw_source = request.query.get("source", "").strip()
+        source = raw_source if raw_source in {"learned", "manual", "legacy"} else ""
         if not scope_key:
             scopes = self.hub.store.list_scopes()
             scope_key = scopes[0]["scope_key"] if scopes else "group:guowang_fuxian"
         if q:
-            items = self.hub.store.search_memories(scope_key, q, limit=30)
+            items = self.hub.store.search_memories(scope_key, q, limit=50)
+            if source:
+                items = [m for m in items if m.source == source]
         else:
-            items = self.hub.store.list_memories(scope_key, status="active")
-        return web.json_response({"scope_key": scope_key, "items": [_memory_to_dict(m) for m in items]})
+            items = self.hub.store.list_memories(scope_key, status="active", source=source)
+        counts = self.hub.store.count_memories_by_source(scope_key, status="active")
+        return web.json_response(
+            {
+                "scope_key": scope_key,
+                "items": [_memory_to_dict(m) for m in items],
+                "counts": counts,
+            }
+        )
 
     async def _handle_add_memory(self, request: web.Request) -> web.Response:
         body = await request.json()
@@ -345,7 +357,7 @@ class WebUIServer:
         scope_key = request.query.get("scope", "").strip()
         if not scope_key:
             return web.json_response({"items": []})
-        turns = self.hub.store.recent_turns(scope_key, limit=30)
+        turns = self.hub.store.recent_turns(scope_key, limit=40)
         return web.json_response({"items": [_turn_to_dict(t) for t in turns]})
 
     async def _handle_clear_turns(self, request: web.Request) -> web.Response:
@@ -415,7 +427,7 @@ class WebUIServer:
                     text=text,
                     images=images,
                     image_status=image_status,
-                    allow_memory=(scope_type == "group" and persist and not images),
+                    allow_memory=bool(persist and not images),
                     persist_turns=persist,
                 )
             return web.json_response({"ok": True, **result})

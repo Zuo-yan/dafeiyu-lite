@@ -74,6 +74,61 @@ code {
   color: var(--accent-hover);
 }
 
+.svg-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.pet-toggle-btn {
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.pet-toggle-btn:hover {
+  border-color: var(--accent);
+}
+
+.pet-toggle-btn:active {
+  transform: scale(0.96);
+}
+
+/* ==================== AI 品牌内联 SVG Logo ==================== */
+.brand-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.brand-icon.sm {
+  width: 14px;
+  height: 14px;
+}
+
+.brand-icon.xs {
+  width: 13px;
+  height: 13px;
+}
+
+.brand-icon-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.pool-title-line,
+.model-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -276,9 +331,16 @@ code {
 
 .runtime-pill-model {
   margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12.5px;
   font-weight: 680;
   color: var(--text);
+  min-width: 0;
+}
+
+.runtime-pill-model span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -789,7 +851,17 @@ code {
 }
 
 #kpi-model {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: clamp(15px, 1.35vw, 19px);
+}
+
+.kpi-model-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .kpi-sub {
@@ -801,13 +873,13 @@ code {
   text-overflow: ellipsis;
 }
 
-/* 右侧大肥鱼正面立绘舞台 */
+/* 右侧大肥鱼正面立绘与小板凳主舞台 */
 .hero-mascot-stage {
   position: relative;
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  min-height: 215px;
+  min-height: 224px;
 }
 
 .mascot-sparkles {
@@ -818,20 +890,102 @@ code {
   pointer-events: none;
 }
 
+.stool-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+}
+
+.hero-stool-stage {
+  width: 196px;
+  padding-bottom: 4px;
+}
+
+.stool-sitter {
+  position: relative;
+  z-index: 2;
+  margin-bottom: -24px;
+  transform-origin: bottom center;
+  transform: scaleX(var(--pet-sq-x, 1)) scaleY(var(--pet-sq-y, 1));
+  transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
+}
+
+.stool-stage.is-away .stool-sitter {
+  opacity: 0;
+  transform: translateY(-10px) scale(0.84);
+  pointer-events: none;
+}
+
 .hero-mascot {
   position: relative;
-  z-index: 1;
-  max-height: 245px;
+  display: block;
+  max-height: 205px;
   width: auto;
   max-width: 100%;
   object-fit: contain;
-  filter: drop-shadow(0 12px 18px rgba(32, 74, 124, 0.16));
+  filter: drop-shadow(0 10px 16px rgba(32, 74, 124, 0.16));
   animation: mascotFloat 4.6s ease-in-out infinite;
+}
+
+.whale-stool-svg {
+  position: relative;
+  z-index: 1;
+  width: 138px;
+  height: 50px;
+  display: block;
+  filter: drop-shadow(0 4px 8px rgba(72, 46, 20, 0.12));
+  transition: transform 200ms var(--ease-out);
+}
+
+.stool-stage:hover .whale-stool-svg {
+  transform: translateY(-1px);
+}
+
+.stool-stage.stool-bounce .whale-stool-svg {
+  animation: stoolBounce 400ms var(--ease-out);
+}
+
+@keyframes stoolBounce {
+  0% { transform: scaleY(1); }
+  35% { transform: scaleX(1.08) scaleY(0.86); }
+  70% { transform: scaleX(0.96) scaleY(1.05); }
+  100% { transform: scaleY(1); }
+}
+
+.stool-empty-tag {
+  position: absolute;
+  top: 28px;
+  left: 50%;
+  transform: translateX(-50%) translateY(6px);
+  z-index: 3;
+  white-space: nowrap;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--accent-hover);
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px dashed rgba(46, 111, 179, 0.35);
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms ease, transform 220ms var(--ease-out);
+}
+
+.stool-stage.is-away .stool-empty-tag {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
 }
 
 @keyframes mascotFloat {
   0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-5px); }
+  50% { transform: translateY(-4px); }
 }
 
 /* ==================== 右卡：航空明信片双地时空同步 ==================== */
@@ -1250,12 +1404,100 @@ code {
   color: var(--muted);
 }
 
-/* ==================== 模型调度矩阵 & 容灾路由 ==================== */
+/* ==================== 模型调度矩阵 & 右侧容灾+执勤手账双卡（等高消留白） ==================== */
 .overview-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
   gap: 18px;
-  align-items: start;
+  align-items: stretch;
+}
+
+.overview-right-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+  height: 100%;
+}
+
+.duty-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.96), #f3f9ff);
+}
+
+.duty-icon {
+  background: linear-gradient(135deg, #fff1df, #ffe5cc);
+  color: #c86d16;
+}
+
+.duty-pet-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px dashed rgba(46, 111, 179, 0.24);
+}
+
+.duty-pet-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.duty-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.duty-item {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.duty-k {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.duty-v {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.duty-v.ok {
+  color: #107b62;
+}
+
+.duty-v.warn {
+  color: #b46012;
+}
+
+.duty-shortcuts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-strong);
 }
 
 .backend-pills {
@@ -1351,6 +1593,9 @@ code {
 }
 
 .family-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   font-size: 13px;
   font-weight: 650;
   color: var(--text);
@@ -1419,10 +1664,9 @@ code {
 
 .routing-chain {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
-  flex-wrap: wrap;
-  padding: 14px;
+  padding: 12px;
   border-radius: 14px;
   background: linear-gradient(145deg, #f8fbff, #f1f7fd);
   border: 1px dashed rgba(46, 111, 179, 0.26);
@@ -1430,35 +1674,72 @@ code {
 }
 
 .route-node {
-  display: inline-flex;
+  display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 8px 12px;
+  gap: 5px;
+  padding: 9px 12px;
   border-radius: 12px;
   background: #ffffff;
   border: 1px solid var(--border-strong);
   box-shadow: 0 3px 8px rgba(32, 68, 108, 0.05);
 }
 
-.route-node small {
+.route-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.route-step {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 10.5px;
+  gap: 6px;
+  font-size: 11px;
   font-weight: 650;
   color: var(--muted);
 }
 
-.route-node small::before {
-  content: "";
-  width: 6px;
-  height: 6px;
+.route-step i {
+  width: 17px;
+  height: 17px;
   border-radius: 50%;
-  background: var(--green);
+  display: grid;
+  place-items: center;
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--gemini-soft);
+  color: var(--accent-hover);
 }
 
-.route-node strong {
-  font-size: 12.5px;
+.route-node.claude .route-step i {
+  background: var(--claude-soft);
+  color: #9c5711;
+}
+
+.route-pool-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--gemini-soft);
+  color: var(--accent-hover);
+}
+
+.route-pool-tag.claude {
+  background: var(--claude-soft);
+  color: #9c5711;
+}
+
+.route-model-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.route-model-line strong {
+  font-size: 13px;
   color: var(--text);
 }
 
@@ -1468,11 +1749,15 @@ code {
 }
 
 .routing-arrow {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: center;
+  height: 10px;
   color: var(--accent);
   font-weight: 700;
-  font-size: 15px;
+  font-size: 14px;
+  line-height: 1;
+  transform: rotate(90deg);
 }
 
 .routing-cooldowns {
@@ -2237,6 +2522,276 @@ tbody tr:hover td {
   border: 0;
 }
 
+/* ==================== 记忆筛选、时间徽章与小板凳互动桌宠 ==================== */
+.mem-source-pills {
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.mem-item.fresh-item {
+  background: linear-gradient(135deg, #f5fbf8, #ffffff);
+  border-color: rgba(30, 168, 137, 0.34);
+}
+
+.badge.learned {
+  background: var(--green-soft);
+  color: #107b62;
+  border-color: rgba(30, 168, 137, 0.32);
+}
+
+.badge.manual {
+  background: var(--gemini-soft);
+  color: var(--accent-hover);
+  border-color: rgba(46, 111, 179, 0.28);
+}
+
+.badge.fresh {
+  background: rgba(236, 111, 150, 0.14);
+  color: #b43c65;
+  border-color: rgba(236, 111, 150, 0.3);
+}
+
+.mem-time,
+.turn-time {
+  font-size: 11px;
+}
+
+/* 左下角随行小板凳（跨页与滚动接力） */
+.dock-stool {
+  position: fixed;
+  left: calc(var(--sidebar-w) + 18px);
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  z-index: 44;
+  opacity: 0;
+  transform: translateY(14px) scale(0.92);
+  pointer-events: none;
+  transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
+}
+
+.dock-stool.active {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.dock-stool-stage {
+  width: 116px;
+}
+
+.dock-stool-stage .stool-sitter {
+  margin-bottom: -14px;
+}
+
+.dock-mascot {
+  display: block;
+  width: 72px;
+  height: auto;
+  filter: drop-shadow(0 6px 12px rgba(32, 74, 124, 0.18));
+  animation: mascotFloat 4.6s ease-in-out infinite;
+}
+
+.dock-stool-svg {
+  width: 88px;
+  height: 34px;
+}
+
+.dock-stool-stage .stool-empty-tag {
+  top: -12px;
+  font-size: 10.5px;
+  padding: 3px 8px;
+}
+
+/* 全局自由行走桌宠容器 */
+.pet-actor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  z-index: 55;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.pet-actor.visible {
+  opacity: 1;
+}
+
+.pet-shadow {
+  position: absolute;
+  left: -32px;
+  top: -8px;
+  width: 64px;
+  height: 14px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(28, 64, 108, 0.22) 0%, rgba(28, 64, 108, 0) 72%);
+  pointer-events: none;
+}
+
+.pet-body {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  pointer-events: auto;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  transform-origin: bottom center;
+  transform: translateX(-50%) scaleX(calc(var(--pet-face, 1) * var(--pet-sq-x, 1))) scaleY(var(--pet-sq-y, 1));
+}
+
+.pet-body:active {
+  cursor: grabbing;
+}
+
+#pet-sprite {
+  display: block;
+  width: 94px;
+  height: auto;
+  pointer-events: none;
+  filter: drop-shadow(0 8px 14px rgba(32, 74, 124, 0.22));
+}
+
+.pet-body.is-walking #pet-sprite {
+  animation: petWalkBob 320ms ease-in-out infinite;
+}
+
+.pet-body.pose-hop #pet-sprite {
+  animation: petHop 620ms var(--ease-out) 2;
+}
+
+.pet-body.pose-peek #pet-sprite {
+  animation: petPeek 1.5s ease-in-out infinite;
+}
+
+.pet-body.pose-work #pet-sprite {
+  animation: petWork 900ms ease-in-out infinite;
+}
+
+.pet-body.pose-celebrate #pet-sprite {
+  animation: petCelebrate 520ms var(--ease-out) 2;
+}
+
+.pet-body.pose-startle #pet-sprite {
+  animation: petStartle 380ms ease-in-out 2;
+}
+
+.pet-body.pose-dangle #pet-sprite {
+  animation: petDangle 520ms ease-in-out infinite;
+}
+
+@keyframes petWalkBob {
+  0%, 100% { transform: translateY(0) rotate(-2deg); }
+  50% { transform: translateY(-7px) rotate(3deg); }
+}
+
+@keyframes petHop {
+  0%, 100% { transform: translateY(0) scale(1); }
+  45% { transform: translateY(-14px) scale(1.03); }
+}
+
+@keyframes petPeek {
+  0%, 100% { transform: rotate(0deg) translateY(0); }
+  35% { transform: rotate(-6deg) translateY(-3px); }
+  70% { transform: rotate(5deg) translateY(-2px); }
+}
+
+@keyframes petWork {
+  0%, 100% { transform: translateY(0) rotate(-2deg); }
+  50% { transform: translateY(-5px) rotate(2deg); }
+}
+
+@keyframes petCelebrate {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  30% { transform: translateY(-16px) rotate(-5deg); }
+  65% { transform: translateY(-6px) rotate(5deg); }
+}
+
+@keyframes petStartle {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-5px) rotate(-4deg); }
+  75% { transform: translateX(5px) rotate(4deg); }
+}
+
+@keyframes petDangle {
+  0%, 100% { transform: rotate(-5deg) translateY(-4px); }
+  50% { transform: rotate(5deg) translateY(-2px); }
+}
+
+/* 手账对话气泡 */
+.pet-bubble {
+  position: absolute;
+  left: 0;
+  bottom: 132px;
+  min-width: 120px;
+  max-width: 220px;
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px dashed var(--border-strong);
+  box-shadow: 0 8px 22px rgba(24, 52, 86, 0.16);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(calc(-50% + var(--bubble-shift-x, 0px))) translateY(6px) scale(0.92);
+  transition: opacity 180ms ease, transform 200ms var(--ease-out);
+}
+
+.pet-bubble.show {
+  opacity: 1;
+  transform: translateX(calc(-50% + var(--bubble-shift-x, 0px))) translateY(0) scale(1);
+}
+
+.pet-bubble.flip-down {
+  bottom: auto;
+  top: 12px;
+}
+
+/* 粒子视觉特效层 */
+.pet-fx-layer {
+  position: absolute;
+  left: 0;
+  bottom: 72px;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.pet-fx-item {
+  position: absolute;
+  left: -9px;
+  top: -9px;
+  width: 18px;
+  height: 18px;
+  animation: fxBurst 740ms var(--ease-out) forwards;
+}
+
+.pet-fx-item svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+@keyframes fxBurst {
+  0% {
+    opacity: 0;
+    transform: translate(0, 4px) scale(0.45) rotate(0deg);
+  }
+  22% {
+    opacity: 1;
+    transform: translate(calc(var(--fx-dx, 0px) * 0.45), calc(var(--fx-dy, -20px) * 0.45)) scale(1.08) rotate(calc(var(--fx-rot, 0deg) * 0.5));
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--fx-dx, 0px), var(--fx-dy, -36px)) scale(0.6) rotate(var(--fx-rot, 0deg));
+  }
+}
+
 /* ==================== Sonner 风格 Toast 通知栈 ==================== */
 .toast-stack {
   position: fixed;
@@ -2331,8 +2886,12 @@ body:has(.backdrop.open) { overflow: hidden; }
   .content-wrap { padding: 16px 16px calc(28px + env(safe-area-inset-bottom)); }
   .grid-2,
   .backend-pills,
-  .routing-controls {
+  .routing-controls,
+  .duty-grid {
     grid-template-columns: 1fr;
+  }
+  .dock-stool {
+    left: 14px;
   }
 }
 
@@ -2348,11 +2907,33 @@ body:has(.backdrop.open) { overflow: hidden; }
     padding: 20px 14px 16px;
   }
   .hero-mascot-stage {
-    min-height: 150px;
+    min-height: 156px;
     order: -1;
   }
   .hero-mascot {
-    max-height: 155px;
+    max-height: 145px;
+  }
+  .whale-stool-svg {
+    width: 112px;
+    height: 40px;
+  }
+  .dock-stool {
+    left: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    transform: translateY(14px) scale(0.84);
+    transform-origin: bottom left;
+  }
+  .dock-stool.active {
+    transform: translateY(0) scale(0.86);
+  }
+  #pet-sprite {
+    width: 74px;
+  }
+  .pet-bubble {
+    bottom: 104px;
+    max-width: 175px;
+    font-size: 11px;
+    padding: 6px 10px;
   }
   .hero-copy h2 { font-size: 21px; }
   .kpi-grid { gap: 8px; }

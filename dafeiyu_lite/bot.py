@@ -230,7 +230,8 @@ class DafeiyuLiteClient(botpy.Client):
                 if images
                 else ("unavailable" if (merged_urls or quoted_has_image) else "none")
             )
-            allow_memory = (scope_type == "group") and not (merged_urls or quoted)
+            # 群聊纯文字引用与主人私聊均允许按各自物理隔离作用域自主学习；带图消息不误存临时图注为长记忆
+            allow_memory = not merged_urls
             try:
                 res = await self.hub.chat_turn(
                     channel="qq_private" if private else "qq_group",

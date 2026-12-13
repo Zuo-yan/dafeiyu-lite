@@ -26,6 +26,7 @@ const state = {
   editingStickerId: null,
   uploadFile: null,
   selectedScope: '',
+  memorySource: 'all',
   editingMemoryId: null,
   sandboxFile: null,
   sandboxPreview: '',
@@ -37,6 +38,57 @@ const state = {
 
 const SANDBOX_IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
 const $ = (id) => document.getElementById(id);
+const petReact = (eventName, payload = {}) => window.DafeiyuPet?.react?.(eventName, payload);
+
+/* ==================== AI 品牌内联 SVG Logo 系统 ==================== */
+function getModelBrand(modelId, backendKey = '') {
+  const low = String(modelId || '').toLowerCase();
+  const bk = String(backendKey || '').toLowerCase();
+  if (bk === 'codex_app_server' || low.includes('gpt') || low.includes('codex') || /^o[134](-|$)/.test(low)) {
+    return 'gpt';
+  }
+  if (low.includes('claude')) {
+    return 'claude';
+  }
+  return 'gemini';
+}
+
+function brandIconHtml(brand, extraClass = '') {
+  const cls = ['brand-icon', brand, extraClass].filter(Boolean).join(' ');
+  if (brand === 'claude') {
+    return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" d="M12 2.2l1.6 6.2 5.3-3.6-3.1 5.5 6.2 1.7-6.2 1.7 3.1 5.5-5.3-3.6-1.6 6.2-1.6-6.2-5.3 3.6 3.1-5.5L2 12l6.2-1.7-3.1-5.5 5.3 3.6Z"/></svg>`;
+  }
+  if (brand === 'gpt') {
+    return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="#10A37F" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2c2.1 0 3.9 1.2 4.7 3l3.1 1.8c1.4.8 2.2 2.3 2.2 4 0 1-.3 2-.9 2.8.6.8.9 1.8.9 2.8 0 2.6-2.1 4.7-4.7 4.7-.8 0-1.6-.2-2.3-.6-.7.4-1.5.6-2.3.6-2.1 0-3.9-1.2-4.7-3L4.9 17.5c-1.4-.8-2.2-2.3-2.2-4 0-1 .3-2 .9-2.8-.6-.8-.9-1.8-.9-2.8 0-2.6 2.1-4.7 4.7-4.7.8 0 1.6.2 2.3.6.7-.4 1.5-.6 2.3-.6Z"/><circle cx="12" cy="12" r="2.7"/></g></svg>`;
+  }
+  return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C12.8 7.5 16.5 11.2 22 12C16.5 12.8 12.8 16.5 12 22C11.2 16.5 7.5 12.8 2 12C7.5 11.2 11.2 7.5 12 2Z" fill="url(#brand-gemini-grad)"/></svg>`;
+}
+
+function brandPairHtml(brands, extraClass = '') {
+  return `<span class="brand-icon-pair">${brands.map((b) => brandIconHtml(b, extraClass)).join('')}</span>`;
+}
+
+function formatEpoch(epochSec) {
+  const ts = Number(epochSec);
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const dt = new Date(ts * 1000);
+  const tz = state.status?.spacetime?.user_timezone || 'Asia/Shanghai';
+  try {
+    const parts = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(dt);
+    const map = {};
+    parts.forEach((p) => { map[p.type] = p.value; });
+    return `${map.month}-${map.day} ${map.hour}:${map.minute}`;
+  } catch {
+    return dt.toLocaleString('zh-CN', { hour12: false }).slice(5, 16);
+  }
+}
 
 function esc(str) {
   return String(str ?? '').replace(/[&<>"']/g, (c) => ({
@@ -99,6 +151,7 @@ function closeConfirm(result) {
   if (!$('sticker-drawer').classList.contains('open') && !$('sidebar').classList.contains('open')) {
     $('backdrop').classList.remove('open');
   }
+  window.DafeiyuPet?.onBackdropChange?.();
   if (state.confirmResolve) {
     const fn = state.confirmResolve;
     state.confirmResolve = null;
@@ -140,6 +193,7 @@ function setMobileSidebar(open) {
   } else if (!$('sticker-drawer').classList.contains('open') && !$('confirm-modal').classList.contains('open')) {
     $('backdrop').classList.remove('open');
   }
+  window.DafeiyuPet?.onBackdropChange?.();
 }
 
 function switchTab(tabName, { updateHash = true } = {}) {
@@ -159,6 +213,7 @@ function switchTab(tabName, { updateHash = true } = {}) {
   setMobileSidebar(false);
 
   window.scrollTo(0, 0);
+  window.DafeiyuPet?.onTabChange?.(tabName);
   if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
@@ -234,8 +289,9 @@ function renderQuota(quota) {
     const preview = previewKey === key && (state.selectedBackend !== s?.backend || !live);
     const status = preview ? '目标池' : estimated && live ? '按小时限流' : !data ? '待同步' : live ? '当前生效' : '备用池';
     const name = key === 'gemini' ? 'Gemini' : 'Claude &amp; GPT';
+    const poolLogo = key === 'gemini' ? brandIconHtml('gemini') : brandPairHtml(['claude', 'gpt']);
     return `<article class="pool-card ${key} ${preview ? 'preview-pool' : ''}">
-      <div class="pool-head"><h3>${name} <small>模型池</small></h3><span class="pool-state"><i></i>${status}</span></div>
+      <div class="pool-head"><h3 class="pool-title-line">${poolLogo}<span>${name}</span> <small>模型池</small></h3><span class="pool-state"><i></i>${status}</span></div>
       <div class="pool-body"><div class="dial">
         <svg viewBox="0 0 128 128" aria-hidden="true"><circle class="dial-ticks" cx="64" cy="64" r="60" pathLength="120" stroke-dasharray=".5 1.5"/>
         <g transform="rotate(-90 64 64)">${quotaRing(52, five, min5h, 'dial-five')}${quotaRing(44, week, minWk, 'dial-week')}</g></svg>
@@ -270,10 +326,12 @@ function renderBackends(s) {
     const isLive = key === s.backend;
     const shortTitle = key === 'agy_acp' ? 'Google AI Pro' : key === 'codex_app_server' ? 'OpenAI Codex' : 'Gemini CLI';
     const proto = key === 'agy_acp' ? 'agy acp' : key === 'codex_app_server' ? 'app-server' : 'gemini --acp';
+    const brand = key === 'codex_app_server' ? 'gpt' : 'gemini';
     return `
       <button type="button" class="backend-pill ${isSel ? 'selected' : ''} ${info.available ? '' : 'unavailable'}" data-backend="${esc(key)}">
         <span class="backend-pill-name">
           <span class="dot ${info.available ? (isLive ? 'ok' : 'warn') : 'off'}"></span>
+          ${brandIconHtml(brand, 'sm')}
           <span>${esc(shortTitle)}</span>
         </span>
         <span class="backend-pill-sub">${esc(proto)} · ${info.available ? (isLive ? '运行中' : '就绪') : '未安装'}</span>
@@ -322,6 +380,7 @@ function renderModelMatrix() {
 
       const rowsHtml = Array.from(byFamily.entries()).map(([familyName, variants]) => {
         const hasSelected = variants.some((v) => v.id === state.selectedModel);
+        const famBrand = getModelBrand(variants[0]?.id, 'agy_acp');
         const chipsHtml = variants.map((v) => {
           const isSel = v.id === state.selectedModel;
           const isLive = state.selectedBackend === liveBackend && v.id === liveModel;
@@ -337,17 +396,18 @@ function renderModelMatrix() {
         return `
           <div class="family-row ${sec.key === 'claude' ? 'claude-family' : ''} ${hasSelected ? 'active-family' : ''}">
             <div class="family-info">
-              <span class="family-name">${esc(familyName)}</span>
+              <span class="family-name">${brandIconHtml(famBrand, 'sm')}<span>${esc(familyName)}</span></span>
             </div>
             <div class="tier-group">${chipsHtml}</div>
           </div>
         `;
       }).join('');
 
+      const secLogo = sec.key === 'claude' ? brandPairHtml(['claude', 'gpt'], 'sm') : brandIconHtml('gemini', 'sm');
       return `
         <div class="model-section">
           <div class="model-section-head">
-            <span>${sec.title}</span>
+            <span class="model-with-icon">${secLogo}<span>${sec.title}</span></span>
             <span class="badge ${sec.badgeClass}">${sec.key === 'claude' ? '消耗 Claude & GPT 池' : '消耗 Gemini 池'}</span>
           </div>
           <div class="family-list">${rowsHtml}</div>
@@ -355,6 +415,7 @@ function renderModelMatrix() {
       `;
     }).join('');
   } else {
+    const cliBrand = getModelBrand(state.selectedModel, state.selectedBackend);
     const chipsHtml = models.map((mid) => {
       const lbl = info.model_labels?.[mid] || mid;
       const isSel = mid === state.selectedModel;
@@ -372,7 +433,7 @@ function renderModelMatrix() {
           <span class="muted">${info.available ? 'CLI 已就绪' : '该服务器未安装此 CLI'}</span>
         </div>
         <div class="family-row active-family">
-          <div class="family-info"><span class="family-name">${esc(info.label)}</span></div>
+          <div class="family-info"><span class="family-name">${brandIconHtml(cliBrand, 'sm')}<span>${esc(info.label)}</span></span></div>
           <div class="tier-group">${chipsHtml}</div>
         </div>
       </div>
@@ -501,12 +562,14 @@ async function refreshAll({ silent = false } = {}) {
     tosEl.className = `badge ${s.strict_tos_mode ? 'ok' : 'warn'}`;
 
     const displayModel = /orchestrator/i.test(`${s.model} ${s.model_display}`) ? '调度模型' : s.model_display || s.model;
+    const liveBrand = getModelBrand(s.model, s.backend);
     $('side-backend-tag').textContent = s.backend;
-    $('side-model-name').textContent = displayModel;
+    $('side-model-name').innerHTML = `${brandIconHtml(liveBrand, 'xs')}<span>${esc(displayModel)}</span>`;
+    $('side-model-name').title = displayModel;
     $('nav-stk-cnt').textContent = `${s.stickers_enabled}/${s.stickers_total}`;
 
     // KPI 卡片
-    $('kpi-model').textContent = displayModel;
+    $('kpi-model').innerHTML = `${brandIconHtml(liveBrand, 'sm')}<span class="kpi-model-text">${esc(displayModel)}</span>`;
     $('kpi-model').title = displayModel;
     $('kpi-backend').textContent = s.available_backends?.[s.backend]?.label || s.backend;
     $('kpi-p50').textContent = s.p50_latency_ms > 0 ? `${s.p50_latency_ms ?? '—'} ms` : '—';
@@ -518,6 +581,7 @@ async function refreshAll({ silent = false } = {}) {
     if (catalogChanged || prevBackend !== s.backend || prevModel !== s.model) renderBackends(s);
     else renderQuota(s.quota);
     renderRouting(s);
+    renderDutySummary(s);
     renderSpacetime(s.spacetime);
     $('sync-time').textContent = new Date().toLocaleTimeString('zh-CN', {hour12: false}) + ' 更新';
     renderMetrics(s.recent_metrics || []);
@@ -536,6 +600,7 @@ async function applyBackendSwitch() {
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '切换并校验配额中...';
+  petReact('model_switching', { targetEl: btn });
   try {
     await api('/api/backend', {
       method: 'POST',
@@ -544,8 +609,10 @@ async function applyBackendSwitch() {
     });
     showToast(`已热切换至 ${state.selectedModel}`, 'ok');
     await refreshAll({ silent: true });
+    petReact('model_switched', { targetEl: btn });
   } catch (e) {
     showToast(`切换失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn, text: `切换引擎没成功：${e.message}` });
     btn.disabled = false;
     btn.textContent = orig;
   }
@@ -556,13 +623,16 @@ async function refreshQuota() {
   const svg = btn.querySelector('svg');
   btn.disabled = true;
   svg?.classList.add('spin');
+  petReact('quota_refresh', { targetEl: btn });
   try {
     const d = await api('/api/quota/refresh', { method: 'POST' });
     if (state.status) state.status.quota = d.quota;
     renderQuota(d.quota);
     showToast(`配额已刷新：${d.quota.raw_summary}`, 'ok');
+    petReact('quota_done', { targetEl: $('quota-pools') });
   } catch (e) {
     showToast(`刷新额度失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn, text: `刷新配额失败啦：${e.message}` });
   } finally {
     btn.disabled = false;
     svg?.classList.remove('spin');
@@ -607,8 +677,20 @@ function renderRouting(s) {
     chainBox.innerHTML = chain.map((node, idx) => {
       const role = idx === 0 ? '主模型' : node.model === rt.fallback_1 ? '备选 1' : '保底';
       const theme = node.pool === 'claude' ? 'claude' : 'gemini';
-      const arrow = idx > 0 ? '<span class="routing-arrow">→</span>' : '';
-      return `${arrow}<span class="route-node ${theme}"><small>${role}</small><strong>${esc(node.label)}</strong></span>`;
+      const brand = getModelBrand(node.model);
+      const poolText = theme === 'claude' ? 'Claude/GPT 池' : 'Gemini 池';
+      const stepNum = idx + 1;
+      const arrow = idx > 0 ? '<span class="routing-arrow" aria-hidden="true">›</span>' : '';
+      return `
+        ${arrow}
+        <div class="route-node ${theme}">
+          <div class="route-node-top">
+            <span class="route-step"><i>${stepNum}</i>${role}</span>
+            <span class="route-pool-tag ${theme}">${poolText}</span>
+          </div>
+          <div class="route-model-line">${brandIconHtml(brand, 'xs')}<strong>${esc(node.label)}</strong></div>
+        </div>
+      `;
     }).join('');
   }
 
@@ -657,8 +739,10 @@ async function saveRoutingConfig() {
     state.routingDirty = false;
     showToast('容灾路由链已保存并生效', 'ok');
     await refreshAll({ silent: true });
+    petReact('routing_saved', { targetEl: btn });
   } catch (e) {
     showToast(`保存路由失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn });
   } finally {
     btn.disabled = false;
   }
@@ -669,9 +753,43 @@ async function clearRoutingCooldown() {
     await api('/api/routing/clear-cooldown', { method: 'POST', body: '{}' });
     showToast('已清除模型短熔断冷却状态', 'ok');
     await refreshAll({ silent: true });
+    petReact('routing_saved', { targetEl: $('rt-chain-visual'), text: '短熔断已清空，主模型重新上岗啦！' });
   } catch (e) {
     showToast(`操作失败：${e.message}`, 'err');
   }
+}
+
+/* ==================== 执勤手账摘要（填充总览右侧平衡卡片） ==================== */
+function renderDutySummary(s) {
+  const tosEl = $('duty-tos');
+  const cdEl = $('duty-cooldown');
+  const memEl = $('duty-memories');
+  const stkEl = $('duty-stickers');
+  if (!tosEl || !cdEl || !memEl || !stkEl || !s) return;
+
+  tosEl.textContent = s.strict_tos_mode ? '单人合规保护中' : '白名单群友已放开';
+  tosEl.className = `duty-v ${s.strict_tos_mode ? 'ok' : 'warn'}`;
+
+  const cds = s.routing?.active_cooldowns || [];
+  if (cds.length) {
+    cdEl.textContent = `${cds.length} 个模型冷却中`;
+    cdEl.className = 'duty-v warn tabular';
+  } else if (s.routing?.enabled) {
+    cdEl.textContent = `就绪 · 冷却 ${s.routing.cooldown_sec}s`;
+    cdEl.className = 'duty-v ok tabular';
+  } else {
+    cdEl.textContent = '容灾路由未开启';
+    cdEl.className = 'duty-v tabular';
+  }
+
+  const scopes = s.scopes || [];
+  const totalMem = scopes.reduce((acc, sc) => acc + Number(sc.memories || 0), 0);
+  const learnedMem = scopes.reduce((acc, sc) => acc + Number(sc.learned_memories || 0), 0);
+  memEl.textContent = `共 ${totalMem} 条（自主学习 ${learnedMem} 条）`;
+
+  const gap = s.guardrails?.sticker_min_gap_turns ?? 2;
+  const maxCand = s.guardrails?.max_sticker_candidates ?? 12;
+  stkEl.textContent = `软冷却 ${gap} 轮 · 候选 ${maxCand} 张`;
 }
 
 function renderMetrics(list) {
@@ -682,11 +800,12 @@ function renderMetrics(list) {
   }
   tbody.innerHTML = list.map((m) => {
     const isRouted = m.ok && m.note && m.note.startsWith('已路由');
-    let statusHtml = '<span class="badge ok">成功</span>';
+    const memTag = m.memory_op ? `<span class="badge learned">${esc(m.memory_op)}</span>` : '';
+    let statusHtml = `<div class="row" style="gap:6px;"><span class="badge ok">成功</span>${memTag}</div>`;
     if (isRouted) {
       statusHtml = `
         <div class="metric-status-cell">
-          <span class="badge warn" title="${esc(m.note)}">成功 · 已路由</span>
+          <div class="row" style="gap:6px;"><span class="badge warn" title="${esc(m.note)}">成功 · 已路由</span>${memTag}</div>
           <div class="metric-note" title="${esc(m.note)}">${esc(m.note)}</div>
         </div>
       `;
@@ -702,12 +821,13 @@ function renderMetrics(list) {
     const ms = Number(m.latency_ms) || 0;
     const pct = ms > 0 ? Math.max(8, Math.min(100, Math.round((ms / 30000) * 100))) : 8;
     const barCls = !m.ok ? 'fail' : ms > 15000 ? 'slow' : '';
+    const mBrand = getModelBrand(m.model, m.backend);
     return `
       <tr>
         <td class="tabular">${esc(m.ts)}</td>
         <td><span class="badge">${esc(m.channel)}</span></td>
         <td class="muted">${esc(m.scope_key)}</td>
-        <td>${esc(m.model)}</td>
+        <td><span class="model-with-icon">${brandIconHtml(mBrand, 'xs')}<span>${esc(m.model)}</span></span></td>
         <td class="tabular">
           <div class="latency-cell">
             <span class="latency-bar" aria-hidden="true"><i class="latency-bar-fill ${barCls}" style="width:${pct}%"></i></span>
@@ -778,8 +898,10 @@ async function savePersona() {
     updatePersonaStats();
     renderPersonaBackups(d.backups || []);
     showToast(`人设已热生效，并自动备份为 ${d.backup}`, 'ok');
+    petReact('persona_saved', { targetEl: $('btn-persona-save') });
   } catch (e) {
     showToast(`保存失败：${e.message}`, 'err');
+    petReact('error', { targetEl: $('btn-persona-save') });
   } finally {
     state.personaSaving = false;
   }
@@ -804,6 +926,7 @@ async function rollbackPersona(backupName) {
     updatePersonaStats();
     renderPersonaBackups(d.backups || []);
     showToast('已回滚人设并热生效', 'ok');
+    petReact('persona_rollback', { targetEl: $('persona-backups') });
   } catch (e) {
     showToast(`回滚失败：${e.message}`, 'err');
   }
@@ -899,6 +1022,8 @@ function openStickerDrawer(mode, sticker = null) {
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
   $('btn-close-drawer').focus();
+  window.DafeiyuPet?.onBackdropChange?.();
+  petReact('sticker_drawer', { targetEl: drawer });
 }
 
 function closeStickerDrawer() {
@@ -912,6 +1037,10 @@ function closeStickerDrawer() {
   state.editingStickerId = null;
   if (!$('confirm-modal').classList.contains('open') && !$('sidebar').classList.contains('open')) {
     $('backdrop').classList.remove('open');
+  }
+  window.DafeiyuPet?.onBackdropChange?.();
+  if (window.DafeiyuPet?.isEnabled?.()) {
+    window.DafeiyuPet?.returnToStool?.({ silent: true });
   }
 }
 
@@ -983,8 +1112,10 @@ async function submitStickerDrawer() {
     closeStickerDrawer();
     await loadStickers();
     await refreshAll({ silent: true });
+    petReact('sticker_saved', { targetEl: $('btn-open-upload') });
   } catch (e) {
     showToast(`操作失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn });
   } finally {
     btn.disabled = false;
     btn.textContent = origText;
@@ -1003,6 +1134,7 @@ async function toggleStickerQuick(sid) {
     showToast(rec.enabled ? `已禁用「${rec.alias}」` : `已启用「${rec.alias}」`, 'ok');
     await loadStickers();
     await refreshAll({ silent: true });
+    petReact('sticker_toggled', { targetEl: $('sticker-grid') });
   } catch (e) {
     showToast(e.message, 'err');
   }
@@ -1024,14 +1156,21 @@ async function deleteEditingSticker() {
     closeStickerDrawer();
     await loadStickers();
     await refreshAll({ silent: true });
+    petReact('sticker_deleted', { targetEl: $('sticker-grid') });
   } catch (e) {
     showToast(`删除失败：${e.message}`, 'err');
   }
 }
 
-/* ==================== 记忆与上下文（原地内联编辑） ==================== */
+/* ==================== 记忆与上下文（来源筛选 + 倒序高亮 + 内联编辑） ==================== */
+const MEMORY_SOURCE_META = {
+  learned: { label: '自主学习', cls: 'learned' },
+  manual: { label: '手动添加', cls: 'manual' },
+  legacy: { label: '历史导入', cls: '' },
+};
+
 function renderScopes(scopes) {
-  const list = scopes.length ? scopes : [{ scope_key: 'group:guowang_fuxian', memories: 0, turns: 0 }];
+  const list = scopes.length ? scopes : [{ scope_key: 'group:guowang_fuxian', memories: 0, learned_memories: 0, turns: 0 }];
   if (!state.selectedScope || !list.some((s) => s.scope_key === state.selectedScope)) {
     state.selectedScope = list[0].scope_key;
   }
@@ -1039,10 +1178,11 @@ function renderScopes(scopes) {
   box.innerHTML = list.map((s) => {
     const isPriv = s.scope_key.startsWith('private:');
     const label = isPriv ? `私聊 · ${s.scope_key.slice(-8)}` : `群聊 · ${s.scope_key.slice(-8)}`;
+    const learnedPart = s.learned_memories ? `（含 ${s.learned_memories} 新学）` : '';
     return `
       <button type="button" class="scope-pill ${s.scope_key === state.selectedScope ? 'active' : ''}" data-scope="${esc(s.scope_key)}" title="${esc(s.scope_key)}">
         <span>${esc(label)}</span>
-        <span class="badge tabular">${s.memories} 记忆 / ${s.turns} 轮</span>
+        <span class="badge tabular">${s.memories} 记忆${learnedPart} / ${s.turns} 轮</span>
       </button>
     `;
   }).join('');
@@ -1053,34 +1193,54 @@ async function loadScopeData() {
   await Promise.all([loadMemories(), loadTurns()]);
 }
 
+function updateMemorySourceCounts(counts) {
+  if (!counts) return;
+  $('mem-src-cnt-all').textContent = counts.all ?? 0;
+  $('mem-src-cnt-learned').textContent = counts.learned ?? 0;
+  $('mem-src-cnt-manual').textContent = counts.manual ?? 0;
+  $('mem-src-cnt-legacy').textContent = counts.legacy ?? 0;
+}
+
 async function loadMemories() {
   const scope = state.selectedScope;
   const q = $('mem-search').value.trim();
+  const src = state.memorySource || 'all';
   try {
-    const d = await api(`/api/memories?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`);
-    if (state.selectedScope !== scope || q !== $('mem-search').value.trim()) return;
+    const srcQuery = src !== 'all' ? `&source=${encodeURIComponent(src)}` : '';
+    const d = await api(`/api/memories?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}${srcQuery}`);
+    if (state.selectedScope !== scope || q !== $('mem-search').value.trim() || src !== state.memorySource) return;
     const items = d.items || [];
     $('mem-count-badge').textContent = items.length;
+    updateMemorySourceCounts(d.counts);
     const box = $('memory-list');
     if (!items.length) {
-      box.innerHTML = '<div class="empty-state">当前作用域暂无匹配记忆</div>';
+      box.innerHTML = '<div class="empty-state">当前筛选条件下暂无记忆条目</div>';
       return;
     }
-    box.innerHTML = items.map((m) => `
-      <div class="mem-item" data-mid="${m.id}">
-        <div class="row-between">
-          <div class="row" style="gap:6px;">
-            <span class="badge gemini tabular">#${m.id}</span>
-            <span class="badge">${esc(m.source)}</span>
+    const nowSec = Date.now() / 1000;
+    box.innerHTML = items.map((m) => {
+      const meta = MEMORY_SOURCE_META[m.source] || { label: m.source || '其他', cls: '' };
+      const tsSec = m.updated_at || m.created_at || 0;
+      const isFresh = tsSec > 0 && (nowSec - tsSec) < 86400;
+      const timeStr = formatEpoch(tsSec);
+      return `
+        <div class="mem-item ${isFresh ? 'fresh-item' : ''}" data-mid="${m.id}">
+          <div class="row-between">
+            <div class="row" style="gap:6px;">
+              <span class="badge gemini tabular">#${m.id}</span>
+              <span class="badge ${meta.cls}">${esc(meta.label)}</span>
+              ${isFresh ? '<span class="badge fresh">新学</span>' : ''}
+              ${timeStr ? `<span class="muted mem-time tabular">${esc(timeStr)}</span>` : ''}
+            </div>
+            <div class="row" style="gap:6px;">
+              <button type="button" class="btn btn-secondary btn-sm" data-mem-action="edit" data-mid="${m.id}">编辑</button>
+              <button type="button" class="btn btn-danger btn-sm" data-mem-action="delete" data-mid="${m.id}">归档</button>
+            </div>
           </div>
-          <div class="row" style="gap:6px;">
-            <button type="button" class="btn btn-secondary btn-sm" data-mem-action="edit" data-mid="${m.id}">编辑</button>
-            <button type="button" class="btn btn-danger btn-sm" data-mem-action="delete" data-mid="${m.id}">归档</button>
-          </div>
+          <div class="mem-text" data-mem-content="${m.id}">${esc(m.content)}</div>
         </div>
-        <div class="mem-text" data-mem-content="${m.id}">${esc(m.content)}</div>
-      </div>
-    `).join('');
+      `;
+    }).join('');
   } catch (e) {
     showToast(`加载记忆失败：${e.message}`, 'err');
   }
@@ -1128,6 +1288,7 @@ async function saveInlineMemoryEdit(mid, oldText) {
     });
     showToast('记忆已更新并保留历史版本', 'ok');
     await loadMemories();
+    petReact('memory_saved', { targetEl: $('memory-list'), text: '记忆已经改好保存进海屿账本啦~' });
   } catch (e) {
     showToast(`更新失败：${e.message}`, 'err');
   }
@@ -1147,8 +1308,10 @@ async function addMemory() {
     showToast('已添加持久化记忆', 'ok');
     await loadMemories();
     await refreshAll({ silent: true });
+    petReact('memory_saved', { targetEl: $('btn-mem-add') });
   } catch (e) {
     showToast(`新增失败：${e.message}`, 'err');
+    petReact('error', { targetEl: $('btn-mem-add') });
   }
 }
 
@@ -1165,6 +1328,7 @@ async function archiveMemory(mid) {
     showToast(`已归档记忆 #${mid}`, 'ok');
     await loadMemories();
     await refreshAll({ silent: true });
+    petReact('memory_deleted', { targetEl: $('memory-list') });
   } catch (e) {
     showToast(`归档失败：${e.message}`, 'err');
   }
@@ -1182,16 +1346,23 @@ async function loadTurns() {
       box.innerHTML = '<div class="empty-state">当前作用域暂无短期对话记录</div>';
       return;
     }
-    box.innerHTML = items.map((t) => `
-      <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : ''}">
-        <div class="row-between" style="margin-bottom:4px;">
-          <strong style="font-size:12.5px;">${esc(t.sender_label || t.role)}</strong>
-          ${t.image_note ? `<span class="badge">${esc(t.image_note)}</span>` : ''}
+    box.innerHTML = items.map((t) => {
+      const timeStr = formatEpoch(t.created_at);
+      return `
+        <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : ''}">
+          <div class="row-between" style="margin-bottom:4px;">
+            <strong style="font-size:12.5px;">${esc(t.sender_label || t.role)}</strong>
+            <div class="row" style="gap:6px;">
+              ${t.image_note ? `<span class="badge">${esc(t.image_note)}</span>` : ''}
+              ${timeStr ? `<span class="muted turn-time tabular">${esc(timeStr)}</span>` : ''}
+            </div>
+          </div>
+          <div style="font-size:13px;">${esc(t.content)}</div>
+          ${t.sticker ? `<div style="margin-top:6px;"><span class="badge gemini">表情包：${esc(t.sticker)}</span></div>` : ''}
         </div>
-        <div style="font-size:13px;">${esc(t.content)}</div>
-        ${t.sticker ? `<div style="margin-top:6px;"><span class="badge gemini">表情包：${esc(t.sticker)}</span></div>` : ''}
-      </div>
-    `).join('');
+      `;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
   } catch (e) {
     showToast(`加载对话失败：${e.message}`, 'err');
   }
@@ -1211,6 +1382,7 @@ async function clearTurns() {
     showToast('已清空当前作用域短期对话', 'ok');
     await loadTurns();
     await refreshAll({ silent: true });
+    petReact('memory_deleted', { targetEl: $('turn-list'), text: '短期对话画布清空啦，重新开始聊吧！' });
   } catch (e) {
     showToast(e.message, 'err');
   }
@@ -1285,8 +1457,10 @@ async function saveGuardrails() {
     showToast('护栏与时空配置已保存并生效', 'ok');
     await refreshAll({ silent: true });
     await loadGuardrails();
+    petReact('guardrail_saved', { targetEl: $('btn-save-guardrails') });
   } catch (e) {
     showToast(`保存失败：${e.message}`, 'err');
+    petReact('error', { targetEl: $('btn-save-guardrails') });
   }
 }
 
@@ -1347,6 +1521,7 @@ async function sendSandbox() {
   btn.disabled = true;
   txtEl.value = '';
   setSandboxImage(null);
+  petReact('sandbox_thinking', { targetEl: btn });
 
   try {
     const fd = new FormData();
@@ -1363,9 +1538,11 @@ async function sendSandbox() {
     const stkHtml = res.sticker_file
       ? `<div style="margin-top:8px;"><img src="/stickers/${encodeURIComponent(res.sticker_file)}" style="max-height:140px; border-radius:10px;" alt="${esc(res.sticker)}" /></div>`
       : '';
-    const memNote = res.memory_op && res.memory_op.action !== 'none'
-      ? ` · 记忆:${res.memory_op.action}`
-      : '';
+    const memNote = res.memory_saved
+      ? ` · 已自主写入记忆(${res.memory_op?.action || 'add'})`
+      : res.memory_op && res.memory_op.action !== 'none'
+        ? ` · 记忆:${res.memory_op.action}`
+        : '';
     const routeNote = res.routed_from ? ` · 容灾自 ${res.routed_from}` : '';
     thinking.innerHTML = `
       <div>${esc(res.reply || (res.sticker ? `[发送了表情包：${res.sticker}]` : '（空回复）'))}</div>
@@ -1374,9 +1551,14 @@ async function sendSandbox() {
     `;
     box.scrollTop = box.scrollHeight;
     await refreshAll({ silent: true });
+    petReact('sandbox_replied', {
+      targetEl: thinking,
+      text: res.memory_saved ? '回复送达！本鱼还顺手记下一条新记忆哦~' : undefined,
+    });
   } catch (e) {
     thinking.remove();
     showToast(`试聊失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn, text: `试聊出错啦：${e.message}` });
   } finally {
     btn.disabled = false;
     txtEl.focus();
@@ -1400,6 +1582,7 @@ function bindEvents() {
     state.selectedBackend = key;
     state.selectedModel = state.status?.available_backends?.[key]?.current_model || '';
     renderBackends(state.status);
+    petReact('model_pick', { targetEl: pill, text: `切到 ${pill.querySelector('.backend-pill-name span:last-child')?.textContent || key} 看看可选模型~` });
   });
 
   $('model-matrix').addEventListener('click', (e) => {
@@ -1407,24 +1590,41 @@ function bindEvents() {
     if (!chip) return;
     state.selectedModel = chip.dataset.model;
     renderModelMatrix();
+    petReact('model_pick', { targetEl: $('btn-switch-backend'), text: `选中 ${state.selectedModel} 了呀，点按钮就能立即生效！` });
   });
 
   $('btn-switch-backend').addEventListener('click', applyBackendSwitch);
   $('btn-save-routing').addEventListener('click', saveRoutingConfig);
-  ['rt-enabled', 'rt-fallback-1', 'rt-fallback-2'].forEach((id) => $(id).addEventListener('change', () => { state.routingDirty = true; }));
+  ['rt-enabled', 'rt-fallback-1', 'rt-fallback-2'].forEach((id) => $(id).addEventListener('change', (e) => {
+    state.routingDirty = true;
+    petReact('routing_edit', { targetEl: e.target });
+  }));
   $('rt-enabled').addEventListener('change', (e) => {
     $('rt-fallback-1').disabled = !e.target.checked;
     $('rt-fallback-2').disabled = !e.target.checked;
   });
   $('btn-refresh-quota').addEventListener('click', refreshQuota);
   $('btn-reset-sessions').addEventListener('click', resetSessions);
+  $('btn-quick-persona').addEventListener('click', () => switchTab('persona'));
+  $('btn-quick-stickers').addEventListener('click', () => switchTab('stickers'));
+  $('btn-quick-sandbox').addEventListener('click', () => switchTab('sandbox'));
 
   // 人设工坊
-  $('persona-editor').addEventListener('input', updatePersonaStats);
+  let personaReactTimer = null;
+  $('persona-editor').addEventListener('input', () => {
+    updatePersonaStats();
+    clearTimeout(personaReactTimer);
+    personaReactTimer = setTimeout(() => {
+      if (state.activeTab === 'persona' && $('persona-editor').value !== state.personaSavedText) {
+        petReact('persona_editing', { targetEl: $('btn-persona-save') });
+      }
+    }, 650);
+  });
   $('btn-persona-save').addEventListener('click', savePersona);
   $('btn-persona-discard').addEventListener('click', () => {
     $('persona-editor').value = state.personaSavedText;
     updatePersonaStats();
+    petReact('persona_discard', { targetEl: $('btn-persona-discard') });
   });
   $('persona-backups').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-rollback]');
@@ -1489,6 +1689,16 @@ function bindEvents() {
     renderScopes(state.status?.scopes || []);
     loadScopeData();
   });
+  $('mem-source-pills').addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-mem-source]');
+    if (!pill) return;
+    state.memorySource = pill.dataset.memSource;
+    document.querySelectorAll('#mem-source-pills .filter-pill').forEach((p) => {
+      p.classList.toggle('active', p === pill);
+    });
+    loadMemories();
+  });
+  $('btn-mem-refresh').addEventListener('click', () => loadScopeData());
   $('btn-mem-search').addEventListener('click', loadMemories);
   $('mem-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadMemories(); });
   $('btn-mem-add').addEventListener('click', addMemory);
@@ -1512,7 +1722,25 @@ function bindEvents() {
   });
 
   // 合规与护栏
-  $('gr-strict-tos').addEventListener('change', (e) => renderTosBanner(e.target.checked));
+  $('gr-strict-tos').addEventListener('change', (e) => {
+    renderTosBanner(e.target.checked);
+    petReact('guardrail_edit', {
+      targetEl: e.target,
+      text: e.target.checked ? '切回单人合规保护咯，记得点保存~' : '准备放开白名单群友 @ 啦，请记得保存哦~',
+    });
+  });
+  let guardrailReactTimer = null;
+  document.querySelectorAll('#tab-guardrails input').forEach((inp) => {
+    if (inp.id === 'gr-strict-tos') return;
+    inp.addEventListener('input', () => {
+      clearTimeout(guardrailReactTimer);
+      guardrailReactTimer = setTimeout(() => {
+        if (state.activeTab === 'guardrails') {
+          petReact('guardrail_edit', { targetEl: $('btn-save-guardrails') });
+        }
+      }, 650);
+    });
+  });
   $('btn-save-guardrails').addEventListener('click', saveGuardrails);
   $('btn-edit-spacetime').addEventListener('click', () => {
     switchTab('guardrails');
@@ -1578,6 +1806,7 @@ function bindEvents() {
 /* ==================== 启动引导 ==================== */
 (async function init() {
   bindEvents();
+  window.DafeiyuPet?.init?.();
   const navBreakpoint = window.matchMedia('(max-width: 900px)');
   navBreakpoint.addEventListener('change', () => setMobileSidebar(false));
   window.addEventListener('hashchange', () => switchTab(location.hash.slice(1), { updateHash: false }));

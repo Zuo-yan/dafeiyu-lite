@@ -416,11 +416,17 @@ class CoreTests(unittest.TestCase):
                     html = await r0.text()
                     self.assertNotIn("__ASSET_VERSION__", html)
                     self.assertIn(f"/assets/styles.css?v={__version__}", html)
+                    self.assertIn(f"/assets/pet.js?v={__version__}", html)
+                    self.assertIn("brand-gemini-grad", html)
 
                     ra = await client.get("/assets/styles.css")
                     self.assertEqual(ra.status, 200)
                     rb = await client.get("/assets/app.js")
                     self.assertEqual(rb.status, 200)
+                    rp = await client.get("/assets/pet.js")
+                    self.assertEqual(rp.status, 200)
+                    rback = await client.get("/assets/mascot_back.png")
+                    self.assertEqual(rback.status, 200)
                     rbad = await client.get("/assets/secret.py")
                     self.assertEqual(rbad.status, 400)
 
@@ -438,9 +444,13 @@ class CoreTests(unittest.TestCase):
 
                     r3 = await client.post("/api/memories", json={"scope_key": "group:g1", "content": "测试Web添加记忆"})
                     self.assertEqual(r3.status, 200)
+                    r3b = await client.post("/api/memories", json={"scope_key": "group:g1", "content": "最新一条Web记忆条目"})
+                    self.assertEqual(r3b.status, 200)
                     r4 = await client.get("/api/memories?scope=group:g1")
                     d4 = await r4.json()
-                    self.assertEqual(len(d4["items"]), 1)
+                    self.assertEqual(len(d4["items"]), 2)
+                    self.assertEqual(d4["items"][0]["content"], "最新一条Web记忆条目")
+                    self.assertEqual(d4["counts"]["manual"], 2)
 
                     r5 = await client.get("/api/guardrails")
                     self.assertEqual(r5.status, 200)
@@ -1088,6 +1098,101 @@ class CoreTests(unittest.TestCase):
             rec_after = store.get_sticker_by_alias("肥鱼测试")
             self.assertIsNotNone(rec_after)
             self.assertEqual(rec_after.tags, "用户自定义标签")
+
+    def test_memory_ordering_source_filter_near_dup_and_private_learning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LiteStore(Path(tmp) / "mem_v056.sqlite3")
+            # 1) 不同来源与更新时间，验证 list_memories 按最近更新倒序与 source 过滤
+            m_leg = store.add_memory("group:g1", "群里早期习惯用老台式机调试", source="legacy", category="legacy_note", now=100.0)
+            m_man = store.add_memory("group:g1", "佐言平时常用便携解码耳放听歌", source="manual", category="webui_note", now=200.0)
+            m_lrn = store.add_memory("group:g1", "小王最近换了一副开放式平板耳机", source="learned", category="group_note", now=300.0)
+            self.assertIsNotNone(m_leg)
+            self.assertIsNotNone(m_man)
+            self.assertIsNotNone(m_lrn)
+
+            ordered = store.list_memories("group:g1")
+            self.assertEqual([m.id for m in ordered], [m_lrn, m_man, m_leg])
+
+            learned_only = store.list_memories("group:g1", source="learned")
+            self.assertEqual(len(learned_only), 1)
+            self.assertEqual(learned_only[0].id, m_lrn)
+
+            counts = store.count_memories_by_source("group:g1")
+            self.assertEqual(counts, {"all": 3, "learned": 1, "manual": 1, "legacy": 1})
+
+            # 2) 近重复写入应被自动拦截，但完全不同的事实可正常写入
+            dup_id = store.add_memory("group:g1", "小王最近换了一副开放式平板大耳机", source="learned", now=310.0)
+            self.assertIsNone(dup_id)
+            diff_id = store.add_memory("group:g1", "本周五晚上大家一起去吃潮汕牛肉火锅", source="learned", now=320.0)
+            self.assertIsNotNone(diff_id)
+
+            # 3) search_memories 对短闲聊问题也能同时保底召回最新 learned 与 manual 记忆
+            recalled = store.search_memories("group:g1", "在吗？", limit=5)
+            recalled_ids = {m.id for m in recalled}
+            self.assertIn(diff_id, recalled_ids)
+            self.assertIn(m_man, recalled_ids)
+
+            # 4) list_scopes 统计 learned_memories 且按最近活跃排序
+            store.append_turn("private:owner", role="user", sender_id="owner", sender_label="佐言", content="私聊测试", created_at=500.0)
+            scopes = store.list_scopes()
+            self.assertEqual(scopes[0]["scope_key"], "private:owner")
+            g1_scope = next(s for s in scopes if s["scope_key"] == "group:g1")
+            self.assertEqual(g1_scope["learned_memories"], 2)
+
+            # 5) 私聊在开启 allow_memory_write 时允许独立学习并严格隔离
+            cfg = AppConfig()
+            persona = load_persona_text(cfg.persona_path)
+            schema = load_reply_schema(cfg.schema_path)
+            priv_bundle = build_turn_prompt(
+                persona_text=persona,
+                schema=schema,
+                scope_type="private",
+                scope_name="主人私聊",
+                sender_label="佐言",
+                is_owner=True,
+                current_text="帮我记住我周三去出差",
+                recent_turns=[],
+                recalled_memories=[],
+                quoted_ref=None,
+                quoted_raw_text="",
+                image_status="none",
+                available_stickers=(),
+                allow_memory_write=True,
+            )
+            self.assertIn("记忆仅限本私聊独立存储", priv_bundle.prompt_text)
+            self.assertIn("主动学习与记忆纠错规则", priv_bundle.prompt_text)
+
+    def test_webui_memories_source_filter_and_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                runtime_dir=root / "runtime",
+                db_path=root / "runtime" / "mem_api.sqlite3",
+                persona_path=root / "persona.md",
+                persona_backup_dir=root / "runtime" / "backups",
+                settings_path=root / "runtime" / "settings.json",
+                stickers_dir=root / "stickers",
+                agy_sandbox_dir=root / "runtime" / "agy",
+                codex_sandbox_dir=root / "runtime" / "codex",
+                gemini_sandbox_dir=root / "runtime" / "gemini",
+            )
+            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            hub = RuntimeHub(cfg, load_persisted=False)
+            hub.store.add_memory("group:g_api", "历史记忆一条", source="legacy", now=100.0)
+            hub.store.add_memory("group:g_api", "自主学习新梗一条", source="learned", now=200.0)
+
+            async def _run() -> None:
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    res_learned = await client.get("/api/memories?scope=group:g_api&source=learned")
+                    self.assertEqual(res_learned.status, 200)
+                    d_learned = await res_learned.json()
+                    self.assertEqual(len(d_learned["items"]), 1)
+                    self.assertEqual(d_learned["items"][0]["source"], "learned")
+                    self.assertEqual(d_learned["counts"]["all"], 2)
+                    self.assertEqual(d_learned["counts"]["learned"], 1)
+
+            asyncio.run(_run())
 
 
 if __name__ == "__main__":
