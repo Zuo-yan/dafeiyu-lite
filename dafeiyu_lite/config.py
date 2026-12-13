@@ -16,7 +16,6 @@ PERSISTED_FIELDS = (
     "backend",
     "agy_model",
     "codex_effort",
-    "gemini_cli_model",
     "model_routing_enabled",
     "fallback_model_1",
     "fallback_model_2",
@@ -93,24 +92,6 @@ def resolve_agy_bin() -> str | None:
     return None
 
 
-def resolve_gemini_cli_bin() -> str | None:
-    """按环境变量、PATH 或常见用户安装目录解析官方 gemini CLI 可执行文件路径。"""
-    env_bin = os.environ.get("GEMINI_CLI_BIN", "").strip()
-    if env_bin and Path(env_bin).is_file():
-        return env_bin
-    in_path = shutil.which("gemini")
-    if in_path:
-        return in_path
-    for unix_cand in (
-        Path.home() / ".local" / "bin" / "gemini",
-        Path.home() / ".npm-global" / "bin" / "gemini",
-        Path("/usr/local/bin/gemini"),
-    ):
-        if unix_cand.is_file():
-            return str(unix_cand)
-    return None
-
-
 @dataclass(slots=True)
 class AppConfig:
     """轻量单服务运行配置。"""
@@ -120,8 +101,6 @@ class AppConfig:
     agy_bin: str | None = field(default_factory=resolve_agy_bin)
     codex_bin: str | None = field(default_factory=resolve_codex_bin)
     codex_effort: str = "low"
-    gemini_cli_bin: str | None = field(default_factory=resolve_gemini_cli_bin)
-    gemini_cli_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_GEMINI_MODEL", "auto"))
 
     data_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "data")
     runtime_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime")
@@ -135,7 +114,6 @@ class AppConfig:
 
     agy_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "agy-sandbox")
     codex_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "codex-sandbox")
-    gemini_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "gemini-sandbox")
 
     webui_host: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEBUI_HOST", "127.0.0.1"))
     webui_port: int = field(default_factory=lambda: int(os.environ.get("DAFEIYU_WEBUI_PORT", "18080")))
@@ -183,15 +161,18 @@ class AppConfig:
         self.stickers_dir.mkdir(parents=True, exist_ok=True)
         self.agy_sandbox_dir.mkdir(parents=True, exist_ok=True)
         self.codex_sandbox_dir.mkdir(parents=True, exist_ok=True)
-        self.gemini_sandbox_dir.mkdir(parents=True, exist_ok=True)
 
     def load_persisted_settings(self) -> None:
         """从 runtime/settings.json 加载用户通过 WebUI 定制的非敏感配置。"""
         if not self.settings_path.is_file():
+            if self.backend not in ("agy_acp", "codex_app_server"):
+                self.backend = "agy_acp"
             return
         try:
             raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            if self.backend not in ("agy_acp", "codex_app_server"):
+                self.backend = "agy_acp"
             return
         if not isinstance(raw, dict):
             return
@@ -208,6 +189,9 @@ class AppConfig:
                 setattr(self, key, float(val))
             elif isinstance(cur, str) and isinstance(val, str):
                 setattr(self, key, val.strip())
+        # 兼容清理已下线的历史后端配置（如 gemini_cli_acp），安全回退默认主后端
+        if self.backend not in ("agy_acp", "codex_app_server"):
+            self.backend = "agy_acp"
 
     def save_persisted_settings(self) -> None:
         """将非敏感配置持久化写入 runtime/settings.json。"""

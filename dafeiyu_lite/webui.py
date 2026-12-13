@@ -78,6 +78,7 @@ class WebUIServer:
         app = web.Application(client_max_size=12 * 1024 * 1024, middlewares=[auth.middleware()])
         app.router.add_get("/", self._handle_index)
         app.router.add_get("/assets/{file_name}", self._handle_asset_file)
+        app.router.add_get("/assets/pet/{file_name}", self._handle_pet_asset_file)
         app.router.add_get("/stickers/{file_name}", self._handle_sticker_file)
         app.router.add_get("/api/status", self._handle_status)
         app.router.add_post("/api/backend", self._handle_switch_backend)
@@ -140,6 +141,19 @@ class WebUIServer:
         if not path.is_file():
             raise web.HTTPNotFound(text="静态资源不存在")
         return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+    async def _handle_pet_asset_file(self, request: web.Request) -> web.StreamResponse:
+        raw_name = request.match_info["file_name"]
+        clean_name = Path(raw_name).name
+        if clean_name != raw_name or Path(clean_name).suffix.lower() != ".webm":
+            raise web.HTTPBadRequest(text="非法桌宠动画资源名")
+        path = ASSETS_DIR / "pet" / clean_name
+        if not path.is_file():
+            raise web.HTTPNotFound(text="桌宠动画资源不存在")
+        return web.FileResponse(
+            path,
+            headers={"Cache-Control": "public, max-age=604800"},
+        )
 
     async def _handle_sticker_file(self, request: web.Request) -> web.StreamResponse:
         raw_name = request.match_info["file_name"]

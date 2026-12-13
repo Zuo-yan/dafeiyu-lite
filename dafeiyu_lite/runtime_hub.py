@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
-from .backends import AgyAcpBackend, CodexAppServerBackend, GeminiCliAcpBackend, LLMBackend, ReplyRequest
+from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyRequest
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
 from .config import AppConfig
 from .guardrails import QuotaSnapshot, RateLimiter
@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 
 
 CODEX_EFFORTS: list[str] = ["low", "medium", "high"]
-GEMINI_CLI_MODELS: list[str] = ["auto", "gemini-2.5-pro", "gemini-2.5-flash"]
 
 
 @dataclass(slots=True)
@@ -78,8 +77,6 @@ class RuntimeHub:
             return AgyAcpBackend(self.config)
         if name == "codex_app_server":
             return CodexAppServerBackend(self.config)
-        if name == "gemini_cli_acp":
-            return GeminiCliAcpBackend(self.config)
         raise ValueError(f"不支持的后端类型: {name}")
 
     def current_model_label(self) -> str:
@@ -87,8 +84,6 @@ class RuntimeHub:
             return self.config.agy_model
         if self.config.backend == "codex_app_server":
             return f"codex({self.config.codex_effort})"
-        if self.config.backend == "gemini_cli_acp":
-            return self.config.gemini_cli_model
         return "unknown"
 
     def available_backends(self) -> dict[str, dict]:
@@ -99,23 +94,17 @@ class RuntimeHub:
         agy_models = list(self.agy_model_catalog) or [self.config.agy_model]
         return {
             "agy_acp": {
-                "label": "Google AI Pro (agy acp)",
+                "label": "Google AI Plan (agy acp)",
                 "available": bool(self.config.agy_bin),
                 "models": agy_models,
                 "model_labels": self.agy_model_catalog,
                 "current_model": self.config.agy_model,
             },
             "codex_app_server": {
-                "label": "OpenAI Codex (app-server)",
+                "label": "OpenAI GPT Plan (app-server)",
                 "available": bool(self.config.codex_bin),
                 "models": CODEX_EFFORTS,
                 "current_model": self.config.codex_effort,
-            },
-            "gemini_cli_acp": {
-                "label": "Gemini CLI (gemini --acp)",
-                "available": bool(self.config.gemini_cli_bin),
-                "models": GEMINI_CLI_MODELS,
-                "current_model": self.config.gemini_cli_model,
             },
         }
 
@@ -188,14 +177,13 @@ class RuntimeHub:
 
     async def switch_backend(self, backend_name: str, model_or_effort: str = "") -> dict:
         """在运行时热切换后端或模型，并持久化到 settings.json。"""
-        if backend_name not in ("agy_acp", "codex_app_server", "gemini_cli_acp"):
+        if backend_name not in ("agy_acp", "codex_app_server"):
             raise ValueError(f"未知后端: {backend_name}")
         async with self.limiter.lock:
             old_backend = self.backend
             old_name = self.config.backend
             old_agy = self.config.agy_model
             old_codex = self.config.codex_effort
-            old_gemini = self.config.gemini_cli_model
 
             self.config.backend = backend_name
             val = model_or_effort.strip()
@@ -204,8 +192,6 @@ class RuntimeHub:
                     self.config.agy_model = val
                 elif backend_name == "codex_app_server":
                     self.config.codex_effort = val
-                elif backend_name == "gemini_cli_acp":
-                    self.config.gemini_cli_model = val
 
             new_backend = self._build_backend(backend_name)
             try:
@@ -217,7 +203,6 @@ class RuntimeHub:
                 self.config.backend = old_name
                 self.config.agy_model = old_agy
                 self.config.codex_effort = old_codex
-                self.config.gemini_cli_model = old_gemini
                 await new_backend.close()
                 raise
             self.backend = new_backend

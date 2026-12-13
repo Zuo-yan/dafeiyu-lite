@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('', 'agy_acp', 'codex_app_server', 'gemini_cli_acp')]
+    [ValidateSet('', 'agy_acp', 'codex_app_server')]
     [string]$Backend = ''
 )
 

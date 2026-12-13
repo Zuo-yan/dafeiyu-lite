@@ -18,7 +18,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from dafeiyu_lite import __version__  # noqa: E402
-from dafeiyu_lite.backends import AgyAcpBackend, GeminiCliAcpBackend, ReplyRequest, ReplyResult  # noqa: E402
+from dafeiyu_lite.backends import AgyAcpBackend, ReplyRequest, ReplyResult  # noqa: E402
 from dafeiyu_lite.backends.agy_acp import filter_and_sort_models, parse_usage  # noqa: E402
 from dafeiyu_lite.config import AppConfig  # noqa: E402
 from dafeiyu_lite.guardrails import QuotaGuard, QuotaPool, QuotaSnapshot, RateLimiter  # noqa: E402
@@ -349,7 +349,6 @@ class CoreTests(unittest.TestCase):
                 stickers_dir=root / "stickers",
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
-                gemini_sandbox_dir=root / "runtime" / "gemini",
             )
             shutil.copy2(AppConfig().persona_path, cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
@@ -401,9 +400,21 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(cfg2.max_requests_per_hour, 42)
             self.assertEqual(cfg2.top_k_memories, 6)
 
-            # 4) GeminiCliAcpBackend 构造校验
-            g_backend = GeminiCliAcpBackend(cfg)
-            self.assertEqual(g_backend.backend_name, "gemini_cli_acp")
+            # 4) 仅暴露 Google AI Plan 与 OpenAI GPT Plan，且兼容迁移历史 gemini_cli_acp 配置
+            avail = hub.available_backends()
+            self.assertEqual(set(avail.keys()), {"agy_acp", "codex_app_server"})
+            self.assertIn("Google AI Plan", avail["agy_acp"]["label"])
+            self.assertIn("OpenAI GPT Plan", avail["codex_app_server"]["label"])
+            self.assertNotIn("gemini_cli_acp", avail)
+
+            legacy_settings = root / "legacy_settings.json"
+            legacy_settings.write_text(
+                json.dumps({"backend": "gemini_cli_acp", "gemini_cli_model": "auto"}),
+                encoding="utf-8",
+            )
+            cfg_legacy = AppConfig(settings_path=legacy_settings)
+            cfg_legacy.load_persisted_settings()
+            self.assertEqual(cfg_legacy.backend, "agy_acp")
 
             # 5) WebUI HTTP 接口全链路测试
             hub.store.upsert_sticker(alias="肥鱼心虚", file_name="x.jpg", fmt="jpg", tags="尴尬", scene="闯祸")
@@ -417,7 +428,8 @@ class CoreTests(unittest.TestCase):
                     self.assertNotIn("__ASSET_VERSION__", html)
                     self.assertIn(f"/assets/styles.css?v={__version__}", html)
                     self.assertIn(f"/assets/pet.js?v={__version__}", html)
-                    self.assertIn("brand-gemini-grad", html)
+                    self.assertIn("pet-video-a", html)
+                    self.assertIn("pet-menu", html)
 
                     ra = await client.get("/assets/styles.css")
                     self.assertEqual(ra.status, 200)
@@ -427,8 +439,19 @@ class CoreTests(unittest.TestCase):
                     self.assertEqual(rp.status, 200)
                     rback = await client.get("/assets/mascot_back.png")
                     self.assertEqual(rback.status, 200)
+                    for icon_name in ("icon_claude.png", "icon_openai.png", "icon_gemini.png"):
+                        ricon = await client.get(f"/assets/{icon_name}")
+                        self.assertEqual(ricon.status, 200)
+                    rwebm = await client.get("/assets/pet/idle_breathe.webm")
+                    self.assertEqual(rwebm.status, 200)
+                    rwebm_bad = await client.get("/assets/pet/bad.png")
+                    self.assertEqual(rwebm_bad.status, 400)
                     rbad = await client.get("/assets/secret.py")
                     self.assertEqual(rbad.status, 400)
+
+                    # 拒绝已下线的 gemini_cli_acp 切换请求
+                    r_bad_bk = await client.post("/api/backend", json={"backend": "gemini_cli_acp", "model": "auto"})
+                    self.assertEqual(r_bad_bk.status, 400)
 
                     r1 = await client.get("/api/status")
                     self.assertEqual(r1.status, 200)
@@ -523,7 +546,6 @@ class CoreTests(unittest.TestCase):
                 stickers_dir=root / "stickers",
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
-                gemini_sandbox_dir=root / "runtime" / "gemini",
             )
             shutil.copy2(AppConfig().persona_path, cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
@@ -951,7 +973,6 @@ class CoreTests(unittest.TestCase):
                 stickers_dir=root / "stickers",
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
-                gemini_sandbox_dir=root / "runtime" / "gemini",
             )
             shutil.copy2(AppConfig().persona_path, cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
@@ -1000,7 +1021,6 @@ class CoreTests(unittest.TestCase):
                 stickers_dir=root / "stickers",
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
-                gemini_sandbox_dir=root / "runtime" / "gemini",
             )
             shutil.copy2(AppConfig().persona_path, cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
@@ -1174,7 +1194,6 @@ class CoreTests(unittest.TestCase):
                 stickers_dir=root / "stickers",
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
-                gemini_sandbox_dir=root / "runtime" / "gemini",
             )
             shutil.copy2(AppConfig().persona_path, cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)

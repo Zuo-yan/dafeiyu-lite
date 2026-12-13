@@ -14,15 +14,14 @@
    - 前往 [QQ 开放平台](https://q.qq.com/) 创建官方机器人，取得 `AppID` 与 `AppSecret`。
    - 开通「群聊 @ 机器人消息」与「单聊（C2C）消息」事件与主动/被动发送、富媒体上传权限。
    - **必须将目标服务器的公网出口 IP 添加到 QQ 开放平台 IP 白名单**，否则连接网关或调用 API 会被拒绝。
-3. **官方模型 CLI 后端（三选一，默认 `agy_acp`）**：
-   - **Google Antigravity CLI (`agy`)**（默认）：使用即将运行服务的 Linux 用户登录个人订阅，确保以下命令在该用户下可正常返回：
+3. **官方模型 CLI 后端（二选一，默认 `agy_acp`）**：
+   - **Google AI Plan · Antigravity CLI (`agy`)**（默认）：使用即将运行服务的 Linux 用户登录个人订阅，确保以下命令在该用户下可正常返回：
      ```bash
      agy --version
      agy usage --json
      ```
-   - **OpenAI Codex CLI (`codex`)**：安装并登录官方 `codex`，确认 `codex app-server --help` 可用。
-   - **Gemini CLI (`gemini`)**：安装并登录官方 `gemini`，确认 `gemini --version` 可用。
-   - 程序会自动从 `PATH`、`~/.local/bin/`、`/usr/local/bin/` 发现二进制文件；若放在自定义位置，可在 `/etc/dafeiyu-lite.env` 中设置 `AGY_BIN` / `CODEX_BIN` / `GEMINI_CLI_BIN`。
+   - **OpenAI GPT Plan · Codex CLI (`codex`)**：安装并登录官方 `codex`，确认 `codex app-server --help` 可用。
+   - 程序会自动从 `PATH`、`~/.local/bin/`、`/usr/local/bin/` 发现二进制文件；若放在自定义位置，可在 `/etc/dafeiyu-lite.env` 中设置 `AGY_BIN` / `CODEX_BIN`。
 
 ---
 
@@ -98,7 +97,7 @@ sudo systemctl restart dafeiyu-lite.service
    ```bash
    curl -s http://127.0.0.1:18080/api/status
    ```
-   确认返回 JSON 中包含 `"version": "0.5.4"`、`"qq_ready": true`，且表情包库已通过 `data/stickers_manifest.json` 自动初始化完成。
+   确认返回 JSON 中包含最新 `"version"`、`"qq_ready": true`，且表情包库已通过 `data/stickers_manifest.json` 自动初始化完成。
 4. **通过 SSH 隧道访问控制台**（在个人电脑执行）：
    ```bash
    ssh -N -L 127.0.0.1:18080:127.0.0.1:18080 <你的服务器SSH别名或地址>

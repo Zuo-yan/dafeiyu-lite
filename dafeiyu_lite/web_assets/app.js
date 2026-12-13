@@ -40,7 +40,18 @@ const SANDBOX_IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp
 const $ = (id) => document.getElementById(id);
 const petReact = (eventName, payload = {}) => window.DafeiyuPet?.react?.(eventName, payload);
 
-/* ==================== AI 品牌内联 SVG Logo 系统 ==================== */
+/* ==================== AI 品牌精准本地 Logo 系统（严格同源，零外链） ==================== */
+const ASSET_VER_QUERY = (() => {
+  const href = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
+  return href.includes('?') ? '?' + href.split('?')[1] : '';
+})();
+
+const BRAND_ICON_SRC = {
+  claude: `/assets/icon_claude.png${ASSET_VER_QUERY}`,
+  gpt: `/assets/icon_openai.png${ASSET_VER_QUERY}`,
+  gemini: `/assets/icon_gemini.png${ASSET_VER_QUERY}`,
+};
+
 function getModelBrand(modelId, backendKey = '') {
   const low = String(modelId || '').toLowerCase();
   const bk = String(backendKey || '').toLowerCase();
@@ -54,14 +65,9 @@ function getModelBrand(modelId, backendKey = '') {
 }
 
 function brandIconHtml(brand, extraClass = '') {
-  const cls = ['brand-icon', brand, extraClass].filter(Boolean).join(' ');
-  if (brand === 'claude') {
-    return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" d="M12 2.2l1.6 6.2 5.3-3.6-3.1 5.5 6.2 1.7-6.2 1.7 3.1 5.5-5.3-3.6-1.6 6.2-1.6-6.2-5.3 3.6 3.1-5.5L2 12l6.2-1.7-3.1-5.5 5.3 3.6Z"/></svg>`;
-  }
-  if (brand === 'gpt') {
-    return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="#10A37F" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2c2.1 0 3.9 1.2 4.7 3l3.1 1.8c1.4.8 2.2 2.3 2.2 4 0 1-.3 2-.9 2.8.6.8.9 1.8.9 2.8 0 2.6-2.1 4.7-4.7 4.7-.8 0-1.6-.2-2.3-.6-.7.4-1.5.6-2.3.6-2.1 0-3.9-1.2-4.7-3L4.9 17.5c-1.4-.8-2.2-2.3-2.2-4 0-1 .3-2 .9-2.8-.6-.8-.9-1.8-.9-2.8 0-2.6 2.1-4.7 4.7-4.7.8 0 1.6.2 2.3.6.7-.4 1.5-.6 2.3-.6Z"/><circle cx="12" cy="12" r="2.7"/></g></svg>`;
-  }
-  return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C12.8 7.5 16.5 11.2 22 12C16.5 12.8 12.8 16.5 12 22C11.2 16.5 7.5 12.8 2 12C7.5 11.2 11.2 7.5 12 2Z" fill="url(#brand-gemini-grad)"/></svg>`;
+  const key = BRAND_ICON_SRC[brand] ? brand : 'gemini';
+  const cls = ['brand-icon', key, extraClass].filter(Boolean).join(' ');
+  return `<img class="${cls}" src="${BRAND_ICON_SRC[key]}" alt="" aria-hidden="true" draggable="false" />`;
 }
 
 function brandPairHtml(brands, extraClass = '') {
@@ -279,15 +285,14 @@ function renderQuota(quota) {
   const liveKey = s?.backend === 'codex_app_server' ? 'claude' : quota?.active_pool || getPoolKeyForModel(s?.model);
   const previewKey = state.selectedModel && (state.selectedBackend === 'codex_app_server' ? 'claude' : getPoolKeyForModel(state.selectedModel));
   const pools = quota?.pools?.length ? quota.pools : quota ? [{ ...quota, key: liveKey }] : [];
+  window.DafeiyuPet?.syncQuota?.(quota, { min5h, minWk, liveKey });
   $('quota-pools').innerHTML = ['gemini', 'claude'].map((key) => {
     const data = pools.find((p) => p.key === key);
-    // Gemini CLI reports a synthetic 100% when it only has hourly limiting.
-    const estimated = s?.backend === 'gemini_cli_acp' && !quota?.pools?.length;
-    const five = quotaPercent(estimated ? null : data?.five_hour_remaining_pct);
-    const week = quotaPercent(estimated ? null : data?.weekly_remaining_pct);
+    const five = quotaPercent(data?.five_hour_remaining_pct);
+    const week = quotaPercent(data?.weekly_remaining_pct);
     const live = !!s && liveKey === key;
     const preview = previewKey === key && (state.selectedBackend !== s?.backend || !live);
-    const status = preview ? '目标池' : estimated && live ? '按小时限流' : !data ? '待同步' : live ? '当前生效' : '备用池';
+    const status = preview ? '目标池' : !data ? '待同步' : live ? '当前生效' : '备用池';
     const name = key === 'gemini' ? 'Gemini' : 'Claude &amp; GPT';
     const poolLogo = key === 'gemini' ? brandIconHtml('gemini') : brandPairHtml(['claude', 'gpt']);
     return `<article class="pool-card ${key} ${preview ? 'preview-pool' : ''}">
@@ -324,8 +329,8 @@ function renderBackends(s) {
   pills.innerHTML = Object.entries(backends).map(([key, info]) => {
     const isSel = key === state.selectedBackend;
     const isLive = key === s.backend;
-    const shortTitle = key === 'agy_acp' ? 'Google AI Pro' : key === 'codex_app_server' ? 'OpenAI Codex' : 'Gemini CLI';
-    const proto = key === 'agy_acp' ? 'agy acp' : key === 'codex_app_server' ? 'app-server' : 'gemini --acp';
+    const shortTitle = key === 'agy_acp' ? 'Google AI Plan' : 'OpenAI GPT Plan';
+    const proto = key === 'agy_acp' ? 'agy acp' : 'app-server';
     const brand = key === 'codex_app_server' ? 'gpt' : 'gemini';
     return `
       <button type="button" class="backend-pill ${isSel ? 'selected' : ''} ${info.available ? '' : 'unavailable'}" data-backend="${esc(key)}">
@@ -629,7 +634,7 @@ async function refreshQuota() {
     if (state.status) state.status.quota = d.quota;
     renderQuota(d.quota);
     showToast(`配额已刷新：${d.quota.raw_summary}`, 'ok');
-    petReact('quota_done', { targetEl: $('quota-pools') });
+    petReact('quota_done', { targetEl: $('quota-pools'), quota: d.quota });
   } catch (e) {
     showToast(`刷新额度失败：${e.message}`, 'err');
     petReact('error', { targetEl: btn, text: `刷新配额失败啦：${e.message}` });

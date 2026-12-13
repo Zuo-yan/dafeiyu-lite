@@ -1,24 +1,24 @@
 # 大肥鱼轻量单服务版 (`dafeiyu-lite`)
 
-- **当前版本**：`0.5.6`
-- **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `codex_app_server`、`gemini_cli_acp`）
+- **当前版本**：`0.5.7`
+- **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `Google AI Plan` 与 `OpenAI GPT Plan`）
 - **内置控制台**：`http://127.0.0.1:18080/`（默认仅监听本机回环，通过 SSH 隧道或可选 Caddy Unix Socket 鉴权代理访问）
 
 本项目围绕 QQ 官方机器人接口的能力边界设计，聚焦单服务轻量常驻：内置短期上下文与话题边界控制、SQLite FTS5 相关性记忆检索与纠错、双向引用消息还原、30 秒同群同人图文聚合、30 张「大肥鱼专属」静/动图表情包库以及本地集成的「肥鱼海屿手账」二次元萌系手账风 WebUI 控制台。
 
 ---
 
-## 1. 核心能力 (`v0.5.6`)
+## 1. 核心能力 (`v0.5.7`)
 
-1. **三官方协议后端运行时热切换**：
-   - `agy_acp`（官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
-   - `codex_app_server`（官方 `codex app-server --stdio`）：单常驻进程复用额度查询与对话；
-   - `gemini_cli_acp`（官方 `gemini --acp`）：同协议标准接入，可随时在 WebUI 一键切换。
+1. **双官方协议后端运行时热切换（Google AI Plan / OpenAI GPT Plan）**：
+   - `agy_acp`（Google AI Plan · 官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
+   - `codex_app_server`（OpenAI GPT Plan · 官方 `codex app-server --stdio`）：单常驻进程复用额度查询与对话。
 2. **专属表情包库与开箱即用种子清单（含 GIF / WebP 动图）**：
    - 内置 `data/stickers/` 表情包图片资产与 `data/stickers_manifest.json` 元数据种子清单；
    - 首次启动时由 `dafeiyu_lite/sticker_seed.py` 幂等导入至 SQLite FTS5 索引（仅补充缺失别名，绝不覆盖你在 WebUI 中修改过的标签与启停状态），支持按对话语境检索、最近轮次防复读冷却及 QQ 官方 `file_type=1` 富媒体直发。
 3. **内置可定制 WebUI（`http://127.0.0.1:18080/`）**：
-   - 「肥鱼海屿手账」二次元萌系手账风界面，集成大肥鱼三视图透明立绘、「小板凳上的大肥鱼」互动桌宠引擎（主动下板凳散步、原地留空凳、全站操作伴随与粒子反馈、拖拽 Q 弹回弹）、Gemini/Claude/GPT 品牌 SVG Logo、执勤手账护栏摘要卡、航空明信片双地时空同步与同心双环配额仪表盘；
+   - 「肥鱼海屿手账」二次元萌系手账风界面，集成 33 段透明背景 VP9 动作动画（精选自 MIT 协议开源项目 [`PC2005-cloud/dsh-pet`](https://github.com/PC2005-cloud/dsh-pet)，详见 `dafeiyu_lite/web_assets/pet/CREDITS.md`），采用 A/B 双 `<video>` 零闪烁无缝缓冲驱动「小板凳上的大肥鱼」活体桌宠（板凳实时呼吸整活、8 种即兴表演动作、连戳情绪升级链、三段式睡眠状态机、配额档位钱袋联动、过阻尼弹簧拖拽与速度倾斜抛掷、右键快捷互动菜单及 Safari/WebKit 自动静态降级防黑底）；
+   - 精准本地托管 Claude / OpenAI / Gemini 御三家品牌图标、执勤手账护栏摘要卡、航空明信片双地时空同步与同心双环配额仪表盘；
    - 长期记忆按最近更新倒序与来源筛选（自主学习 / 手动添加 / 历史导入），支持群聊纯文字引用与私聊独立作用域自主学习及近重复去重。
 4. **严格个人合规护栏（`strict_tos_mode = true`）与时空自知**：
    - 仅驱动未修改官方二进制，绝不提取/反代 OAuth Token；WebUI 默认仅监听 `127.0.0.1`，公网反代需开启 scrypt 会话鉴权并隔离沙箱接口；
@@ -31,9 +31,9 @@
 
 ```text
 dafeiyu-lite/
-├── dafeiyu_lite/          # 核心包（QQ 网关、RuntimeHub、WebUI、鉴权、三后端适配器、时空与表情包种子）
-│   ├── backends/          # agy_acp / codex_app_server / gemini_cli_acp
-│   └── web_assets/        # 零外链原生 HTML / CSS / JS 控制台前端（严格 CSP 兼容）
+├── dafeiyu_lite/          # 核心包（QQ 网关、RuntimeHub、WebUI、鉴权、双后端适配器、时空与表情包种子）
+│   ├── backends/          # agy_acp / codex_app_server
+│   └── web_assets/        # 零外链原生 HTML / CSS / JS 与透明 WebM 桌宠动画（严格 CSP 兼容）
 ├── data/
 │   ├── persona_v2.md      # 极简人设（< 1500 字节，运行时态信息每轮动态注入）
 │   ├── group_reply_schema.json
@@ -77,7 +77,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_local.ps1
 ### 3.3 离线单元测试与表情包清单维护
 
 ```bash
-# 运行离线单元测试（v0.5.6: 19 个核心用例）
+# 运行离线单元测试（v0.5.7: 19 个核心用例）
 python -m unittest discover -s tests -v
 
 # 若你在生产环境调整了表情包标签/新增了表情包，可只读导出刷新种子清单：
