@@ -161,20 +161,80 @@
                 <path d="m176 28 2.2 5.8L184 36l-5.8 2.2-2.2 5.8-2.2-5.8L168 36l5.8-2.2Z" fill="#f3b85d"/>
                 <path d="m36 96 1.6 4.4L42 102l-4.4 1.6L36 108l-1.6-4.4L30 102l4.4-1.6Z" fill="#70b4ea"/>
               </svg>
-              <div id="hero-stool-anchor" class="stool-stage hero-stool-stage" data-stool="hero" role="button" tabindex="0" aria-label="点击和小板凳上的大肥鱼互动，或叫回正在漫步的大肥鱼" title="点击小板凳与大肥鱼互动">
-                <div id="hero-stool-sitter" class="stool-sitter">
-                  <img class="hero-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="大肥鱼正面立绘" draggable="false" />
+              <div id="hero-stool-anchor" class="stool-stage hero-stool-stage" data-stool="hero" role="button" tabindex="0" aria-label="点击鱼缸与大肥鱼互动，或叫回爬出鱼缸的大肥鱼" title="点击鱼缸互动 · 拖拽可从鱼缸里捞起她">
+                <div class="tank-shell hero-tank-shell">
+                  <svg class="whale-tank-svg tank-back-svg" viewBox="0 0 210 142" fill="none" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="htb-glass" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="#f7fcff" stop-opacity="0.72"/>
+                        <stop offset="100%" stop-color="#dceeff" stop-opacity="0.56"/>
+                      </linearGradient>
+                      <linearGradient id="htb-water" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="#9ad7fa" stop-opacity="0.46"/>
+                        <stop offset="100%" stop-color="#5caee9" stop-opacity="0.62"/>
+                      </linearGradient>
+                      <linearGradient id="htb-sand" x1="0" y1="0" x2="1" y2="0">
+                        <stop offset="0%" stop-color="#f3dfc0"/>
+                        <stop offset="52%" stop-color="#f8e8ce"/>
+                        <stop offset="100%" stop-color="#edd3ae"/>
+                      </linearGradient>
+                      <linearGradient id="htb-wood" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="#dfa774"/>
+                        <stop offset="100%" stop-color="#b97d4d"/>
+                      </linearGradient>
+                      <clipPath id="htb-clip"><rect x="22" y="22" width="166" height="102" rx="16"/></clipPath>
+                    </defs>
+                    <ellipse cx="105" cy="134" rx="76" ry="6" fill="rgba(46,111,179,0.14)"/>
+                    <rect x="28" y="122" width="154" height="11" rx="5.5" fill="url(#htb-wood)" stroke="#955f35" stroke-width="1.6"/>
+                    <rect x="36" y="124.5" width="138" height="3" rx="1.5" fill="#f5cca2" opacity="0.65"/>
+                    <rect x="20" y="20" width="170" height="104" rx="18" fill="url(#htb-glass)" stroke="#8ec2ea" stroke-width="2"/>
+                    <g clip-path="url(#htb-clip)">
+                      <path d="M20 68 Q62 63 105 68 T190 67 L190 126 L20 126 Z" fill="url(#htb-water)"/>
+                      <path d="M52 24 L76 24 L62 118 L34 118 Z" fill="rgba(255,255,255,0.22)"/>
+                      <path d="M138 24 L154 24 L142 118 L124 118 Z" fill="rgba(255,255,255,0.14)"/>
+                      <!-- 海草与小珊瑚 -->
+                      <path d="M40 116 C35 102 45 92 40 78 C46 86 48 100 45 116 Z" fill="#52b89a" opacity="0.86"/>
+                      <path d="M48 117 C51 104 44 96 50 86 C54 94 55 105 52 117 Z" fill="#6fd0b3" opacity="0.85"/>
+                      <path d="M164 116 C160 104 166 95 162 84 C169 89 170 102 169 116 Z" fill="#f08ea4" opacity="0.86"/>
+                      <path d="M167 104 C174 99 178 94 176 87 C173 92 170 97 167 104 Z" fill="#f6a7b9" opacity="0.85"/>
+                      <!-- 底部细沙坡与鹅卵石 -->
+                      <path d="M20 111 Q68 105 112 112 T190 110 L190 126 L20 126 Z" fill="url(#htb-sand)"/>
+                      <path d="M22 115 Q70 110 116 116 T188 114" stroke="#e4c599" stroke-width="1.2" opacity="0.6"/>
+                      <ellipse cx="56" cy="116" rx="7" ry="4" fill="#9fb8cd"/>
+                      <ellipse cx="66" cy="118" rx="4.5" ry="2.8" fill="#c7d8e6"/>
+                      <ellipse cx="151" cy="116" rx="6" ry="3.6" fill="#d8b998"/>
+                      <circle cx="141" cy="118" r="2.8" fill="#9eb9ce"/>
+                    </g>
+                  </svg>
+
+                  <div id="hero-stool-sitter" class="stool-sitter">
+                    <img class="hero-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="鱼缸里的大肥鱼" draggable="false" />
+                  </div>
+
+                  <svg class="whale-tank-svg tank-front-inline-svg" viewBox="0 0 210 142" fill="none" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="htf-front-water" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="#9ad8ff" stop-opacity="0.22"/>
+                        <stop offset="100%" stop-color="#4e9fe2" stop-opacity="0.34"/>
+                      </linearGradient>
+                      <clipPath id="htf-clip"><rect x="22" y="22" width="166" height="102" rx="16"/></clipPath>
+                    </defs>
+                    <g clip-path="url(#htf-clip)">
+                      <g class="tank-water-wave">
+                        <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68 L202 128 L10 128 Z" fill="url(#htf-front-water)"/>
+                        <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68" stroke="rgba(255,255,255,0.88)" stroke-width="2" fill="none"/>
+                      </g>
+                      <circle class="tank-bubble tb-1" cx="44" cy="102" r="2.6" fill="rgba(255,255,255,0.8)" stroke="#bfe4ff" stroke-width="0.9"/>
+                      <circle class="tank-bubble tb-2" cx="158" cy="96" r="2.1" fill="rgba(255,255,255,0.78)" stroke="#bfe4ff" stroke-width="0.8"/>
+                      <circle class="tank-bubble tb-3" cx="62" cy="108" r="1.7" fill="rgba(255,255,255,0.72)"/>
+                      <path d="M29 30 L29 112" stroke="rgba(255,255,255,0.58)" stroke-width="3.2" stroke-linecap="round"/>
+                      <path d="M174 28 L161 52" stroke="rgba(255,255,255,0.34)" stroke-width="3" stroke-linecap="round"/>
+                    </g>
+                    <rect x="20" y="20" width="170" height="104" rx="18" stroke="#7cb6e6" stroke-width="2.4"/>
+                    <rect x="17" y="17.5" width="176" height="6" rx="3" fill="#e6f4ff" stroke="#7eb7e7" stroke-width="1.5"/>
+                  </svg>
                 </div>
-                <svg class="whale-stool-svg" viewBox="0 0 180 66" fill="none" aria-hidden="true">
-                  <ellipse cx="90" cy="58" rx="64" ry="7" fill="rgba(46,111,179,0.14)"/>
-                  <path d="M48 26 L36 55" stroke="#b67d4e" stroke-width="10" stroke-linecap="round"/>
-                  <path d="M132 26 L144 55" stroke="#b67d4e" stroke-width="10" stroke-linecap="round"/>
-                  <path d="M41 44 H139" stroke="#c88d5c" stroke-width="6.5" stroke-linecap="round"/>
-                  <rect x="26" y="13" width="128" height="17" rx="8.5" fill="#d99b66" stroke="#9e6739" stroke-width="2"/>
-                  <rect x="33" y="16" width="114" height="5.5" rx="2.7" fill="#f0bf90" opacity="0.72"/>
-                  <path d="M78 23.5c2.2-3 6-4.2 9.2-2.7 1.3.6 2.5 1 3.7.4.6-1.4 1.5-2.3 2.8-2.5-.2 1.7-.7 3.1-1.9 4.1.6 1.1.5 2.3.1 3.2-1.4-.3-2.2-1.2-2.6-2-2.2 2.4-6.3 3.4-9.5 2.1-1.1-.4-1.8-1.4-1.8-2.6Z" fill="#7c4f2b" opacity="0.45"/>
-                </svg>
-                <span id="hero-stool-empty-tag" class="stool-empty-tag">肥鱼溜达去啦 · 点凳叫回</span>
+                <span id="hero-stool-empty-tag" class="stool-empty-tag">肥鱼爬出鱼缸啦 · 点缸叫回</span>
               </div>
             </div>
           </article>
@@ -347,7 +407,7 @@
               <div>
                 <div class="row" style="gap:8px;">
                   <h2 class="card-title">执勤手账 · 防线与大肥鱼互动</h2>
-                  <span id="duty-pet-state" class="badge gemini">乖乖坐在小板凳上</span>
+                  <span id="duty-pet-state" class="badge gemini">乖乖泡在鱼缸里</span>
                 </div>
                 <div class="card-desc">实时防线摘要、长期记忆脉搏与桌宠互动快捷直达</div>
               </div>
@@ -787,26 +847,74 @@
   </div>
 </div>
 
-<!-- 跨页与滚动随行左下角小板凳（避开右下角 Toast 栈与操作按钮） -->
+<!-- 跨页与滚动随行左下角迷你玻璃鱼缸（避开右下角 Toast 栈与操作按钮） -->
 <div id="dock-stool" class="dock-stool" aria-hidden="true">
-  <div id="dock-stool-anchor" class="stool-stage dock-stool-stage" data-stool="dock" role="button" tabindex="0" aria-label="点击随行小板凳与大肥鱼互动，或叫回正在漫步的大肥鱼" title="点击小板凳与大肥鱼互动">
-    <div id="dock-stool-sitter" class="stool-sitter">
-      <img class="dock-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="大肥鱼随行坐姿" draggable="false" />
+  <div id="dock-stool-anchor" class="stool-stage dock-stool-stage" data-stool="dock" role="button" tabindex="0" aria-label="点击随行玻璃鱼缸与大肥鱼互动，或叫回爬出去的大肥鱼" title="点击随行鱼缸互动 · 拖拽捞起">
+    <div class="tank-shell dock-tank-shell">
+      <svg class="whale-tank-svg tank-back-svg dock-tank-svg" viewBox="0 0 210 142" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="dtb-glass" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#f7fcff" stop-opacity="0.74"/>
+            <stop offset="100%" stop-color="#dceeff" stop-opacity="0.58"/>
+          </linearGradient>
+          <linearGradient id="dtb-water" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#9ad7fa" stop-opacity="0.48"/>
+            <stop offset="100%" stop-color="#5caee9" stop-opacity="0.64"/>
+          </linearGradient>
+          <linearGradient id="dtb-sand" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="#f3dfc0"/>
+            <stop offset="52%" stop-color="#f8e8ce"/>
+            <stop offset="100%" stop-color="#edd3ae"/>
+          </linearGradient>
+          <linearGradient id="dtb-wood" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#dfa774"/>
+            <stop offset="100%" stop-color="#b97d4d"/>
+          </linearGradient>
+          <clipPath id="dtb-clip"><rect x="22" y="22" width="166" height="102" rx="16"/></clipPath>
+        </defs>
+        <ellipse cx="105" cy="134" rx="76" ry="6" fill="rgba(46,111,179,0.16)"/>
+        <rect x="28" y="122" width="154" height="11" rx="5.5" fill="url(#dtb-wood)" stroke="#955f35" stroke-width="1.6"/>
+        <rect x="20" y="20" width="170" height="104" rx="18" fill="url(#dtb-glass)" stroke="#8ec2ea" stroke-width="2"/>
+        <g clip-path="url(#dtb-clip)">
+          <path d="M20 68 Q62 63 105 68 T190 67 L190 126 L20 126 Z" fill="url(#dtb-water)"/>
+          <path d="M40 116 C35 102 45 92 40 78 C46 86 48 100 45 116 Z" fill="#52b89a" opacity="0.86"/>
+          <path d="M164 116 C160 104 166 95 162 84 C169 89 170 102 169 116 Z" fill="#f08ea4" opacity="0.86"/>
+          <path d="M20 111 Q68 105 112 112 T190 110 L190 126 L20 126 Z" fill="url(#dtb-sand)"/>
+          <ellipse cx="56" cy="116" rx="7" ry="4" fill="#9fb8cd"/>
+          <ellipse cx="151" cy="116" rx="6" ry="3.6" fill="#d8b998"/>
+        </g>
+      </svg>
+
+      <div id="dock-stool-sitter" class="stool-sitter">
+        <img class="dock-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="迷你鱼缸里的大肥鱼" draggable="false" />
+      </div>
+
+      <svg class="whale-tank-svg tank-front-inline-svg dock-tank-svg" viewBox="0 0 210 142" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="dtf-front-water" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#9ad8ff" stop-opacity="0.22"/>
+            <stop offset="100%" stop-color="#4e9fe2" stop-opacity="0.34"/>
+          </linearGradient>
+          <clipPath id="dtf-clip"><rect x="22" y="22" width="166" height="102" rx="16"/></clipPath>
+        </defs>
+        <g clip-path="url(#dtf-clip)">
+          <g class="tank-water-wave">
+            <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68 L202 128 L10 128 Z" fill="url(#dtf-front-water)"/>
+            <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68" stroke="rgba(255,255,255,0.88)" stroke-width="2" fill="none"/>
+          </g>
+          <circle class="tank-bubble tb-1" cx="44" cy="102" r="2.6" fill="rgba(255,255,255,0.8)" stroke="#bfe4ff" stroke-width="0.9"/>
+          <circle class="tank-bubble tb-2" cx="158" cy="96" r="2.1" fill="rgba(255,255,255,0.78)" stroke="#bfe4ff" stroke-width="0.8"/>
+          <path d="M29 30 L29 112" stroke="rgba(255,255,255,0.58)" stroke-width="3.2" stroke-linecap="round"/>
+        </g>
+        <rect x="20" y="20" width="170" height="104" rx="18" stroke="#7cb6e6" stroke-width="2.4"/>
+        <rect x="17" y="17.5" width="176" height="6" rx="3" fill="#e6f4ff" stroke="#7eb7e7" stroke-width="1.5"/>
+      </svg>
     </div>
-    <svg class="whale-stool-svg dock-stool-svg" viewBox="0 0 180 66" fill="none" aria-hidden="true">
-      <ellipse cx="90" cy="58" rx="64" ry="7" fill="rgba(46,111,179,0.16)"/>
-      <path d="M48 26 L36 55" stroke="#b67d4e" stroke-width="10" stroke-linecap="round"/>
-      <path d="M132 26 L144 55" stroke="#b67d4e" stroke-width="10" stroke-linecap="round"/>
-      <path d="M41 44 H139" stroke="#c88d5c" stroke-width="6.5" stroke-linecap="round"/>
-      <rect x="26" y="13" width="128" height="17" rx="8.5" fill="#d99b66" stroke="#9e6739" stroke-width="2"/>
-      <rect x="33" y="16" width="114" height="5.5" rx="2.7" fill="#f0bf90" opacity="0.72"/>
-      <path d="M78 23.5c2.2-3 6-4.2 9.2-2.7 1.3.6 2.5 1 3.7.4.6-1.4 1.5-2.3 2.8-2.5-.2 1.7-.7 3.1-1.9 4.1.6 1.1.5 2.3.1 3.2-1.4-.3-2.2-1.2-2.6-2-2.2 2.4-6.3 3.4-9.5 2.1-1.1-.4-1.8-1.4-1.8-2.6Z" fill="#7c4f2b" opacity="0.45"/>
-    </svg>
-    <span id="dock-stool-empty-tag" class="stool-empty-tag">肥鱼去溜达啦 · 点凳叫回</span>
+    <span id="dock-stool-empty-tag" class="stool-empty-tag">肥鱼爬出去溜达啦 · 点缸叫回</span>
   </div>
 </div>
 
-<!-- 全局活体桌宠层（A/B 双缓冲透明 WebM 动画：板凳上呼吸整活 + 下板凳漫步 + 拖拽抛掷 + 快捷互动菜单） -->
+<!-- 全局活体桌宠层（A/B 双缓冲透明 WebM 动画：缸内冒泡整活 + 爬出鱼缸 + 跳回入水 + 拖拽捞起） -->
 <div id="pet-actor" class="pet-actor" aria-hidden="true">
   <div id="pet-bubble" class="pet-bubble"><span id="pet-bubble-text"></span></div>
   <div id="pet-fx-layer" class="pet-fx-layer"></div>
@@ -815,10 +923,36 @@
       <video id="pet-video-a" class="pet-video" muted playsinline preload="auto" disablepictureinpicture disableremoteplayback controlslist="nodownload noplaybackrate noremoteplayback" aria-hidden="true"></video>
       <video id="pet-video-b" class="pet-video" muted playsinline preload="auto" disablepictureinpicture disableremoteplayback controlslist="nodownload noplaybackrate noremoteplayback" aria-hidden="true"></video>
       <img id="pet-sprite" class="pet-fallback-sprite" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="大肥鱼桌宠" draggable="false" />
-      <div id="pet-hit" class="pet-hit" role="button" tabindex="0" aria-label="大肥鱼互动桌宠：轻点互动，拖拽拎起，右键打开动作菜单" title="轻点互动 · 拖拽拎起 · 右键动作菜单"></div>
+      <div id="pet-hit" class="pet-hit" role="button" tabindex="0" aria-label="大肥鱼互动桌宠：轻点互动，拖拽从鱼缸捞起，右键打开动作菜单" title="轻点互动 · 拖拽从鱼缸捞起 · 右键动作菜单"></div>
     </div>
   </div>
   <div id="pet-shadow" class="pet-shadow"></div>
+</div>
+
+<!-- 全局鱼缸前玻璃固定覆盖层：活体泡缸与爬缸前半段时包裹下半身，越壁瞬间由 #pet-actor.outside-tank 跃出缸外 -->
+<div id="tank-front-overlay" class="tank-front-overlay" aria-hidden="true">
+  <svg class="tank-front-overlay-svg" viewBox="0 0 210 142" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="ovf-front-water" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#9ad8ff" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#4e9fe2" stop-opacity="0.34"/>
+      </linearGradient>
+      <clipPath id="ovf-clip"><rect x="22" y="22" width="166" height="102" rx="16"/></clipPath>
+    </defs>
+    <g clip-path="url(#ovf-clip)">
+      <g class="tank-water-wave">
+        <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68 L202 128 L10 128 Z" fill="url(#ovf-front-water)"/>
+        <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68" stroke="rgba(255,255,255,0.9)" stroke-width="2" fill="none"/>
+      </g>
+      <circle class="tank-bubble tb-1" cx="44" cy="102" r="2.6" fill="rgba(255,255,255,0.82)" stroke="#bfe4ff" stroke-width="0.9"/>
+      <circle class="tank-bubble tb-2" cx="158" cy="96" r="2.1" fill="rgba(255,255,255,0.8)" stroke="#bfe4ff" stroke-width="0.8"/>
+      <circle class="tank-bubble tb-3" cx="62" cy="108" r="1.7" fill="rgba(255,255,255,0.74)"/>
+      <path d="M29 30 L29 112" stroke="rgba(255,255,255,0.58)" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M174 28 L161 52" stroke="rgba(255,255,255,0.34)" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <rect x="20" y="20" width="170" height="104" rx="18" stroke="#7cb6e6" stroke-width="2.4"/>
+    <rect x="17" y="17.5" width="176" height="6" rx="3" fill="#e6f4ff" stroke="#7eb7e7" stroke-width="1.5"/>
+  </svg>
 </div>
 
 <!-- 大肥鱼右键 / 快捷动作菜单 -->
@@ -839,7 +973,7 @@
     <button type="button" class="pet-menu-chip" data-pet-clip="act_stretch">伸懒腰</button>
   </div>
   <div class="pet-menu-divider"></div>
-  <button id="pet-menu-roam" type="button" class="pet-menu-item" role="menuitem">下板凳溜达一圈</button>
+  <button id="pet-menu-roam" type="button" class="pet-menu-item" role="menuitem">爬出鱼缸溜达一圈</button>
   <button id="pet-menu-quota" type="button" class="pet-menu-item" role="menuitem">播报双池订阅配额</button>
   <button id="pet-menu-sleep" type="button" class="pet-menu-item" role="menuitem">哄大肥鱼打个盹</button>
   <button id="pet-menu-sound" type="button" class="pet-menu-item" role="menuitem">点击萌音效：开</button>
