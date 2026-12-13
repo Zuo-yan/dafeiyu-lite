@@ -7,16 +7,6 @@
 <link rel="stylesheet" href="/assets/styles.css?v=__ASSET_VERSION__" />
 </head>
 <body>
-<!-- 全局共享 SVG 滤镜定义（零外链，兼容严格 CSP） -->
-<svg class="svg-defs" width="0" height="0" aria-hidden="true">
-  <defs>
-    <filter id="pet-alpha-fix">
-      <feComponentTransfer>
-        <feFuncA type="linear" slope="1" intercept="-0.0039215686"/>
-      </feComponentTransfer>
-    </filter>
-  </defs>
-</svg>
 <div class="app-shell">
   <!-- 左侧手账索引侧边栏 -->
   <aside id="sidebar" class="sidebar" aria-label="主导航">
@@ -791,9 +781,7 @@
 
 <!-- 全局活体桌宠层（A/B 双缓冲透明 WebM 动画：板凳上呼吸整活 + 下板凳漫步 + 拖拽抛掷 + 快捷互动菜单） -->
 <div id="pet-actor" class="pet-actor" aria-hidden="true">
-  <div id="pet-bubble" class="pet-bubble">
-    <span id="pet-bubble-text"></span>
-  </div>
+  <div id="pet-bubble" class="pet-bubble"><span id="pet-bubble-text"></span></div>
   <div id="pet-fx-layer" class="pet-fx-layer"></div>
   <div id="pet-body" class="pet-body">
     <div id="pet-stage" class="pet-stage">

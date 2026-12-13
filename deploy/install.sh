@@ -186,7 +186,7 @@ if [[ "$HAS_CREDS" == "1" ]]; then
 else
     echo "部署完成（服务暂未启动，因 ${ENV_FILE} 中的 QQ_APP_ID / QQ_APP_SECRET 为空）。"
     echo "下一步："
-    echo "  1. 使用 ${DAFEIYU_USER} 用户登录所需 CLI（如 agy login / codex login / gemini）。"
+    echo "  1. 使用 ${DAFEIYU_USER} 用户登录所需 CLI（如 agy login / codex login）。"
     echo "  2. 编辑 ${ENV_FILE} 填写 QQ_APP_ID、QQ_APP_SECRET 与 OpenID。"
     echo "  3. 执行：sudo systemctl restart dafeiyu-lite.service"
 fi

@@ -1,6 +1,6 @@
 # 大肥鱼轻量单服务版 (`dafeiyu-lite`)
 
-- **当前版本**：`0.5.7`
+- **当前版本**：`0.5.8`
 - **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `Google AI Plan` 与 `OpenAI GPT Plan`）
 - **内置控制台**：`http://127.0.0.1:18080/`（默认仅监听本机回环，通过 SSH 隧道或可选 Caddy Unix Socket 鉴权代理访问）
 
@@ -8,7 +8,7 @@
 
 ---
 
-## 1. 核心能力 (`v0.5.7`)
+## 1. 核心能力 (`v0.5.8`)
 
 1. **双官方协议后端运行时热切换（Google AI Plan / OpenAI GPT Plan）**：
    - `agy_acp`（Google AI Plan · 官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
@@ -77,7 +77,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_local.ps1
 ### 3.3 离线单元测试与表情包清单维护
 
 ```bash
-# 运行离线单元测试（v0.5.7: 19 个核心用例）
+# 运行离线单元测试（v0.5.8: 19 个核心用例）
 python -m unittest discover -s tests -v
 
 # 若你在生产环境调整了表情包标签/新增了表情包，可只读导出刷新种子清单：

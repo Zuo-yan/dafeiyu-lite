@@ -1,7 +1,7 @@
 /**
  * 大肥鱼海屿手账活体桌宠引擎（v2 透明 WebM 双缓冲动画版）
  * 深度参考开源项目 PC2005-cloud/dsh-pet、UNICUS1221/dsh-desktop-pet、lilulj/dsh-dafeiyu-pet（均为 MIT 协议）
- * 严格遵循 Caddy CSP：零外链、零 blob:/createObjectURL、零内联事件属性
+ * 严格遵循 Caddy CSP：零外链、零内存对象 URL、零内联事件属性
  *
  * 核心特性：
  * - A/B 双 <video> 缓冲零闪烁无缝切换 33 段正版透明 VP9 动作动画（Safari/iOS WebKit 自动降级静态立绘防黑底）
@@ -293,7 +293,7 @@
           outgoing.classList.remove('is-front');
           outgoing.onended = null;
           setTimeout(() => {
-            if (this.front !== (targetIdx === 0 ? 1 : 0)) {
+            if (outgoing !== this.frontEl()) {
               outgoing.pause();
             }
           }, 170);
@@ -317,9 +317,17 @@
         incoming.removeEventListener('loadeddata', commitSwap);
         incoming.removeEventListener('canplay', commitSwap);
         incoming.removeEventListener('error', onErr);
+        const pendingCb = !loop ? this.onEnded : null;
+        this.onEnded = null;
         petState.videoFailCount += 1;
         if (petState.videoFailCount >= 4) {
           enableFallbackMode();
+          if (pendingCb) pendingCb();
+          return;
+        }
+        if (pendingCb) {
+          // 防止一次性状态机（如 sleep_start / sleep_end / performAct）因片段加载失败而永久卡死
+          pendingCb();
           return;
         }
         if (clipKey !== 'idle_breathe') {
@@ -374,12 +382,22 @@
     };
   }
 
+  function getTopbarBottom() {
+    const topbar = document.querySelector('.topbar');
+    if (!topbar) return 56;
+    const r = topbar.getBoundingClientRect();
+    return r.height > 0 ? Math.max(48, Math.ceil(r.bottom)) : 56;
+  }
+
   function isHeroStoolVisible() {
     if (petState.activeTab !== 'overview') return false;
     const heroAnchor = $('hero-stool-anchor');
     if (!heroAnchor) return false;
     const rect = heroAnchor.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && rect.bottom > 92 && rect.top < window.innerHeight - 54;
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const topbarBottom = getTopbarBottom();
+    // 当主小板凳滚近顶部固定导航栏时提前切换至左下角随行小板凳，防止桌宠头部穿模盖住顶栏
+    return rect.top >= topbarBottom - 6 && rect.bottom <= window.innerHeight + 24;
   }
 
   function getActiveStoolKey() {
@@ -397,16 +415,16 @@
     if (stoolSvg) {
       const sr = stoolSvg.getBoundingClientRect();
       if (sr.width > 0 && sr.height > 0) {
-        // 精确对准木板凳座面上沿（rect y=13/66 ≈ 顶部 26% 处）
+        // 精确对准木板凳座面上沿（hero 偏稳、dock 略抬以严丝合缝贴合小板凳上沿）
         return {
           x: sr.left + sr.width * 0.5,
-          y: sr.top + sr.height * (which === 'hero' ? 0.34 : 0.36),
+          y: sr.top + sr.height * (which === 'hero' ? 0.34 : 0.28),
         };
       }
     }
     return {
       x: rect.left + rect.width * 0.5,
-      y: rect.bottom - (which === 'hero' ? 32 : 20),
+      y: rect.bottom - (which === 'hero' ? 32 : 22),
     };
   }
 
@@ -501,19 +519,26 @@
       heroAnchor.classList.toggle('is-seated', seated && activeKey === 'hero');
       heroAnchor.classList.toggle('is-away', !seated && activeKey === 'hero');
       heroAnchor.classList.toggle('is-video-hosted', videoSeated && activeKey === 'hero');
+      heroAnchor.classList.toggle('is-relocated', activeKey !== 'hero');
     }
     if (dockAnchor) {
       dockAnchor.classList.toggle('is-seated', seated && activeKey === 'dock');
       dockAnchor.classList.toggle('is-away', !seated && activeKey === 'dock');
       dockAnchor.classList.toggle('is-video-hosted', videoSeated && activeKey === 'dock');
+      dockAnchor.classList.toggle('is-relocated', activeKey !== 'dock');
     }
 
     if (actor) {
-      const showActor = (!seated) || (videoSeated && !(activeKey === 'dock' && backdropOpen));
+      // 无论视频模式还是 Safari/降级静态坐姿，均保持 actor 容器可见以承载气泡与粒子特效；
+      // 静态坐姿通过 .static-seat 隐藏内部视频/立绘与命中区，避免与原生静态立绘重影
+      const hideForBackdrop = seated && backdropOpen;
+      const showActor = (!seated) || !hideForBackdrop;
       actor.classList.toggle('visible', showActor);
       actor.classList.toggle('is-seated', seated);
+      actor.classList.toggle('static-seat', seated && !videoSeated);
       actor.classList.toggle('fallback-mode', !petState.useVideo);
       actor.setAttribute('aria-hidden', String(!showActor));
+      if (hideForBackdrop) hideBubble();
 
       if (seated) {
         setActorSizeClass(activeKey);
@@ -635,13 +660,22 @@
   /* ==================== 手账气泡与粒子视觉特效 ==================== */
   function adjustBubblePosition() {
     const bubble = $('pet-bubble');
+    const actor = $('pet-actor');
     if (!bubble || !bubble.classList.contains('show')) return;
-    const margin = 126;
+    const halfW = Math.max(96, Math.round((bubble.offsetWidth || 190) * 0.5) + 12);
+    const minLeft = (window.innerWidth > 900 ? 236 : 10) + halfW;
+    const maxRight = window.innerWidth - halfW - 10;
     let shiftX = 0;
-    if (petState.x < margin) shiftX = Math.round(margin - petState.x);
-    else if (petState.x > window.innerWidth - margin) shiftX = Math.round(window.innerWidth - margin - petState.x);
+    if (petState.x < minLeft) shiftX = Math.round(minLeft - petState.x);
+    else if (petState.x > maxRight) shiftX = Math.round(maxRight - petState.x);
     bubble.style.setProperty('--bubble-shift-x', `${shiftX}px`);
-    bubble.classList.toggle('flip-down', petState.y < 215);
+
+    const bubbleBottomOffset = actor ? parseFloat(getComputedStyle(actor).getPropertyValue('--pet-bubble-y')) || 136 : 136;
+    const bubbleH = bubble.offsetHeight || 54;
+    const topbarBottom = getTopbarBottom();
+    const topEdge = petState.y - bubbleBottomOffset - bubbleH;
+    const canFlipDown = petState.y + 34 + bubbleH < window.innerHeight - 12;
+    bubble.classList.toggle('flip-down', topEdge < topbarBottom + 8 && canFlipDown);
   }
 
   function hideBubble() {
@@ -907,7 +941,12 @@
   function walkTo(targetX, targetY, { clamp = true, onArrive = null, endPose = 'front', moveStyle = null } = {}) {
     stopMotionLoops();
     if (petState.sleepPhase) wakeUp({ immediate: true, silent: true });
-    leaveStoolIfNeeded();
+    if (petState.mode === 'seated') {
+      leaveStoolIfNeeded();
+    } else {
+      petState.mode = 'walking';
+      syncDutyIndicators();
+    }
     restTiltSmooth();
 
     const target = clamp ? clampPosition(targetX, targetY) : { x: targetX, y: targetY };
@@ -1080,7 +1119,6 @@
     const rx = minX + Math.random() * Math.max(20, maxX - minX);
     const ry = Math.max(minY, maxY - 190 + Math.random() * 165);
 
-    petState.mode = 'walking';
     const chosenStyle = style || pickOne(MOVE_STYLES);
     const line = text || maybeKaomoji(pickOne(ROAM_LINES), 0.5);
     say(line, stayMs + 500);
@@ -1786,8 +1824,23 @@
 
     window.addEventListener('scroll', scheduleViewportSync, { passive: true });
     window.addEventListener('resize', scheduleViewportSync, { passive: true });
+    $('dock-stool')?.addEventListener('transitionend', (e) => {
+      if (e.propertyName === 'transform' && petState.mode === 'seated' && petState.seatHost === 'dock') {
+        const seatPt = getStoolSeatPoint('dock');
+        petState.x = seatPt.x;
+        petState.y = seatPt.y;
+        renderActorTransform();
+      }
+    });
     window.addEventListener('pointerdown', () => {
       petState.lastInteractionAt = Date.now();
+      // 若浏览器初始限制了无交互自动播放，首次点击后自动恢复活体动画播放
+      if (petState.useVideo && petState.videoReady && !document.hidden) {
+        const front = player.frontEl();
+        if (front && front.paused) {
+          front.play().catch(() => {});
+        }
+      }
     }, { passive: true });
 
     document.addEventListener('visibilitychange', () => {

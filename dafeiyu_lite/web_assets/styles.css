@@ -919,7 +919,8 @@ code {
 }
 
 .stool-stage.is-away .stool-sitter,
-.stool-stage.is-video-hosted .stool-sitter {
+.stool-stage.is-video-hosted .stool-sitter,
+.stool-stage.is-relocated .stool-sitter {
   opacity: 0;
   pointer-events: none;
 }
@@ -2645,8 +2646,8 @@ tbody tr:hover td {
 .pet-actor.size-dock {
   --pet-w: 204px;
   --pet-h: 115px;
-  --pet-pad-b: 10px;
-  --pet-bubble-y: 108px;
+  --pet-pad-b: 7px;
+  --pet-bubble-y: 106px;
 }
 
 .pet-actor.size-roam {
@@ -2671,6 +2672,16 @@ tbody tr:hover td {
 
 .pet-actor.is-seated .pet-shadow {
   opacity: 0;
+}
+
+/* Safari / 降级静态坐姿：仅隐藏 actor 内部画布与命中区（由板凳静态立绘承接），保留气泡与粒子特效可见 */
+.pet-actor.is-seated.static-seat .pet-stage {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pet-actor.is-seated.static-seat .pet-hit {
+  pointer-events: none;
 }
 
 .pet-body {
@@ -2838,11 +2849,15 @@ tbody tr:hover td {
   font-weight: 600;
   line-height: 1.48;
   text-align: center;
-  white-space: pre-line;
   opacity: 0;
   pointer-events: none;
   transform: translateX(calc(-50% + var(--bubble-shift-x, 0px))) translateY(6px) scale(0.92);
   transition: opacity 180ms ease, transform 200ms var(--ease-out), background-color 180ms ease, border-color 180ms ease;
+}
+
+#pet-bubble-text {
+  display: block;
+  white-space: pre-line;
 }
 
 .pet-bubble.show {
@@ -2870,7 +2885,11 @@ tbody tr:hover td {
 
 .pet-bubble.flip-down {
   bottom: auto;
-  top: 14px;
+  top: 20px;
+}
+
+.pet-actor.is-seated .pet-bubble.flip-down {
+  top: 34px;
 }
 
 /* 右键 / 快捷动作菜单 */
