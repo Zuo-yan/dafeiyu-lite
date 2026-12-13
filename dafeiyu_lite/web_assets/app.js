@@ -441,6 +441,10 @@ function renderModelMatrix() {
           <div class="family-info"><span class="family-name">${brandIconHtml(cliBrand, 'sm')}<span>${esc(info.label)}</span></span></div>
           <div class="tier-group">${chipsHtml}</div>
         </div>
+        <div class="codex-note-card">
+          <strong>OpenAI GPT Plan（codex app-server 常驻协议）</strong>
+          通过单常驻进程复用 5 小时 / 本周独立配额查询与对话上下文，切换后自动隔离沙箱目录，支持与 Gemini 池独立运行。
+        </div>
       </div>
     `;
   }
@@ -589,6 +593,7 @@ async function refreshAll({ silent = false } = {}) {
     renderDutySummary(s);
     renderSpacetime(s.spacetime);
     $('sync-time').textContent = new Date().toLocaleTimeString('zh-CN', {hour12: false}) + ' 更新';
+    renderRoutingHealth(s.recent_metrics || []);
     renderMetrics(s.recent_metrics || []);
     renderScopes(s.scopes || []);
 
@@ -795,6 +800,67 @@ function renderDutySummary(s) {
   const gap = s.guardrails?.sticker_min_gap_turns ?? 2;
   const maxCand = s.guardrails?.max_sticker_candidates ?? 12;
   stkEl.textContent = `软冷却 ${gap} 轮 · 候选 ${maxCand} 张`;
+}
+
+/* ==================== 链路执勤脉搏（基于 recent_metrics，零新增接口） ==================== */
+function formatLatencySec(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+}
+
+function renderRoutingHealth(metrics) {
+  const rateEl = $('rt-health-rate');
+  const fallbackEl = $('rt-health-fallback');
+  const latencyEl = $('rt-health-latency');
+  const stripEl = $('rt-heartbeat-strip');
+  if (!rateEl || !fallbackEl || !latencyEl || !stripEl) return;
+
+  const list = Array.isArray(metrics) ? metrics : [];
+  const total = list.length;
+  const okCount = list.filter((m) => !!m.ok).length;
+  const routedCount = list.filter((m) => !!m.ok && typeof m.note === 'string' && m.note.startsWith('已路由')).length;
+  const validLatencies = list
+    .filter((m) => !!m.ok && Number(m.latency_ms) > 0)
+    .map((m) => Number(m.latency_ms));
+
+  if (!total) {
+    rateEl.textContent = '待采样';
+    rateEl.className = 'rh-v tabular';
+    fallbackEl.textContent = '0 次回退';
+    fallbackEl.className = 'rh-v tabular';
+    latencyEl.textContent = '—';
+  } else {
+    const pct = ((okCount / total) * 100).toFixed(1);
+    rateEl.textContent = `${pct}% · ${okCount}/${total}`;
+    rateEl.className = `rh-v tabular ${okCount === total ? 'ok' : okCount / total >= 0.85 ? 'warn' : 'err'}`;
+    fallbackEl.textContent = routedCount > 0 ? `${routedCount} 次自动接管` : '0 次回退';
+    fallbackEl.className = `rh-v tabular ${routedCount > 0 ? 'warn' : 'ok'}`;
+    if (validLatencies.length) {
+      const avg = validLatencies.reduce((a, b) => a + b, 0) / validLatencies.length;
+      const peak = Math.max(...validLatencies);
+      latencyEl.textContent = `均值 ${formatLatencySec(avg)} · 峰值 ${formatLatencySec(peak)}`;
+    } else {
+      latencyEl.textContent = '—';
+    }
+  }
+
+  // recent_metrics 为倒序（索引 0 最新），此处反转为从左到右：较早 -> 最新
+  const slotsCount = 24;
+  const recentChrono = list.slice(0, slotsCount).reverse();
+  const emptyCount = Math.max(0, slotsCount - recentChrono.length);
+  const parts = [];
+  for (let i = 0; i < emptyCount; i += 1) {
+    parts.push('<span class="hb-slot empty" role="listitem" title="暂无历史样本"></span>');
+  }
+  for (const m of recentChrono) {
+    const isRouted = !!m.ok && typeof m.note === 'string' && m.note.startsWith('已路由');
+    const cls = !m.ok ? 'err' : isRouted ? 'routed' : 'ok';
+    const stateText = !m.ok ? `异常（${m.note || '失败'}）` : isRouted ? `接管（${m.note}）` : '直出成功';
+    const msText = Number(m.latency_ms) > 0 ? `${Math.round(Number(m.latency_ms))}ms` : '-';
+    const tip = `${m.ts || ''} · ${m.model || ''} · ${msText} · ${stateText}`;
+    parts.push(`<span class="hb-slot ${cls}" role="listitem" title="${esc(tip)}"></span>`);
+  }
+  stripEl.innerHTML = parts.join('');
 }
 
 function renderMetrics(list) {
