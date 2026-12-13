@@ -1,0 +1,218 @@
+"""应用配置、持久化非敏感设置与官方二进制发现。"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+
+# 仅持久化非敏感运行选项，严禁保存任何密钥或 OpenID
+PERSISTED_FIELDS = (
+    "backend",
+    "agy_model",
+    "codex_effort",
+    "gemini_cli_model",
+    "model_routing_enabled",
+    "fallback_model_1",
+    "fallback_model_2",
+    "model_cooldown_sec",
+    "strict_tos_mode",
+    "max_turns",
+    "top_k_memories",
+    "media_link_window_sec",
+    "max_requests_per_hour",
+    "min_five_hour_remaining_pct",
+    "min_weekly_remaining_pct",
+    "max_sticker_candidates",
+    "sticker_cooldown_turns",
+    "sticker_min_gap_turns",
+    "bot_location_label",
+    "bot_timezone",
+    "user_location_label",
+    "user_timezone",
+)
+
+
+def resolve_codex_bin() -> str | None:
+    """按环境变量、PATH 和官方桌面安装目录解析 codex 可执行文件路径。"""
+    env_bin = os.environ.get("CODEX_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    in_path = shutil.which("codex")
+    if in_path:
+        return in_path
+
+    for unix_cand in (
+        Path.home() / ".local" / "bin" / "codex",
+        Path.home() / ".npm-global" / "bin" / "codex",
+        Path("/usr/local/bin/codex"),
+    ):
+        if unix_cand.is_file():
+            return str(unix_cand)
+
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates = sorted(
+            Path(local_app).glob("OpenAI/Codex/bin/*/codex.exe"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return str(candidates[0])
+    return None
+
+
+def resolve_agy_bin() -> str | None:
+    """按环境变量、PATH 和默认安装路径解析 agy 可执行文件路径。"""
+    env_bin = os.environ.get("AGY_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    in_path = shutil.which("agy")
+    if in_path:
+        return in_path
+
+    for unix_cand in (
+        Path.home() / ".local" / "bin" / "agy",
+        Path("/usr/local/bin/agy"),
+    ):
+        if unix_cand.is_file():
+            return str(unix_cand)
+
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidate = Path(local_app) / "agy" / "bin" / "agy.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def resolve_gemini_cli_bin() -> str | None:
+    """按环境变量、PATH 或常见用户安装目录解析官方 gemini CLI 可执行文件路径。"""
+    env_bin = os.environ.get("GEMINI_CLI_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    in_path = shutil.which("gemini")
+    if in_path:
+        return in_path
+    for unix_cand in (
+        Path.home() / ".local" / "bin" / "gemini",
+        Path.home() / ".npm-global" / "bin" / "gemini",
+        Path("/usr/local/bin/gemini"),
+    ):
+        if unix_cand.is_file():
+            return str(unix_cand)
+    return None
+
+
+@dataclass(slots=True)
+class AppConfig:
+    """轻量单服务运行配置。"""
+
+    backend: str = field(default_factory=lambda: os.environ.get("DAFEIYU_BACKEND", "agy_acp"))
+    agy_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_AGY_MODEL", "gemini-4-neon-low"))
+    agy_bin: str | None = field(default_factory=resolve_agy_bin)
+    codex_bin: str | None = field(default_factory=resolve_codex_bin)
+    codex_effort: str = "low"
+    gemini_cli_bin: str | None = field(default_factory=resolve_gemini_cli_bin)
+    gemini_cli_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_GEMINI_MODEL", "auto"))
+
+    data_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "data")
+    runtime_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime")
+    db_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "dafeiyu_lite.sqlite3")
+    persona_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "persona_v2.md")
+    persona_backup_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "persona_backups")
+    settings_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "settings.json")
+    schema_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "group_reply_schema.json")
+    stickers_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "stickers")
+    stickers_manifest_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "stickers_manifest.json")
+
+    agy_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "agy-sandbox")
+    codex_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "codex-sandbox")
+    gemini_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "gemini-sandbox")
+
+    webui_host: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEBUI_HOST", "127.0.0.1"))
+    webui_port: int = field(default_factory=lambda: int(os.environ.get("DAFEIYU_WEBUI_PORT", "18080")))
+
+    # 合规与稳定性护栏参数（默认开启，可在 WebUI 护栏页自主切换）
+    strict_tos_mode: bool = True
+    max_turns: int = 12
+    turn_topic_gap_sec: int = 900
+    top_k_memories: int = 8
+    media_link_window_sec: int = 30
+    request_timeout_sec: float = 55.0
+
+    quota_cache_ttl_sec: int = 900
+    min_five_hour_remaining_pct: float = 10.0
+    min_weekly_remaining_pct: float = 10.0
+    max_requests_per_hour: int = 60
+    max_session_tokens: int = 60000
+
+    # 三级模型容灾路由保护（仅在 agy_acp 下按同一账号内官方模型自动回退）
+    model_routing_enabled: bool = True
+    fallback_model_1: str = field(default_factory=lambda: os.environ.get("DAFEIYU_FALLBACK_MODEL_1", "claude-sonnet-5-5-low"))
+    fallback_model_2: str = field(default_factory=lambda: os.environ.get("DAFEIYU_FALLBACK_MODEL_2", "gemini-4-hydrogen-low"))
+    model_cooldown_sec: int = 120
+
+    # 表情包库筛选与防刷屏频率控制参数
+    max_sticker_candidates: int = 12
+    sticker_cooldown_turns: int = 3
+    sticker_min_gap_turns: int = 2
+
+    # 机器人所在机房位置、时区与群友位置、时区（默认美国俄勒冈州 <-> 中国北京时间）
+    bot_location_label: str = field(
+        default_factory=lambda: os.environ.get(
+            "DAFEIYU_BOT_LOCATION",
+            "美国俄勒冈州 The Dalles（Google Cloud us-west1 机房）",
+        )
+    )
+    bot_timezone: str = field(default_factory=lambda: os.environ.get("DAFEIYU_BOT_TZ", "America/Los_Angeles"))
+    user_location_label: str = field(default_factory=lambda: os.environ.get("DAFEIYU_USER_LOCATION", "中国"))
+    user_timezone: str = field(default_factory=lambda: os.environ.get("DAFEIYU_USER_TZ", "Asia/Shanghai"))
+
+    def ensure_dirs(self) -> None:
+        """确保运行时、备份目录与持久化沙箱目录存在（Windows 下避免临时目录被占用）。"""
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.persona_backup_dir.mkdir(parents=True, exist_ok=True)
+        self.stickers_dir.mkdir(parents=True, exist_ok=True)
+        self.agy_sandbox_dir.mkdir(parents=True, exist_ok=True)
+        self.codex_sandbox_dir.mkdir(parents=True, exist_ok=True)
+        self.gemini_sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+    def load_persisted_settings(self) -> None:
+        """从 runtime/settings.json 加载用户通过 WebUI 定制的非敏感配置。"""
+        if not self.settings_path.is_file():
+            return
+        try:
+            raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for key in PERSISTED_FIELDS:
+            if key not in raw:
+                continue
+            val = raw[key]
+            cur = getattr(self, key)
+            if isinstance(cur, bool):
+                setattr(self, key, bool(val))
+            elif isinstance(cur, int):
+                setattr(self, key, int(val))
+            elif isinstance(cur, float):
+                setattr(self, key, float(val))
+            elif isinstance(cur, str) and isinstance(val, str):
+                setattr(self, key, val.strip())
+
+    def save_persisted_settings(self) -> None:
+        """将非敏感配置持久化写入 runtime/settings.json。"""
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        payload = {key: getattr(self, key) for key in PERSISTED_FIELDS}
+        tmp = self.settings_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.settings_path)

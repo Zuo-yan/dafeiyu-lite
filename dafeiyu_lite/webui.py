@@ -1,0 +1,451 @@
+"""内置轻量 WebUI 服务器（基于 aiohttp，严格绑定 127.0.0.1）。"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from aiohttp import web
+
+from . import __version__
+from .config import AppConfig, PACKAGE_ROOT
+from .qq_media import image_extension
+from .runtime_hub import RuntimeHub
+from .storage import MemoryRecord, StickerRecord, TurnRecord
+from .web_auth import ConsoleAuth
+
+ASSETS_DIR = Path(__file__).resolve().parent / "web_assets"
+ALLOWED_STICKER_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+
+
+def _sticker_to_dict(s: StickerRecord) -> dict:
+    return {
+        "id": s.id,
+        "legacy_id": s.legacy_id,
+        "alias": s.alias,
+        "file_name": s.file_name,
+        "fmt": s.fmt,
+        "is_exclusive": s.is_exclusive,
+        "tags": s.tags,
+        "scene": s.scene,
+        "description": s.description,
+        "enabled": s.enabled,
+        "usage_count": s.usage_count,
+    }
+
+
+def _memory_to_dict(m: MemoryRecord) -> dict:
+    return {
+        "id": m.id,
+        "scope_key": m.scope_key,
+        "source": m.source,
+        "category": m.category,
+        "content": m.content,
+        "status": m.status,
+        "supersedes_id": m.supersedes_id,
+        "updated_at": m.updated_at,
+    }
+
+
+def _turn_to_dict(t: TurnRecord) -> dict:
+    return {
+        "role": t.role,
+        "sender_id": t.sender_id,
+        "sender_label": t.sender_label,
+        "content": t.content,
+        "image_note": t.image_note,
+        "sticker": t.sticker,
+        "created_at": t.created_at,
+    }
+
+
+class WebUIServer:
+    """dafeiyu-lite 本地管理与试聊控制台。"""
+
+    def __init__(self, hub: RuntimeHub) -> None:
+        self.hub = hub
+        self.app = self._build_app()
+        self._runner: web.AppRunner | None = None
+        self._site: web.TCPSite | None = None
+
+    def _build_app(self) -> web.Application:
+        auth = ConsoleAuth()
+        app = web.Application(client_max_size=12 * 1024 * 1024, middlewares=[auth.middleware()])
+        app.router.add_get("/", self._handle_index)
+        app.router.add_get("/assets/{file_name}", self._handle_asset_file)
+        app.router.add_get("/stickers/{file_name}", self._handle_sticker_file)
+        app.router.add_get("/api/status", self._handle_status)
+        app.router.add_post("/api/backend", self._handle_switch_backend)
+        app.router.add_post("/api/routing", self._handle_save_routing)
+        app.router.add_post("/api/routing/clear-cooldown", self._handle_clear_routing_cooldown)
+        app.router.add_post("/api/quota/refresh", self._handle_quota_refresh)
+        app.router.add_post("/api/sessions/reset", self._handle_sessions_reset)
+
+        app.router.add_get("/api/persona", self._handle_get_persona)
+        app.router.add_post("/api/persona", self._handle_save_persona)
+        app.router.add_post("/api/persona/rollback", self._handle_rollback_persona)
+
+        app.router.add_get("/api/stickers", self._handle_list_stickers)
+        app.router.add_post("/api/stickers", self._handle_upload_sticker)
+        app.router.add_patch("/api/stickers/{sid}", self._handle_update_sticker)
+        app.router.add_delete("/api/stickers/{sid}", self._handle_delete_sticker)
+
+        app.router.add_get("/api/memories", self._handle_list_memories)
+        app.router.add_post("/api/memories", self._handle_add_memory)
+        app.router.add_patch("/api/memories/{mid}", self._handle_update_memory)
+        app.router.add_delete("/api/memories/{mid}", self._handle_delete_memory)
+
+        app.router.add_get("/api/turns", self._handle_list_turns)
+        app.router.add_delete("/api/turns", self._handle_clear_turns)
+
+        app.router.add_get("/api/guardrails", self._handle_get_guardrails)
+        app.router.add_post("/api/guardrails", self._handle_save_guardrails)
+        app.router.add_post("/api/sandbox/chat", self._handle_sandbox_chat)
+        return app
+
+    async def start(self) -> int:
+        self._runner = web.AppRunner(self.app)
+        await self._runner.setup()
+        self._site = web.TCPSite(self._runner, self.hub.config.webui_host, self.hub.config.webui_port)
+        await self._site.start()
+        return int(self.hub.config.webui_port)
+
+    async def stop(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+            self._site = None
+
+    async def _handle_index(self, _request: web.Request) -> web.Response:
+        html = (ASSETS_DIR / "index.html").read_text(encoding="utf-8")
+        html = html.replace("__ASSET_VERSION__", __version__)
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    async def _handle_asset_file(self, request: web.Request) -> web.StreamResponse:
+        raw_name = request.match_info["file_name"]
+        clean_name = Path(raw_name).name
+        if clean_name != raw_name or Path(clean_name).suffix.lower() not in {".css", ".js", ".svg", ".png"}:
+            raise web.HTTPBadRequest(text="非法静态资源名")
+        path = ASSETS_DIR / clean_name
+        if not path.is_file():
+            raise web.HTTPNotFound(text="静态资源不存在")
+        return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+    async def _handle_sticker_file(self, request: web.Request) -> web.StreamResponse:
+        raw_name = request.match_info["file_name"]
+        clean_name = Path(raw_name).name
+        if clean_name != raw_name:
+            raise web.HTTPBadRequest(text="非法文件名")
+        path = self.hub.config.stickers_dir / clean_name
+        if not path.is_file():
+            raise web.HTTPNotFound(text="表情包文件不存在")
+        return web.FileResponse(path)
+
+    async def _handle_status(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.hub.get_status_snapshot())
+
+    async def _handle_switch_backend(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        backend = str(body.get("backend") or "").strip()
+        model = str(body.get("model") or "").strip()
+        try:
+            snap = await self.hub.switch_backend(backend, model)
+            return web.json_response({"ok": True, "status": snap})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_save_routing(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            routing = self.hub.update_routing_config(body)
+            return web.json_response({"ok": True, "routing": routing, "status": self.hub.get_status_snapshot()})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_clear_routing_cooldown(self, _request: web.Request) -> web.Response:
+        routing = self.hub.clear_routing_cooldowns()
+        return web.json_response({"ok": True, "routing": routing, "status": self.hub.get_status_snapshot()})
+
+    async def _handle_quota_refresh(self, _request: web.Request) -> web.Response:
+        try:
+            snap = await self.hub.refresh_quota()
+            return web.json_response({"ok": True, "quota": snap.to_dict()})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_sessions_reset(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        scope_key = str((body or {}).get("scope_key") or "").strip()
+        await self.hub.reset_sessions(scope_key)
+        return web.json_response({"ok": True})
+
+    async def _handle_get_persona(self, _request: web.Request) -> web.Response:
+        text = self.hub.get_persona()
+        return web.json_response(
+            {
+                "text": text,
+                "bytes": len(text.encode("utf-8")),
+                "chars": len(text),
+                "backups": self.hub.list_persona_backups(),
+            }
+        )
+
+    async def _handle_save_persona(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            res = self.hub.save_persona(str(body.get("text") or ""))
+            return web.json_response({"ok": True, **res, "backups": self.hub.list_persona_backups()})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_rollback_persona(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            content = self.hub.rollback_persona(str(body.get("backup") or ""))
+            return web.json_response(
+                {
+                    "ok": True,
+                    "text": content,
+                    "bytes": len(content.encode("utf-8")),
+                    "backups": self.hub.list_persona_backups(),
+                }
+            )
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_list_stickers(self, request: web.Request) -> web.Response:
+        q = request.query.get("q", "")
+        only_enabled = request.query.get("enabled") == "1"
+        items = [_sticker_to_dict(s) for s in self.hub.store.list_stickers(only_enabled=only_enabled, q=q)]
+        return web.json_response({"items": items})
+
+    async def _handle_upload_sticker(self, request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        fields: dict[str, str] = {}
+        file_bytes = b""
+        orig_name = ""
+        async for part in reader:
+            if part.name == "file":
+                orig_name = part.filename or "upload.png"
+                file_bytes = await part.read(decode=False)
+            else:
+                fields[part.name] = (await part.text()).strip()
+
+        if not 0 < len(file_bytes) <= 10 * 1024 * 1024:
+            return web.json_response({"ok": False, "error": "图片大小必须在 1B ~ 10MB 之间"}, status=400)
+
+        # 优先通过真实文件魔数识别图片格式，兼容手机相册无后缀名 / .jfif / 异常扩展名上传
+        detected_ext = image_extension(file_bytes)
+        raw_ext = Path(orig_name).suffix.lower()
+        ext = detected_ext or (raw_ext if raw_ext in ALLOWED_STICKER_EXTS else "")
+        if not ext:
+            hint = raw_ext or "未知格式"
+            return web.json_response(
+                {"ok": False, "error": f"不支持的图片格式（{hint}），请上传 jpg / png / gif / webp 图片"},
+                status=400,
+            )
+
+        raw_stem = Path(orig_name).stem.strip()
+        if raw_stem.lower() in ("", "image", "blob", "upload", "file"):
+            raw_stem = f"肥鱼新图_{int(asyncio.get_running_loop().time())}"
+        alias = fields.get("alias") or raw_stem
+        safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", alias).strip() or "sticker"
+        file_name = f"{safe_stem}{ext}"
+        self.hub.config.stickers_dir.mkdir(parents=True, exist_ok=True)
+        (self.hub.config.stickers_dir / file_name).write_bytes(file_bytes)
+
+        sid = self.hub.store.upsert_sticker(
+            alias=alias,
+            file_name=file_name,
+            fmt=ext.lstrip("."),
+            tags=fields.get("tags", ""),
+            scene=fields.get("scene", ""),
+            description=fields.get("description", ""),
+            is_exclusive=True,
+            enabled=True,
+        )
+        rec = self.hub.store.get_sticker_by_id(sid)
+        return web.json_response({"ok": True, "item": _sticker_to_dict(rec) if rec else None})
+
+    async def _handle_update_sticker(self, request: web.Request) -> web.Response:
+        sid = int(request.match_info["sid"])
+        body = await request.json()
+        rec = self.hub.store.update_sticker(
+            sid,
+            alias=body.get("alias"),
+            tags=body.get("tags"),
+            scene=body.get("scene"),
+            description=body.get("description"),
+            enabled=body.get("enabled"),
+        )
+        if not rec:
+            return web.json_response({"ok": False, "error": "表情包不存在"}, status=404)
+        return web.json_response({"ok": True, "item": _sticker_to_dict(rec)})
+
+    async def _handle_delete_sticker(self, request: web.Request) -> web.Response:
+        sid = int(request.match_info["sid"])
+        rec = self.hub.store.delete_sticker(sid)
+        if not rec:
+            return web.json_response({"ok": False, "error": "表情包不存在"}, status=404)
+        fpath = self.hub.config.stickers_dir / rec.file_name
+        if fpath.is_file():
+            try:
+                fpath.unlink()
+            except OSError:
+                pass
+        return web.json_response({"ok": True})
+
+    async def _handle_list_memories(self, request: web.Request) -> web.Response:
+        scope_key = request.query.get("scope", "").strip()
+        q = request.query.get("q", "").strip()
+        if not scope_key:
+            scopes = self.hub.store.list_scopes()
+            scope_key = scopes[0]["scope_key"] if scopes else "group:guowang_fuxian"
+        if q:
+            items = self.hub.store.search_memories(scope_key, q, limit=30)
+        else:
+            items = self.hub.store.list_memories(scope_key, status="active")
+        return web.json_response({"scope_key": scope_key, "items": [_memory_to_dict(m) for m in items]})
+
+    async def _handle_add_memory(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        scope_key = str(body.get("scope_key") or "").strip()
+        content = str(body.get("content") or "").strip()
+        if not scope_key or not content:
+            return web.json_response({"ok": False, "error": "scope_key 和 content 不能为空"}, status=400)
+        mid = self.hub.store.add_memory(scope_key, content, source="manual", category="webui_note")
+        return web.json_response({"ok": True, "id": mid})
+
+    async def _handle_update_memory(self, request: web.Request) -> web.Response:
+        mid = int(request.match_info["mid"])
+        body = await request.json()
+        scope_key = str(body.get("scope_key") or "").strip()
+        content = str(body.get("content") or "").strip()
+        if not scope_key or not content:
+            return web.json_response({"ok": False, "error": "scope_key 和 content 不能为空"}, status=400)
+        new_id = self.hub.store.update_memory(scope_key, mid, content, source="manual")
+        return web.json_response({"ok": new_id is not None, "id": new_id})
+
+    async def _handle_delete_memory(self, request: web.Request) -> web.Response:
+        mid = int(request.match_info["mid"])
+        scope_key = request.query.get("scope", "").strip()
+        ok = self.hub.store.archive_memory(scope_key, mid)
+        return web.json_response({"ok": ok})
+
+    async def _handle_list_turns(self, request: web.Request) -> web.Response:
+        scope_key = request.query.get("scope", "").strip()
+        if not scope_key:
+            return web.json_response({"items": []})
+        turns = self.hub.store.recent_turns(scope_key, limit=30)
+        return web.json_response({"items": [_turn_to_dict(t) for t in turns]})
+
+    async def _handle_clear_turns(self, request: web.Request) -> web.Response:
+        scope_key = request.query.get("scope", "").strip()
+        if not scope_key:
+            return web.json_response({"ok": False, "error": "缺少 scope"}, status=400)
+        deleted = self.hub.store.clear_turns(scope_key)
+        await self.hub.reset_sessions(scope_key)
+        return web.json_response({"ok": True, "deleted": deleted})
+
+    async def _handle_get_guardrails(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.hub.get_guardrails())
+
+    async def _handle_save_guardrails(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            updated = self.hub.update_guardrails(body)
+            return web.json_response({"ok": True, "guardrails": updated})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_sandbox_chat(self, request: web.Request) -> web.Response:
+        content_type = request.headers.get("Content-Type", "")
+        fields: dict[str, str] = {}
+        img_bytes = b""
+        img_ext = ""
+        if "multipart/form-data" in content_type:
+            reader = await request.multipart()
+            async for part in reader:
+                if part.name == "image":
+                    fn = part.filename or ""
+                    ext = Path(fn).suffix.lower()
+                    if ext in ALLOWED_STICKER_EXTS:
+                        img_bytes = await part.read(decode=False)
+                        img_ext = ext
+                else:
+                    fields[part.name] = (await part.text()).strip()
+        else:
+            raw = await request.json()
+            fields = {str(k): str(v) for k, v in raw.items()}
+
+        text = fields.get("text", "").strip() or "看看这张图"
+        scope_key = fields.get("scope_key", "sandbox:group") or "sandbox:group"
+        scope_type = "private" if scope_key.startswith("private:") else "group"
+        is_owner = fields.get("is_owner", "true").lower() in ("1", "true", "yes")
+        sender_label = fields.get("sender_label") or ("佐言" if is_owner else "测试群友")
+        persist = fields.get("persist", "true").lower() in ("1", "true", "yes")
+
+        try:
+            with TemporaryDirectory(prefix="dafeiyu-web-") as tmp:
+                images: tuple[Path, ...] = ()
+                image_status = "none"
+                if img_bytes and img_ext:
+                    img_path = Path(tmp) / f"sandbox{img_ext}"
+                    img_path.write_bytes(img_bytes)
+                    images = (img_path,)
+                    image_status = "available:1"
+
+                result = await self.hub.chat_turn(
+                    channel="webui_sandbox",
+                    scope_key=scope_key,
+                    scope_type=scope_type,
+                    scope_name="网页试聊沙箱" if scope_key.startswith("sandbox:") else "过往浮现",
+                    sender_id="webui_owner",
+                    sender_label=sender_label,
+                    is_owner=is_owner,
+                    text=text,
+                    images=images,
+                    image_status=image_status,
+                    allow_memory=(scope_type == "group" and persist and not images),
+                    persist_turns=persist,
+                )
+            return web.json_response({"ok": True, **result})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+
+async def _serve_standalone(port: int) -> None:
+    cfg = AppConfig()
+    cfg.load_persisted_settings()
+    cfg.webui_port = port
+    hub = RuntimeHub(cfg, load_persisted=False)
+    await hub.start(warmup_backend=False)
+    server = WebUIServer(hub)
+    bound_port = await server.start()
+    print(f"dafeiyu-lite standalone WebUI ready: http://{cfg.webui_host}:{bound_port}/", flush=True)
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await server.stop()
+        await hub.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="独立启动 dafeiyu-lite 可定制 WebUI")
+    parser.add_argument("--port", type=int, default=AppConfig().webui_port)
+    args = parser.parse_args()
+    asyncio.run(_serve_standalone(args.port))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,840 @@
+"""运行时调度中心：统一管理后端热切换、人设备份回滚、表情包库与合规限流。"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import logging
+import statistics
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import __version__
+from .backends import AgyAcpBackend, CodexAppServerBackend, GeminiCliAcpBackend, LLMBackend, ReplyRequest
+from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
+from .config import AppConfig
+from .guardrails import QuotaSnapshot, RateLimiter
+from .persona import build_turn_prompt, load_persona_text, load_reply_schema
+from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone
+from .sticker_seed import seed_stickers_from_manifest
+from .stickers import STICKERS
+from .storage import LiteStore, StickerRecord
+
+logger = logging.getLogger(__name__)
+
+
+CODEX_EFFORTS: list[str] = ["low", "medium", "high"]
+GEMINI_CLI_MODELS: list[str] = ["auto", "gemini-2.5-pro", "gemini-2.5-flash"]
+
+
+@dataclass(slots=True)
+class TurnMetric:
+    """单次推理非敏感观测指标。"""
+
+    ts: str
+    channel: str
+    scope_key: str
+    backend: str
+    model: str
+    latency_ms: float
+    sticker: str
+    ok: bool
+    note: str = ""
+
+
+class RuntimeHub:
+    """dafeiyu-lite 核心运行时协调器（QQ 与 WebUI 共享同一状态）。"""
+
+    def __init__(self, config: AppConfig | None = None, *, load_persisted: bool = True) -> None:
+        self.config = config or AppConfig()
+        if load_persisted:
+            self.config.load_persisted_settings()
+        self.config.ensure_dirs()
+        self.store = LiteStore(self.config.db_path, media_window_sec=self.config.media_link_window_sec)
+        try:
+            seed_stickers_from_manifest(
+                self.store,
+                self.config.stickers_dir,
+                self.config.stickers_manifest_path,
+            )
+        except Exception as err:
+            logger.warning("启动导入表情包种子失败（已忽略，继续启动）: %s", err)
+        self.limiter = RateLimiter(max_per_hour=self.config.max_requests_per_hour)
+        self.schema = load_reply_schema(self.config.schema_path)
+        self.backend: LLMBackend = self._build_backend(self.config.backend)
+        self.agy_model_catalog: dict[str, str] = {}
+        self._model_cooldowns: dict[str, tuple[float, str]] = {}
+        self.qq_ready: bool = False
+        self.last_quota: QuotaSnapshot | None = None
+        self.metrics: deque[TurnMetric] = deque(maxlen=30)
+        self._started = False
+        self._startup_quota_retry_task: asyncio.Task[None] | None = None
+
+    def _build_backend(self, name: str) -> LLMBackend:
+        if name == "agy_acp":
+            return AgyAcpBackend(self.config)
+        if name == "codex_app_server":
+            return CodexAppServerBackend(self.config)
+        if name == "gemini_cli_acp":
+            return GeminiCliAcpBackend(self.config)
+        raise ValueError(f"不支持的后端类型: {name}")
+
+    def current_model_label(self) -> str:
+        if self.config.backend == "agy_acp":
+            return self.config.agy_model
+        if self.config.backend == "codex_app_server":
+            return f"codex({self.config.codex_effort})"
+        if self.config.backend == "gemini_cli_acp":
+            return self.config.gemini_cli_model
+        return "unknown"
+
+    def available_backends(self) -> dict[str, dict]:
+        if isinstance(self.backend, AgyAcpBackend) and self.backend.model_catalog:
+            self.agy_model_catalog = filter_and_sort_models(self.backend.model_catalog)
+        else:
+            self.agy_model_catalog = filter_and_sort_models(self.agy_model_catalog)
+        agy_models = list(self.agy_model_catalog) or [self.config.agy_model]
+        return {
+            "agy_acp": {
+                "label": "Google AI Pro (agy acp)",
+                "available": bool(self.config.agy_bin),
+                "models": agy_models,
+                "model_labels": self.agy_model_catalog,
+                "current_model": self.config.agy_model,
+            },
+            "codex_app_server": {
+                "label": "OpenAI Codex (app-server)",
+                "available": bool(self.config.codex_bin),
+                "models": CODEX_EFFORTS,
+                "current_model": self.config.codex_effort,
+            },
+            "gemini_cli_acp": {
+                "label": "Gemini CLI (gemini --acp)",
+                "available": bool(self.config.gemini_cli_bin),
+                "models": GEMINI_CLI_MODELS,
+                "current_model": self.config.gemini_cli_model,
+            },
+        }
+
+    def _cancel_startup_quota_retry(self) -> None:
+        task = self._startup_quota_retry_task
+        self._startup_quota_retry_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_startup_quota_retry(self, delays: tuple[float, ...] = (15.0, 45.0)) -> None:
+        """启动预热查配额失败时，在系统空闲后后台自动补刷，避免控制台长时间无配额数据。"""
+        if self._startup_quota_retry_task is not None and not self._startup_quota_retry_task.done():
+            return
+
+        async def _retry() -> None:
+            try:
+                for delay in delays:
+                    if not self._started or self.last_quota is not None:
+                        return
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    if not self._started or self.last_quota is not None:
+                        return
+                    # 若此时正在处理对话则避让，绝不与推理并发抢占内存
+                    if self.limiter.lock.locked():
+                        continue
+                    try:
+                        _, snap = await self.backend.check_quota(force=True)
+                        self.last_quota = snap
+                        print(f"Startup quota retry ok: {snap.raw_summary}", flush=True)
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:
+                        print(
+                            f"Startup quota retry deferred ({self.config.backend}): {type(err).__name__}: {err}",
+                            flush=True,
+                        )
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self._startup_quota_retry_task = None
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._startup_quota_retry_task = loop.create_task(_retry())
+
+    async def start(self, *, warmup_backend: bool = False, quota_retry_delays: tuple[float, ...] = (15.0, 45.0)) -> None:
+        if self._started:
+            return
+        self._started = True
+        if warmup_backend:
+            try:
+                await self.backend.start()
+            except Exception as err:
+                print(f"Backend start deferred ({self.config.backend}): {err}", flush=True)
+            try:
+                _, snap = await self.backend.check_quota(force=True)
+                self.last_quota = snap
+            except Exception as err:
+                print(f"Backend warmup deferred ({self.config.backend}): {err}", flush=True)
+                self._schedule_startup_quota_retry(delays=quota_retry_delays)
+
+    async def close(self) -> None:
+        self._started = False
+        self._cancel_startup_quota_retry()
+        await self.backend.close()
+
+    async def switch_backend(self, backend_name: str, model_or_effort: str = "") -> dict:
+        """在运行时热切换后端或模型，并持久化到 settings.json。"""
+        if backend_name not in ("agy_acp", "codex_app_server", "gemini_cli_acp"):
+            raise ValueError(f"未知后端: {backend_name}")
+        async with self.limiter.lock:
+            old_backend = self.backend
+            old_name = self.config.backend
+            old_agy = self.config.agy_model
+            old_codex = self.config.codex_effort
+            old_gemini = self.config.gemini_cli_model
+
+            self.config.backend = backend_name
+            val = model_or_effort.strip()
+            if val:
+                if backend_name == "agy_acp":
+                    self.config.agy_model = val
+                elif backend_name == "codex_app_server":
+                    self.config.codex_effort = val
+                elif backend_name == "gemini_cli_acp":
+                    self.config.gemini_cli_model = val
+
+            new_backend = self._build_backend(backend_name)
+            try:
+                await new_backend.start()
+                _, snap = await new_backend.check_quota(force=True)
+                self.config.save_persisted_settings()
+            except Exception:
+                # 切换失败时回滚配置
+                self.config.backend = old_name
+                self.config.agy_model = old_agy
+                self.config.codex_effort = old_codex
+                self.config.gemini_cli_model = old_gemini
+                await new_backend.close()
+                raise
+            self.backend = new_backend
+            self.last_quota = snap
+            self._model_cooldowns.clear()
+            await old_backend.close()
+            return self.get_status_snapshot()
+
+    async def refresh_quota(self) -> QuotaSnapshot:
+        async with self.limiter.lock:
+            _, snap = await self.backend.check_quota(force=True)
+            self.last_quota = snap
+            return snap
+
+    async def reset_sessions(self, scope_key: str = "") -> None:
+        async with self.limiter.lock:
+            if scope_key:
+                await self.backend.reset_scope(scope_key)
+            else:
+                await self.backend.close()
+                await self.backend.start()
+
+    # ---------- 人设管理（热加载 + 备份回滚） ----------
+
+    def get_persona(self) -> str:
+        return load_persona_text(self.config.persona_path)
+
+    def list_persona_backups(self) -> list[dict]:
+        self.config.ensure_dirs()
+        files = sorted(
+            self.config.persona_backup_dir.glob("persona_*.md"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        return [
+            {
+                "name": f.name,
+                "bytes": f.stat().st_size,
+                "mtime": datetime.datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            for f in files[:20]
+        ]
+
+    def save_persona(self, new_text: str) -> dict:
+        clean = new_text.strip()
+        if not clean:
+            raise ValueError("人设内容不能为空")
+        self.config.ensure_dirs()
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = self.config.persona_backup_dir / f"persona_{ts}.md"
+        if self.config.persona_path.is_file():
+            backup_path.write_text(self.config.persona_path.read_text(encoding="utf-8"), encoding="utf-8")
+        self.config.persona_path.write_text(clean + "\n", encoding="utf-8")
+        return {
+            "bytes": len((clean + "\n").encode("utf-8")),
+            "chars": len(clean),
+            "backup": backup_path.name,
+        }
+
+    def rollback_persona(self, backup_name: str) -> str:
+        clean_name = Path(backup_name).name
+        if clean_name != backup_name or not clean_name.endswith(".md"):
+            raise ValueError("非法备份文件名")
+        src = self.config.persona_backup_dir / clean_name
+        if not src.is_file():
+            raise FileNotFoundError(f"未找到人设备份: {clean_name}")
+        content = src.read_text(encoding="utf-8")
+        self.save_persona(content)
+        return content
+
+    # ---------- 护栏与合规校验 ----------
+
+    def check_tos_sender_allowed(
+        self,
+        *,
+        scope_type: str,
+        sender_id: str,
+        owner_private_openid: str,
+        owner_group_openid: str,
+    ) -> tuple[bool, str]:
+        """严格个人订阅合规检查：防止个人订阅被第三方用户共享消费。"""
+        if not sender_id:
+            return False, "发送者标识为空"
+        if scope_type == "private":
+            if owner_private_openid and sender_id == owner_private_openid:
+                return True, "私聊主人验证通过"
+            return False, "strict_tos_mode 仅响应已绑定主人私聊"
+
+        if scope_type != "group":
+            return False, f"不支持的作用域类型: {scope_type}"
+        if self.config.strict_tos_mode:
+            if not owner_group_openid or sender_id != owner_group_openid:
+                return False, "strict_tos_mode 仅响应群内主人本人的 @"
+            return True, "群聊主人验证通过"
+        return True, "已放开白名单群内群友 @"
+
+    def update_guardrails(self, payload: dict) -> dict:
+        if "strict_tos_mode" in payload:
+            self.config.strict_tos_mode = bool(payload["strict_tos_mode"])
+        if "max_requests_per_hour" in payload:
+            val = max(1, min(300, int(payload["max_requests_per_hour"])))
+            self.config.max_requests_per_hour = val
+            self.limiter.max_per_hour = val
+        if "max_turns" in payload:
+            self.config.max_turns = max(1, min(30, int(payload["max_turns"])))
+        if "top_k_memories" in payload:
+            self.config.top_k_memories = max(1, min(25, int(payload["top_k_memories"])))
+        if "media_link_window_sec" in payload:
+            self.config.media_link_window_sec = max(5, min(120, int(payload["media_link_window_sec"])))
+            self.store.media_window_sec = self.config.media_link_window_sec
+        if "min_five_hour_remaining_pct" in payload:
+            self.config.min_five_hour_remaining_pct = max(1.0, min(90.0, float(payload["min_five_hour_remaining_pct"])))
+        if "min_weekly_remaining_pct" in payload:
+            self.config.min_weekly_remaining_pct = max(1.0, min(90.0, float(payload["min_weekly_remaining_pct"])))
+        if "max_sticker_candidates" in payload:
+            self.config.max_sticker_candidates = max(3, min(30, int(payload["max_sticker_candidates"])))
+        if "sticker_min_gap_turns" in payload:
+            self.config.sticker_min_gap_turns = max(0, min(10, int(payload["sticker_min_gap_turns"])))
+        if "model_cooldown_sec" in payload:
+            self.config.model_cooldown_sec = max(0, min(600, int(payload["model_cooldown_sec"])))
+        if "bot_location_label" in payload:
+            val = str(payload.get("bot_location_label") or "").strip()
+            if not val:
+                raise ValueError("机器人所在地点不能为空")
+            self.config.bot_location_label = val[:80]
+        if "bot_timezone" in payload:
+            self.config.bot_timezone = validate_timezone(str(payload.get("bot_timezone") or ""))
+        if "user_location_label" in payload:
+            val = str(payload.get("user_location_label") or "").strip()
+            if not val:
+                raise ValueError("群友所在地点不能为空")
+            self.config.user_location_label = val[:80]
+        if "user_timezone" in payload:
+            self.config.user_timezone = validate_timezone(str(payload.get("user_timezone") or ""))
+        self.config.save_persisted_settings()
+        return self.get_guardrails()
+
+    def get_spacetime_snapshot(self) -> dict:
+        """获取当前机器人与群友的双地时空快照。"""
+        return get_spacetime_snapshot(
+            bot_location=self.config.bot_location_label,
+            bot_tz=self.config.bot_timezone,
+            user_location=self.config.user_location_label,
+            user_tz=self.config.user_timezone,
+        )
+
+    def get_guardrails(self) -> dict:
+        return {
+            "strict_tos_mode": self.config.strict_tos_mode,
+            "max_requests_per_hour": self.config.max_requests_per_hour,
+            "current_hour_requests": self.limiter.current_hour_count(),
+            "max_turns": self.config.max_turns,
+            "top_k_memories": self.config.top_k_memories,
+            "media_link_window_sec": self.config.media_link_window_sec,
+            "min_five_hour_remaining_pct": self.config.min_five_hour_remaining_pct,
+            "min_weekly_remaining_pct": self.config.min_weekly_remaining_pct,
+            "max_sticker_candidates": self.config.max_sticker_candidates,
+            "sticker_cooldown_turns": self.config.sticker_cooldown_turns,
+            "sticker_min_gap_turns": self.config.sticker_min_gap_turns,
+            "model_cooldown_sec": self.config.model_cooldown_sec,
+            "bot_location_label": self.config.bot_location_label,
+            "bot_timezone": self.config.bot_timezone,
+            "user_location_label": self.config.user_location_label,
+            "user_timezone": self.config.user_timezone,
+        }
+
+    # ---------- 三级容灾路由与短熔断管理 ----------
+
+    def _model_display_name(self, model_id: str) -> str:
+        return self.agy_model_catalog.get(model_id) or model_id
+
+    def _prune_cooldowns(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        expired = [mid for mid, (until, _) in self._model_cooldowns.items() if until <= ts]
+        for mid in expired:
+            self._model_cooldowns.pop(mid, None)
+
+    def get_routing_config(self) -> dict:
+        now = time.monotonic()
+        self._prune_cooldowns(now)
+        chain: list[str] = []
+        for mid in (self.config.agy_model, self.config.fallback_model_1, self.config.fallback_model_2):
+            m = (mid or "").strip()
+            if m and not is_excluded_model(m) and m not in chain:
+                chain.append(m)
+        cooldowns = [
+            {
+                "model": mid,
+                "label": self._model_display_name(mid),
+                "remaining_sec": max(1, int(round(until - now))),
+                "reason": reason,
+            }
+            for mid, (until, reason) in self._model_cooldowns.items()
+        ]
+        return {
+            "enabled": self.config.model_routing_enabled,
+            "primary": self.config.agy_model,
+            "fallback_1": self.config.fallback_model_1,
+            "fallback_2": self.config.fallback_model_2,
+            "cooldown_sec": self.config.model_cooldown_sec,
+            "effective_chain": [
+                {"model": m, "label": self._model_display_name(m), "pool": pool_key_for_model(m)}
+                for m in chain
+            ],
+            "active_cooldowns": cooldowns,
+        }
+
+    def update_routing_config(self, payload: dict) -> dict:
+        if "enabled" in payload:
+            self.config.model_routing_enabled = bool(payload["enabled"])
+        for field_name, key in (("fallback_model_1", "fallback_1"), ("fallback_model_2", "fallback_2")):
+            if key not in payload:
+                continue
+            val = str(payload.get(key) or "").strip()
+            if val and is_excluded_model(val):
+                raise ValueError(f"不能将 Orchestrator 模型 {val} 设为备选路由")
+            if val and self.agy_model_catalog and val not in self.agy_model_catalog:
+                raise ValueError(f"当前账号未提供备选模型 {val}")
+            setattr(self.config, field_name, val)
+        if "cooldown_sec" in payload:
+            self.config.model_cooldown_sec = max(0, min(600, int(payload["cooldown_sec"])))
+        self._model_cooldowns.clear()
+        self.config.save_persisted_settings()
+        return self.get_routing_config()
+
+    def clear_routing_cooldowns(self) -> dict:
+        self._model_cooldowns.clear()
+        return self.get_routing_config()
+
+    def _build_candidate_models(self, quota_snap: QuotaSnapshot, *, now: float | None = None) -> tuple[list[str], dict[str, str]]:
+        """按「主模型 -> 备选1 -> 保底」构造本轮尝试队列，自动跳过缺额度池并把短熔断模型后置。"""
+        primary = self.config.agy_model
+        if self.config.backend != "agy_acp" or not self.config.model_routing_enabled:
+            return [self.current_model_label()], {}
+
+        ts = time.monotonic() if now is None else float(now)
+        self._prune_cooldowns(ts)
+        catalog = self.agy_model_catalog or (
+            self.backend.model_catalog if isinstance(self.backend, AgyAcpBackend) else {}
+        )
+        raw_chain: list[str] = []
+        for mid in (primary, self.config.fallback_model_1, self.config.fallback_model_2):
+            m = (mid or "").strip()
+            if not m or is_excluded_model(m) or m in raw_chain:
+                continue
+            if catalog and m not in catalog and m != primary:
+                continue
+            raw_chain.append(m)
+
+        guard = getattr(self.backend, "quota_guard", None)
+        skip_reasons: dict[str, str] = {}
+        healthy_models: list[str] = []
+        for mid in raw_chain:
+            pool_key = pool_key_for_model(mid)
+            if guard is not None and hasattr(guard, "is_pool_healthy"):
+                if not guard.is_pool_healthy(quota_snap, pool_key):
+                    skip_reasons[mid] = f"{pool_key} 额度池低于熔断线"
+                    continue
+            healthy_models.append(mid)
+
+        if not healthy_models:
+            raise RuntimeError(f"订阅配额低于熔断阈值（所有候选模型池均不足）: {quota_snap.raw_summary}")
+
+        ready: list[str] = []
+        cooling: list[str] = []
+        for mid in healthy_models:
+            if mid in self._model_cooldowns:
+                _, reason = self._model_cooldowns[mid]
+                skip_reasons[mid] = f"短熔断冷却中({reason})"
+                cooling.append(mid)
+            else:
+                ready.append(mid)
+        return (ready + cooling), skip_reasons
+
+    def _format_runtime_note(
+        self,
+        *,
+        active_model: str,
+        primary_model: str,
+        routed_reason: str = "",
+    ) -> str:
+        """构造精简的运行态自知上下文，不污染人设文件即可让大肥鱼准确了解自身路由状态。"""
+        if self.config.backend != "agy_acp":
+            return f"运行态自知：当前由 {self.config.backend} / {active_model} 驱动，仅在被问起模型时自然回答，不要主动报幕。"
+
+        active_lbl = self._model_display_name(active_model)
+        primary_lbl = self._model_display_name(primary_model)
+        chain_labels: list[str] = []
+        for mid in (primary_model, self.config.fallback_model_1, self.config.fallback_model_2):
+            m = (mid or "").strip()
+            if m and not is_excluded_model(m):
+                lbl = self._model_display_name(m)
+                if lbl not in chain_labels:
+                    chain_labels.append(lbl)
+        chain_text = " → ".join(chain_labels) if chain_labels else primary_lbl
+
+        if not self.config.model_routing_enabled:
+            return f"运行态自知：本轮使用 {active_lbl} 作答（当前未开启自动容灾路由）。仅在被问起时自然提及，不要主动报幕。"
+        if active_model != primary_model:
+            reason_part = f"（原因：{routed_reason}）" if routed_reason else ""
+            return (
+                f"运行态自知：本轮触发了自动容灾模型路由，由主模型 {primary_lbl} 临时切换为 {active_lbl} 作答{reason_part}；"
+                f"完整容灾链路为 {chain_text}。仅在对方问起模型或路由时自然说明，不要主动报幕。"
+            )
+        return (
+            f"运行态自知：本轮使用主模型 {active_lbl} 作答；已配置自动容灾路由保护（链路：{chain_text}），"
+            "当主模型超时、故障或额度不足时会自动切换到备选模型兜底。仅在对方问起时自然提及，平时不要主动报幕。"
+        )
+
+    # ---------- 统一单轮对话入口（QQ 与 WebUI 试聊沙箱共用） ----------
+
+    def _select_stickers_for_turn(self, scope_key: str, query_text: str) -> tuple[list[StickerRecord | str], list[str]]:
+        recent_aliases = self.store.recent_stickers(scope_key, limit=self.config.sticker_cooldown_turns)
+        recs = self.store.select_candidate_stickers(
+            query_text,
+            recent_aliases=recent_aliases,
+            limit=self.config.max_sticker_candidates,
+        )
+        if recs:
+            return list(recs), recent_aliases
+        return list(STICKERS.keys()), recent_aliases
+
+    async def chat_turn(
+        self,
+        *,
+        channel: str,
+        scope_key: str,
+        scope_type: str,
+        scope_name: str,
+        sender_id: str,
+        sender_label: str,
+        is_owner: bool,
+        text: str,
+        images: tuple[Path, ...] = (),
+        image_status: str = "none",
+        msg_id: str = "",
+        ref_msg_id: str = "",
+        ref_raw_text: str = "",
+        allow_memory: bool = True,
+        persist_turns: bool = True,
+    ) -> dict:
+        """执行单轮合规检查、上下文组装、后端推理、表情包解析与记忆写入。"""
+        try:
+            async with self.limiter.lock:
+                def _record_failure(err: Exception) -> None:
+                    detail = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+                    self.metrics.append(
+                        TurnMetric(
+                            ts=datetime.datetime.now().strftime("%H:%M:%S"),
+                            channel=channel,
+                            scope_key=scope_key,
+                            backend=self.config.backend,
+                            model=self.current_model_label(),
+                            latency_ms=0.0,
+                            sticker="",
+                            ok=False,
+                            note=detail[:400],
+                        )
+                    )
+                    if persist_turns:
+                        image_note = f"附带{len(images)}张图" if images else ""
+                        self.store.append_turn(
+                            scope_key,
+                            role="user",
+                            sender_id=sender_id,
+                            sender_label=sender_label,
+                            msg_id=msg_id,
+                            reply_to_msg_id=ref_msg_id,
+                            content=text,
+                            image_note=image_note,
+                        )
+                        self.store.append_turn(
+                            scope_key,
+                            role="assistant",
+                            sender_id="dafeiyu",
+                            sender_label="大肥鱼",
+                            content="[本轮回复超时或失败，未成功回答]",
+                        )
+
+                try:
+                    if not self.limiter.try_acquire():
+                        raise RuntimeError("已达每小时请求硬上限，请稍后再试。")
+                    if isinstance(self.backend, AgyAcpBackend):
+                        healthy, snap = await self.backend.check_quota(defer_refresh=True)
+                    else:
+                        healthy, snap = await self.backend.check_quota()
+                    self.last_quota = snap
+
+                    if self.config.backend == "agy_acp" and self.config.model_routing_enabled:
+                        candidates_models, skip_reasons = self._build_candidate_models(snap)
+                    else:
+                        if not healthy:
+                            raise RuntimeError(f"订阅配额低于熔断阈值: {snap.raw_summary}")
+                        candidates_models, skip_reasons = [self.current_model_label()], {}
+
+                    persona_text = self.get_persona()
+                    quoted_ref = self.store.lookup_ref(scope_key, ref_msg_id) if ref_msg_id else None
+                    recent_turns = self.store.recent_turns(scope_key, limit=self.config.max_turns)
+                    search_query = text + (" " + quoted_ref.content if quoted_ref else "")
+                    recalled = self.store.search_memories(scope_key, search_query, limit=self.config.top_k_memories)
+
+                    # 表情包智能三态节奏控制：
+                    # 1) 连续 2 轮已发表情包且开启了间隔限制 -> 第 3 轮硬休息（blocked），防连续刷屏
+                    # 2) 距上次发表情包未满 sticker_min_gap_turns -> 软冷却（soft_cooldown）：仍可见候选库，默认不发，绝佳梗点可破例
+                    # 3) 正常窗口 -> 自然克制（normal）
+                    min_gap = self.config.sticker_min_gap_turns
+                    turns_gap = self.store.turns_since_last_sticker(scope_key)
+                    streak = self.store.consecutive_sticker_turns(scope_key)
+                    if min_gap > 0 and streak >= 2:
+                        sticker_mode = "blocked"
+                        allow_sticker = False
+                    elif min_gap > 0 and turns_gap is not None and turns_gap < min_gap:
+                        sticker_mode = "soft_cooldown"
+                        allow_sticker = True
+                    else:
+                        sticker_mode = "normal"
+                        allow_sticker = True
+
+                    if allow_sticker:
+                        candidates, recent_aliases = self._select_stickers_for_turn(scope_key, search_query)
+                        valid_aliases = tuple(c.alias if isinstance(c, StickerRecord) else str(c) for c in candidates)
+                    else:
+                        candidates, recent_aliases, valid_aliases = [], [], ()
+
+                    primary_model = self.config.agy_model if self.config.backend == "agy_acp" else self.current_model_label()
+                    spacetime_note = build_spacetime_note(
+                        bot_location=self.config.bot_location_label,
+                        bot_tz=self.config.bot_timezone,
+                        user_location=self.config.user_location_label,
+                        user_tz=self.config.user_timezone,
+                    )
+                    res = None
+                    routed_reason = ""
+                    attempt_errors: list[str] = []
+
+                    for idx, cand_model in enumerate(candidates_models):
+                        cur_reason = ""
+                        if cand_model != primary_model:
+                            cur_reason = skip_reasons.get(primary_model) or (attempt_errors[-1] if attempt_errors else "主模型暂不可用")
+                        runtime_note = self._format_runtime_note(
+                            active_model=cand_model,
+                            primary_model=primary_model,
+                            routed_reason=cur_reason,
+                        )
+                        bundle = build_turn_prompt(
+                            persona_text=persona_text,
+                            schema=self.schema,
+                            scope_type=scope_type,
+                            scope_name=scope_name,
+                            sender_label=sender_label,
+                            is_owner=is_owner,
+                            current_text=text,
+                            recent_turns=recent_turns,
+                            recalled_memories=recalled,
+                            quoted_ref=quoted_ref,
+                            quoted_raw_text=ref_raw_text,
+                            image_status=image_status,
+                            available_stickers=candidates,
+                            allow_memory_write=allow_memory,
+                            allow_sticker=allow_sticker,
+                            sticker_mode=sticker_mode,
+                            runtime_context_note=runtime_note,
+                            spacetime_note=spacetime_note,
+                            topic_gap_sec=self.config.turn_topic_gap_sec,
+                        )
+                        try:
+                            res = await self.backend.generate(
+                                ReplyRequest(
+                                    scope_key=scope_key,
+                                    prompt_text=bundle.prompt_text,
+                                    schema=bundle.schema,
+                                    images=images,
+                                    valid_stickers=valid_aliases,
+                                    allow_memory=allow_memory,
+                                    allow_sticker_hint=allow_sticker,
+                                    model_override=cand_model if self.config.backend == "agy_acp" else "",
+                                )
+                            )
+                            self._model_cooldowns.pop(cand_model, None)
+                            routed_reason = cur_reason if cand_model != primary_model else ""
+                            break
+                        except Exception as model_err:
+                            err_brief = f"{type(model_err).__name__}: {model_err}" if str(model_err) else type(model_err).__name__
+                            attempt_errors.append(f"{cand_model}({err_brief[:120]})")
+                            if self.config.backend == "agy_acp" and self.config.model_cooldown_sec > 0:
+                                self._model_cooldowns[cand_model] = (
+                                    time.monotonic() + self.config.model_cooldown_sec,
+                                    err_brief[:120],
+                                )
+                            if idx + 1 < len(candidates_models):
+                                print(
+                                    f"Model failover: {cand_model} failed ({err_brief}), trying {candidates_models[idx + 1]}",
+                                    flush=True,
+                                )
+                                continue
+                            raise RuntimeError(f"所有路由模型均失败: {'; '.join(attempt_errors)}") from model_err
+
+                    assert res is not None
+                except Exception as err:
+                    _record_failure(err)
+                    raise
+
+                # 解析选中的表情包（冷却轮强制为空；正常轮支持别名精准匹配 + FTS5 语义兜底）
+                chosen_sticker: StickerRecord | None = None
+                chosen_alias = ""
+                chosen_file = ""
+                if allow_sticker and res.sticker:
+                    chosen_sticker = self.store.resolve_sticker(res.sticker, recent_aliases=recent_aliases)
+                    if chosen_sticker is not None:
+                        chosen_alias = chosen_sticker.alias
+                        chosen_file = chosen_sticker.file_name
+                        if persist_turns:
+                            self.store.mark_sticker_used(chosen_alias)
+                    elif res.sticker in STICKERS:
+                        chosen_alias = res.sticker
+                        chosen_file = STICKERS[res.sticker]
+
+                if persist_turns:
+                    image_note = f"附带{len(images)}张图" if images else ""
+                    self.store.append_turn(
+                        scope_key,
+                        role="user",
+                        sender_id=sender_id,
+                        sender_label=sender_label,
+                        msg_id=msg_id,
+                        reply_to_msg_id=ref_msg_id,
+                        content=text,
+                        image_note=image_note,
+                    )
+                    self.store.append_turn(
+                        scope_key,
+                        role="assistant",
+                        sender_id="dafeiyu",
+                        sender_label="大肥鱼",
+                        content=res.reply or f"[表情包:{chosen_alias}]",
+                        sticker=chosen_alias,
+                    )
+                    if allow_memory:
+                        self.store.apply_memory_op(scope_key, res.memory_op)
+
+                metric_note = f"已路由({primary_model} -> {res.model_name}: {routed_reason})"[:240] if routed_reason else ""
+                self.metrics.append(
+                    TurnMetric(
+                        ts=datetime.datetime.now().strftime("%H:%M:%S"),
+                        channel=channel,
+                        scope_key=scope_key,
+                        backend=res.backend_name,
+                        model=res.model_name,
+                        latency_ms=round(res.latency_ms, 1),
+                        sticker=chosen_alias,
+                        ok=True,
+                        note=metric_note,
+                    )
+                )
+                return {
+                    "reply": res.reply,
+                    "sticker": chosen_alias,
+                    "sticker_file": chosen_file,
+                    "memory_op": res.memory_op,
+                    "latency_ms": round(res.latency_ms, 1),
+                    "backend": res.backend_name,
+                    "model": res.model_name,
+                    "routed_from": primary_model if routed_reason else "",
+                    "routed_reason": routed_reason,
+                    "usage": res.usage,
+                    "recalled_memories": len(recalled),
+                    "candidate_stickers": len(candidates),
+                }
+        finally:
+            if isinstance(self.backend, AgyAcpBackend):
+                self.backend.schedule_deferred_quota_refresh(
+                    delay_sec=4.0,
+                    is_busy=self.limiter.lock.locked,
+                )
+
+    def get_status_snapshot(self) -> dict:
+        stickers_all = self.store.list_stickers()
+        stickers_enabled = [s for s in stickers_all if s.enabled]
+        latencies = [m.latency_ms for m in self.metrics if m.ok and m.latency_ms > 0]
+        p50 = round(statistics.median(latencies), 1) if latencies else 0.0
+        # 同步后端后台异步刷新得到的最新配额快照
+        guard = getattr(self.backend, "quota_guard", None)
+        cached = getattr(guard, "cached_snapshot", None)
+        if cached is not None and (self.last_quota is None or cached.checked_at >= self.last_quota.checked_at):
+            self.last_quota = cached
+        quota_dict = self.last_quota.to_dict() if self.last_quota is not None else None
+        backends = self.available_backends()
+        cur_backend_info = backends.get(self.config.backend) or {}
+        cur_model_id = self.current_model_label()
+        cur_model_display = (cur_backend_info.get("model_labels") or {}).get(cur_model_id, cur_model_id)
+        return {
+            "version": __version__,
+            "qq_ready": self.qq_ready,
+            "backend": self.config.backend,
+            "model": cur_model_id,
+            "model_display": cur_model_display,
+            "available_backends": backends,
+            "routing": self.get_routing_config(),
+            "spacetime": self.get_spacetime_snapshot(),
+            "strict_tos_mode": self.config.strict_tos_mode,
+            "quota": quota_dict,
+            "stickers_total": len(stickers_all),
+            "stickers_enabled": len(stickers_enabled),
+            "scopes": self.store.list_scopes(),
+            "p50_latency_ms": p50,
+            "recent_metrics": [
+                {
+                    "ts": m.ts,
+                    "channel": m.channel,
+                    "scope_key": m.scope_key,
+                    "backend": m.backend,
+                    "model": m.model,
+                    "latency_ms": m.latency_ms,
+                    "sticker": m.sticker,
+                    "ok": m.ok,
+                    "note": m.note,
+                }
+                for m in reversed(self.metrics)
+            ],
+            "guardrails": self.get_guardrails(),
+        }

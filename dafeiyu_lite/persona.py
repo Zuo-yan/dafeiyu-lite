@@ -1,0 +1,243 @@
+"""人设加载、上下文组装与结构化输出校验。"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from .storage import MemoryRecord, RefEntry, StickerRecord, TurnRecord
+
+
+def load_persona_text(path: Path) -> str:
+    """读取清洗后的纯文本人设卡。"""
+    return Path(path).read_text(encoding="utf-8").strip()
+
+
+def load_reply_schema(path: Path) -> dict:
+    """读取统一结构化回复 JSON Schema。"""
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+@dataclass(slots=True)
+class PromptBundle:
+    """单轮组装后的完整提示词上下文。"""
+
+    prompt_text: str
+    schema: dict
+
+
+def build_turn_prompt(
+    *,
+    persona_text: str,
+    schema: dict,
+    scope_type: str,  # "group" | "private"
+    scope_name: str,
+    sender_label: str,
+    is_owner: bool,
+    current_text: str,
+    recent_turns: list[TurnRecord],
+    recalled_memories: list[MemoryRecord],
+    quoted_ref: RefEntry | None,
+    quoted_raw_text: str,
+    image_status: str,
+    available_stickers: Iterable[str | StickerRecord],
+    allow_memory_write: bool,
+    allow_sticker: bool = True,
+    sticker_mode: str = "normal",  # "normal" | "soft_cooldown" | "blocked"
+    runtime_context_note: str = "",
+    spacetime_note: str = "",
+    topic_gap_sec: int = 900,
+) -> PromptBundle:
+    """将人设、隔离边界、记忆、短期上下文、引用和图片状态组装为高可读 Prompt。"""
+    sections: list[str] = [persona_text]
+
+    # 1. 当前会话与身份边界
+    role_desc = "已确认的唯一主人（佐言）" if is_owner else "普通群友/熟人"
+    if scope_type == "private":
+        scope_line = f"当前会话：主人私聊（{scope_name}）。记忆仅限私聊，本轮 memory_op.action 必须为 \"none\"。"
+    else:
+        scope_line = (
+            f"当前会话：群聊「{scope_name}」。发言人：{sender_label}（{role_desc}）。"
+            "严格保持群聊与私聊隔离，绝不透露任何私聊信息。"
+        )
+    if spacetime_note:
+        scope_line = f"{scope_line}\n{spacetime_note}"
+    if runtime_context_note:
+        scope_line = f"{scope_line}\n{runtime_context_note}"
+    sections.append("## 当前会话上下文\n" + scope_line)
+
+    # 2. 召回记忆（带 #id 供 update 纠错定位）
+    if recalled_memories:
+        mem_lines = [
+            f"- [#{m.id} | {m.source}] {m.content}" for m in recalled_memories
+        ]
+        sections.append("## 相关持久化记忆（仅相关时自然参考，勿背清单）\n" + "\n".join(mem_lines))
+    else:
+        sections.append("## 相关持久化记忆\n（无命中相关记忆）")
+
+    # 3. 短期对话轮次（含时间戳与话题断档标记）
+    if recent_turns:
+        turn_lines: list[str] = []
+        prev_ts: float | None = None
+        for t in recent_turns:
+            if prev_ts is not None and (t.created_at - prev_ts) >= topic_gap_sec:
+                turn_lines.append("---（距上一轮超过15分钟，可能是新话题）---")
+            who = "大肥鱼" if t.role == "assistant" else (t.sender_label or "群友")
+            extra = f" [图注: {t.image_note}]" if t.image_note else ""
+            stk = f" [表情包: {t.sticker}]" if t.sticker else ""
+            turn_lines.append(f"{who}: {t.content}{extra}{stk}")
+            prev_ts = t.created_at
+        sections.append("## 最近几轮对话\n" + "\n".join(turn_lines))
+    else:
+        sections.append("## 最近几轮对话\n（本会话暂无最近对话记录）")
+
+    # 4. 引用上下文与图片状态
+    ref_parts: list[str] = []
+    if quoted_ref is not None:
+        q_img = f" [图注: {quoted_ref.image_note}]" if quoted_ref.image_note else ""
+        ref_parts.append(f"引用原消息（来自 {quoted_ref.sender_label}）：{quoted_ref.content}{q_img}")
+    elif quoted_raw_text:
+        ref_parts.append(f"引用消息原文：{quoted_raw_text}")
+    if image_status.startswith("available:"):
+        ref_parts.append(f"图片输入：{image_status}（已随本条请求附上原图，请依据实际看到的画面回答）。")
+    elif image_status == "unavailable":
+        ref_parts.append(
+            "图片输入：unavailable（本条消息引用的或附带的图片未获取到原图。若对方是在追问最近几轮对话里你已经看过并描述过的同一张图，可结合已有上文回答；若是未见过的新图，必须明确说没看到原图，请对方把原图附在当前消息中重发，严禁猜图）。"
+        )
+    else:
+        ref_parts.append(
+            "图片输入：none（本条消息未附带新图片；若对方在继续追问最近几轮对话中已看过并描述过的图片，直接结合上文自然回答即可；仅当对方要求看一张你从未见过的新图时才说明没收到原图）。"
+        )
+    sections.append("## 引用与图片状态\n" + "\n".join(ref_parts))
+
+    # 5. 可用表情包（正常克制 / 软冷却可破例 / 连发硬休息）与结构化输出要求
+    effective_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")
+    if effective_mode != "blocked":
+        sticker_labels: list[str] = []
+        for item in available_stickers:
+            if isinstance(item, StickerRecord):
+                hint_parts = [p for p in (item.tags, item.scene) if p]
+                hint = "｜".join(hint_parts)
+                sticker_labels.append(f"{item.alias}（{hint}）" if hint else item.alias)
+            else:
+                sticker_labels.append(str(item))
+        stickers_str = "、".join(sticker_labels) if sticker_labels else "（无）"
+        if effective_mode == "soft_cooldown":
+            sticker_rule = (
+                "表情包节奏规则（软冷却）：最近刚发过表情包，本轮默认保持纯文字回复（sticker 留空 \"\"）；"
+                "仅当本轮对话情绪张力极强、刚好撞上上方某个表情包的绝佳名场面或神级梗点（不发太可惜）时，才破例选那 1 张最贴切的图，宁缺毋滥。"
+            )
+        else:
+            sticker_rule = (
+                "表情包节奏规则：sticker 默认留空字符串 \"\"。普通闲聊、问答、科普或解释性回复直接纯文字回答、不要配图；"
+                "当情绪饱满、撒娇、吐槽、心虚或正好贴合某个表情包的名场面/整活语境时，自然挑 1 张最贴切的配图（保持克制，不要每句都发）。"
+            )
+        sticker_section = f"可用表情包名称：{stickers_str}\n{sticker_rule}"
+    else:
+        sticker_section = "表情包节奏规则：刚才已连续发过表情包，本轮必须纯文字自然回复休息一下，sticker 必须填为空字符串 \"\"。"
+
+    mem_rule = (
+        "若群聊本轮出现了值得长期记住的新群梗/约定，填 action=\"add\"、target_id=null、content=简短自足的一句陈述；"
+        "若群友明确更正了上方某条带 [#id] 的旧记忆错误，填 action=\"update\"、target_id=对应整数id、content=更正后的完整陈述；"
+        "其余普通闲聊、提问或有疑虑时，action=\"none\"、target_id=null、content=\"\"。"
+        if allow_memory_write
+        else "当前会话禁止写入/修改长期记忆：memory_op 必须固定为 {\"action\": \"none\", \"target_id\": null, \"content\": \"\"}。"
+    )
+    sections.append(
+        "## 本轮用户消息与输出要求\n"
+        f"{sticker_section}\n"
+        f"当前用户消息（{sender_label}）：{current_text}\n\n"
+        "请只输出一个合法 JSON 对象（不要加额外前后缀说明），严格匹配字段：\n"
+        "{\"reply\": \"给对方的简体中文回复\", \"sticker\": \"\", \"memory_op\": {\"action\": \"none|add|update\", \"target_id\": null, \"content\": \"\"}}\n"
+        f"记忆规则：{mem_rule}"
+    )
+
+    return PromptBundle(prompt_text="\n\n".join(sections), schema=schema)
+
+
+def _extract_json_object(raw_text: str) -> dict:
+    """从纯 JSON、带代码围栏或含尾随杂项字符的响应文本中容错提取首个合法 JSON 对象。"""
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3:
+            text = "\n".join(lines[1:-1]).strip()
+            if text.startswith("json"):
+                text = text[4:].strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    # 使用 raw_decode 顺序扫描，彻底避免模型在 JSON 后多吐字符触发 Extra data 误报
+    decoder = json.JSONDecoder()
+    first_dict: dict | None = None
+    pos = 0
+    while pos < len(text):
+        start = text.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            if "reply" in obj or "sticker" in obj:
+                return obj
+            if first_dict is None:
+                first_dict = obj
+        pos = max(end, start + 1)
+
+    if first_dict is not None:
+        return first_dict
+    raise ValueError("Model output does not contain a valid JSON object")
+
+
+def parse_model_output(
+    raw_text: str,
+    *,
+    valid_stickers: Iterable[str],
+    allow_memory: bool,
+    allow_sticker_hint: bool = False,
+    max_reply_chars: int = 450,
+    max_memory_chars: int = 200,
+) -> tuple[str, str, dict]:
+    """校验并清洗模型输出，返回 `(reply, sticker, memory_op)`。"""
+    valid_set = set(valid_stickers)
+    data = _extract_json_object(raw_text)
+
+    reply = str(data.get("reply") or "").strip()
+    sticker = str(data.get("sticker") or "").strip()
+    if sticker and not allow_sticker_hint and sticker not in valid_set:
+        sticker = ""
+
+    if not reply and not sticker:
+        raise ValueError("Model output missing both reply and valid sticker")
+    if len(reply) > max_reply_chars:
+        reply = reply[: max_reply_chars - 1].rstrip() + "…"
+
+    default_op = {"action": "none", "target_id": None, "content": ""}
+    if not allow_memory:
+        return reply, sticker, default_op
+
+    raw_op = data.get("memory_op")
+    if not isinstance(raw_op, dict):
+        return reply, sticker, default_op
+
+    action = str(raw_op.get("action") or "none").strip()
+    content = str(raw_op.get("content") or "").strip()
+    target_id = raw_op.get("target_id")
+    if isinstance(target_id, bool) or not isinstance(target_id, int):
+        target_id = None
+
+    if action == "add" and content and len(content) <= max_memory_chars:
+        return reply, sticker, {"action": "add", "target_id": None, "content": content}
+    if action == "update" and target_id is not None and content and len(content) <= max_memory_chars:
+        return reply, sticker, {"action": "update", "target_id": target_id, "content": content}
+    return reply, sticker, default_op

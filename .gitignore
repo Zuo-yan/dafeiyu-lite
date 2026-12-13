@@ -1,0 +1,12 @@
+runtime/
+.venv/
+.env
+__pycache__/
+*.pyc
+*.pyo
+*.log
+botpy.log*
+*.sqlite3*
+dafeiyu-web-auth*.json
+.DS_Store
+Thumbs.db

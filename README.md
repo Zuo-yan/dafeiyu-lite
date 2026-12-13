@@ -1,0 +1,95 @@
+# 大肥鱼轻量单服务版 (`dafeiyu-lite`)
+
+- **当前版本**：`0.5.4`
+- **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `codex_app_server`、`gemini_cli_acp`）
+- **内置控制台**：`http://127.0.0.1:18080/`（默认仅监听本机回环，通过 SSH 隧道或可选 Caddy Unix Socket 鉴权代理访问）
+
+本项目围绕 QQ 官方机器人接口的能力边界设计，聚焦单服务轻量常驻：内置短期上下文与话题边界控制、SQLite FTS5 相关性记忆检索与纠错、双向引用消息还原、30 秒同群同人图文聚合、30 张「大肥鱼专属」静/动图表情包库以及本地集成的深海玻璃态 WebUI 控制台。
+
+---
+
+## 1. 核心能力 (`v0.5.4`)
+
+1. **三官方协议后端运行时热切换**：
+   - `agy_acp`（官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
+   - `codex_app_server`（官方 `codex app-server --stdio`）：单常驻进程复用额度查询与对话；
+   - `gemini_cli_acp`（官方 `gemini --acp`）：同协议标准接入，可随时在 WebUI 一键切换。
+2. **专属表情包库与开箱即用种子清单（含 GIF / WebP 动图）**：
+   - 内置 `data/stickers/` 表情包图片资产与 `data/stickers_manifest.json` 元数据种子清单；
+   - 首次启动时由 `dafeiyu_lite/sticker_seed.py` 幂等导入至 SQLite FTS5 索引（仅补充缺失别名，绝不覆盖你在 WebUI 中修改过的标签与启停状态），支持按对话语境检索、最近轮次防复读冷却及 QQ 官方 `file_type=1` 富媒体直发。
+3. **内置可定制 WebUI（`http://127.0.0.1:18080/`）**：
+   - 总览与后端热切换（含双地实时时钟、太平洋时差展示与启动自动补刷配额）、极简人设实时编辑与备份回滚、表情包库管理（支持手机/桌面端上传与标签编辑）、记忆与短期对话管理、合规护栏与双地时区配置、网页试聊沙箱（支持传图测回复，不发真实 QQ）。
+4. **严格个人合规护栏（`strict_tos_mode = true`）与时空自知**：
+   - 仅驱动未修改官方二进制，绝不提取/反代 OAuth Token；WebUI 默认仅监听 `127.0.0.1`，公网反代需开启 scrypt 会话鉴权并隔离沙箱接口；
+   - 开启 `strict_tos_mode` 时，私聊与群聊 `@` 硬性仅响应已绑定主人账号；
+   - 每轮通过 `zoneinfo` 动态注入双地时空自知（默认机器人位于美国俄勒冈太平洋时间，群友位于中国北京时间），自动处理夏令时。
+
+---
+
+## 2. 目录结构
+
+```text
+dafeiyu-lite/
+├── dafeiyu_lite/          # 核心包（QQ 网关、RuntimeHub、WebUI、鉴权、三后端适配器、时空与表情包种子）
+│   ├── backends/          # agy_acp / codex_app_server / gemini_cli_acp
+│   └── web_assets/        # 零外链原生 HTML / CSS / JS 控制台前端（严格 CSP 兼容）
+├── data/
+│   ├── persona_v2.md      # 极简人设（< 1500 字节，运行时态信息每轮动态注入）
+│   ├── group_reply_schema.json
+│   ├── stickers/          # 大肥鱼专属静/动图表情包文件
+│   └── stickers_manifest.json  # 非隐私表情包元数据种子清单
+├── deploy/
+│   ├── install.sh         # Ubuntu/Debian 一键幂等部署脚本
+│   ├── systemd/           # systemd 服务模板、内存护栏 drop-in 与 Caddy Unix Socket 代理
+│   └── caddy/             # Caddy 公网严格 CSP + 鉴权反代配置示例
+├── scripts/               # 工具脚本（本地运行、表情包清单导出、公网密码文件生成等）
+├── tests/                 # 离线单元测试套件
+├── DEPLOY.md              # 完整服务器复刻与运维验收指南
+├── AGENTS.md              # 工程红线与公开仓库规范
+├── .env.example           # 环境变量模板（零真实凭据）
+└── requirements.txt       # Python 依赖（qq-botpy / aiohttp）
+```
+
+---
+
+## 3. 快速开始
+
+### 3.1 服务器部署（推荐）
+完整从零复刻步骤、OpenID 获取、公网 Caddy 鉴权与内存护栏排障，请直接阅读 **[DEPLOY.md](DEPLOY.md)**：
+
+```bash
+git clone https://github.com/Zuo-yan/dafeiyu-lite.git
+cd dafeiyu-lite
+sudo bash deploy/install.sh
+```
+
+### 3.2 本地调试（Windows PowerShell）
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+Copy-Item .env.example .env
+# 编辑 .env 填入 QQ_APP_ID / QQ_APP_SECRET 与 OpenID 后启动
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_local.ps1
+```
+
+### 3.3 离线单元测试与表情包清单维护
+
+```bash
+# 运行离线单元测试（v0.5.4: 17 个核心用例）
+python -m unittest discover -s tests -v
+
+# 若你在生产环境调整了表情包标签/新增了表情包，可只读导出刷新种子清单：
+python scripts/export_sticker_manifest.py runtime/dafeiyu_lite.sqlite3 > data/stickers_manifest.json
+```
+
+---
+
+## 4. 此前双后端 10 场景 A/B 对照基线 (`v0.1.1`)
+
+完整逐场景回复对照见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)：
+
+| 后端 | 模型 | 成功数 | 断言通过 | P50 耗时 | P95 耗时 |
+|---|---|---:|---:|---:|---:|
+| `agy_acp` | `gemini-4-neon-low` | 10/10 | 10/10 | 9346 ms | 10751 ms |
+| `codex_app_server` | `codex(low)` | 10/10 | 10/10 | 7028 ms | 10566 ms |

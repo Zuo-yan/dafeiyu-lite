@@ -1,0 +1,1592 @@
+/**
+ * 大肥鱼 Lite 控制台前端交互逻辑
+ * - 双池订阅配额（Gemini + Claude & GPT）同屏监控与切换预览联动
+ * - 可视化模型家族/档位矩阵（彻底剔除 Orchestrator）
+ * - 抽屉式表情包管理、内联记忆编辑、自定义确认框与 Sonner 风格 Toast 栈
+ */
+
+const TAB_TITLES = {
+  overview: '总览与模型调度',
+  persona: '极简人设工坊',
+  stickers: '表情包库',
+  memories: '记忆与上下文',
+  guardrails: '合规与护栏',
+  sandbox: '网页试聊沙箱',
+};
+
+const state = {
+  activeTab: 'overview',
+  status: null,
+  selectedBackend: '',
+  selectedModel: '',
+  personaSavedText: '',
+  stickers: [],
+  stickerFilter: 'all',
+  drawerMode: null, // 'upload' | 'edit'
+  editingStickerId: null,
+  uploadFile: null,
+  selectedScope: '',
+  editingMemoryId: null,
+  sandboxFile: null,
+  sandboxPreview: '',
+  routingDirty: false,
+  personaSaving: false,
+  statusRequest: 0,
+  confirmResolve: null,
+};
+
+const SANDBOX_IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+const $ = (id) => document.getElementById(id);
+
+function esc(str) {
+  return String(str ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+}
+
+/* ==================== Sonner 风格堆叠 Toast ==================== */
+function showToast(message, type = 'info') {
+  const stack = $('toast-stack');
+  while (stack.children.length >= 3) {
+    stack.firstElementChild.remove();
+  }
+  const el = document.createElement('div');
+  el.className = `toast-item ${type === 'err' ? 'err' : type === 'ok' ? 'ok' : ''}`;
+  const dotClass = type === 'err' ? 'warn' : 'ok';
+  el.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(message)}</span>`;
+  stack.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  const remove = () => {
+    el.classList.remove('show');
+    setTimeout(() => el.remove(), 220);
+  };
+  const timer = setTimeout(remove, type === 'err' ? 4200 : 3000);
+  el.addEventListener('click', () => {
+    clearTimeout(timer);
+    remove();
+  });
+}
+
+/* ==================== 自定义确认弹窗 ==================== */
+function askConfirm({ title, desc, okText = '确认', danger = true }) {
+  return new Promise((resolve) => {
+    state.confirmResolve = resolve;
+    state.confirmOpener = document.activeElement;
+    $('confirm-title').textContent = title;
+    $('confirm-desc').textContent = desc;
+    const okBtn = $('btn-confirm-ok');
+    okBtn.textContent = okText;
+    okBtn.className = `btn ${danger ? 'btn-danger' : 'btn-primary'}`;
+    $('backdrop').classList.add('open');
+    const modal = $('confirm-modal');
+    modal.inert = false;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    $('btn-confirm-cancel').focus();
+  });
+}
+
+function closeConfirm(result) {
+  const modal = $('confirm-modal');
+  state.confirmOpener?.focus();
+  modal.inert = true;
+  modal.classList.remove('open');
+  modal.setAttribute('aria-hidden', 'true');
+  if (!$('sticker-drawer').classList.contains('open') && !$('sidebar').classList.contains('open')) {
+    $('backdrop').classList.remove('open');
+  }
+  if (state.confirmResolve) {
+    const fn = state.confirmResolve;
+    state.confirmResolve = null;
+    fn(result);
+  }
+}
+
+/* ==================== 统一请求封装（含 401 自动登录跳转） ==================== */
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (res.status === 401) {
+    showToast('登录会话已过期，正在跳转到登录页…', 'err');
+    setTimeout(() => { window.location.href = '/_login'; }, 800);
+    throw new Error('登录状态已失效');
+  }
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) {
+    const txt = await res.text();
+    throw new Error(txt.slice(0, 120) || `HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+/* ==================== 导航与移动端抽屉 ==================== */
+function setMobileSidebar(open) {
+  const sidebar = $('sidebar');
+  const mobile = window.matchMedia('(max-width: 900px)').matches;
+  if (!open && mobile && sidebar.contains(document.activeElement)) $('btn-mobile-menu').focus();
+  sidebar.classList.toggle('open', open);
+  sidebar.inert = mobile && !open;
+  $('btn-mobile-menu').setAttribute('aria-expanded', String(open));
+  if (open) sidebar.querySelector('.nav-item.active').focus();
+  if (open) {
+    $('backdrop').classList.add('open');
+  } else if (!$('sticker-drawer').classList.contains('open') && !$('confirm-modal').classList.contains('open')) {
+    $('backdrop').classList.remove('open');
+  }
+}
+
+function switchTab(tabName, { updateHash = true } = {}) {
+  if (!Object.prototype.hasOwnProperty.call(TAB_TITLES, tabName)) tabName = 'overview';
+  state.activeTab = tabName;
+  document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
+  document.querySelectorAll('.nav-item').forEach((el) => {
+    el.classList.toggle('active', el.dataset.tab === tabName);
+    if (el.dataset.tab === tabName) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
+  });
+  $(`tab-${tabName}`).classList.add('active');
+  $('page-title').textContent = TAB_TITLES[tabName];
+  if (updateHash && window.location.hash !== `#${tabName}`) {
+    history.pushState(null, '', `#${tabName}`);
+  }
+  setMobileSidebar(false);
+
+  window.scrollTo(0, 0);
+  if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
+  if (tabName === 'stickers') loadStickers();
+  if (tabName === 'memories') loadScopeData();
+  if (tabName === 'guardrails') loadGuardrails();
+}
+
+/* ==================== 配额时间格式化与双池渲染 ==================== */
+function formatResetTime(isoStr) {
+  if (!isoStr) return '暂无重置时间';
+  const target = Date.parse(isoStr);
+  if (Number.isNaN(target) || target <= 0) return '暂无重置时间';
+  const diffSec = Math.floor((target - Date.now()) / 1000);
+  if (diffSec <= 0) return '即将刷新';
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const parts = [];
+  if (days > 0) parts.push(`${days} 天`);
+  if (hours > 0) parts.push(`${hours} 小时`);
+  if (days === 0 && mins > 0) parts.push(`${mins} 分钟`);
+  return `${parts.join(' ') || '1 分钟内'}后重置`;
+}
+
+function getPoolKeyForModel(modelId) {
+  const low = String(modelId || '').toLowerCase();
+  return (low.startsWith('claude-') || low.startsWith('gpt-')) ? 'claude' : 'gemini';
+}
+
+function getBarColorClass(pct, threshold, defaultTheme) {
+  if (pct < threshold) return 'danger';
+  if (pct < Math.max(threshold + 15, 35)) return 'warn';
+  return defaultTheme;
+}
+
+function quotaPercent(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(100, value)) : null;
+}
+
+function quotaRing(radius, percent, threshold, style) {
+  const track = `<circle cx="64" cy="64" r="${radius}" class="dial-track"/>`;
+  if (percent === null) return track;
+  const arc = percent > 0 ? `<circle cx="64" cy="64" r="${radius}" class="${style}" pathLength="100" stroke-dasharray="${percent} 100"/>` : '';
+  return `${track}${arc}<path d="M${64 + radius - 4} 64h8" transform="rotate(${threshold * 3.6} 64 64)" class="dial-mark"/>`;
+}
+
+function quotaWindow(label, percent, threshold, reset, theme) {
+  const color = getBarColorClass(percent ?? 100, threshold, theme);
+  return `<div class="pool-metric">
+    <div class="pool-metric-row"><span>${label}</span><strong>${percent === null ? '—' : percent + '%'}</strong></div>
+    <div class="progress-track"><div class="progress-fill ${color}" style="width:${percent ?? 0}%"></div>
+      <i class="progress-threshold" style="left:${threshold}%" title="熔断阈值 ${threshold}%"></i></div>
+    <div class="pool-reset">${reset ? esc(formatResetTime(reset)) : percent === null ? '等待配额数据' : '暂无重置时间'}</div>
+  </div>`;
+}
+
+function renderQuota(quota) {
+  const s = state.status;
+  const min5h = Number(s?.guardrails?.min_five_hour_remaining_pct ?? 10);
+  const minWk = Number(s?.guardrails?.min_weekly_remaining_pct ?? 15);
+  $('ov-threshold-tip').textContent = `熔断线　5 小时 < ${min5h}%　·　本周 < ${minWk}%`;
+
+  const liveKey = s?.backend === 'codex_app_server' ? 'claude' : quota?.active_pool || getPoolKeyForModel(s?.model);
+  const previewKey = state.selectedModel && (state.selectedBackend === 'codex_app_server' ? 'claude' : getPoolKeyForModel(state.selectedModel));
+  const pools = quota?.pools?.length ? quota.pools : quota ? [{ ...quota, key: liveKey }] : [];
+  $('quota-pools').innerHTML = ['gemini', 'claude'].map((key) => {
+    const data = pools.find((p) => p.key === key);
+    // Gemini CLI reports a synthetic 100% when it only has hourly limiting.
+    const estimated = s?.backend === 'gemini_cli_acp' && !quota?.pools?.length;
+    const five = quotaPercent(estimated ? null : data?.five_hour_remaining_pct);
+    const week = quotaPercent(estimated ? null : data?.weekly_remaining_pct);
+    const live = !!s && liveKey === key;
+    const preview = previewKey === key && (state.selectedBackend !== s?.backend || !live);
+    const status = preview ? '目标池' : estimated && live ? '按小时限流' : !data ? '待同步' : live ? '当前生效' : '备用池';
+    const name = key === 'gemini' ? 'Gemini' : 'Claude &amp; GPT';
+    return `<article class="pool-card ${key} ${preview ? 'preview-pool' : ''}">
+      <div class="pool-head"><h3>${name} <small>模型池</small></h3><span class="pool-state"><i></i>${status}</span></div>
+      <div class="pool-body"><div class="dial">
+        <svg viewBox="0 0 128 128" aria-hidden="true"><circle class="dial-ticks" cx="64" cy="64" r="60" pathLength="120" stroke-dasharray=".5 1.5"/>
+        <g transform="rotate(-90 64 64)">${quotaRing(52, five, min5h, 'dial-five')}${quotaRing(44, week, minWk, 'dial-week')}</g></svg>
+        <div class="dial-readout"><b>${five ?? '—'}${five === null ? '' : '<small>%</small>'}</b><span>5h 剩余</span></div>
+      </div><div class="pool-windows">${quotaWindow('5 小时剩余', five, min5h, data?.five_hour_reset_at, key)}
+        ${quotaWindow('本周剩余', week, minWk, data?.weekly_reset_at, key)}</div></div>
+    </article>`;
+  }).join('');
+}
+
+/* ==================== 可视化后端与模型家族矩阵（彻底隐藏 Orchestrator） ==================== */
+function parseModelFamily(modelId, label) {
+  const cleanLabel = label || modelId;
+  const m = cleanLabel.match(/^(.+?)\s*\(([^)]+)\)\s*$/);
+  const family = m ? m[1].trim() : cleanLabel;
+  const tier = m ? m[2].trim() : modelId;
+  const low = modelId.toLowerCase();
+  const group = (low.startsWith('claude-') || low.startsWith('gpt-')) ? 'claude' : 'gemini';
+  return { id: modelId, label: cleanLabel, family, tier, group };
+}
+
+function renderBackends(s) {
+  const backends = s.available_backends || {};
+  if (!state.selectedBackend || !backends[state.selectedBackend]) {
+    state.selectedBackend = s.backend;
+    state.selectedModel = backends[s.backend]?.current_model || s.model;
+  }
+
+  const pills = $('backend-pills');
+  pills.innerHTML = Object.entries(backends).map(([key, info]) => {
+    const isSel = key === state.selectedBackend;
+    const isLive = key === s.backend;
+    const shortTitle = key === 'agy_acp' ? 'Google AI Pro' : key === 'codex_app_server' ? 'OpenAI Codex' : 'Gemini CLI';
+    const proto = key === 'agy_acp' ? 'agy acp' : key === 'codex_app_server' ? 'app-server' : 'gemini --acp';
+    return `
+      <button type="button" class="backend-pill ${isSel ? 'selected' : ''} ${info.available ? '' : 'unavailable'}" data-backend="${esc(key)}">
+        <span class="backend-pill-name">
+          <span class="dot ${info.available ? (isLive ? 'ok' : 'warn') : 'off'}"></span>
+          <span>${esc(shortTitle)}</span>
+        </span>
+        <span class="backend-pill-sub">${esc(proto)} · ${info.available ? (isLive ? '运行中' : '就绪') : '未安装'}</span>
+      </button>
+    `;
+  }).join('');
+
+  renderModelMatrix();
+}
+
+function renderModelMatrix() {
+  if (!state.status) return;
+  const info = state.status.available_backends?.[state.selectedBackend];
+  const container = $('model-matrix');
+  if (!info) {
+    container.innerHTML = '<div class="empty-state">未找到后端信息</div>';
+    return;
+  }
+
+  // 前端兜底过滤 Orchestrator，确保模型选择器绝不出现 Orchestrator
+  const models = (info.models || []).filter((mid) => {
+    const lbl = info.model_labels?.[mid] || mid;
+    return !mid.toLowerCase().includes('orchestrator') && !lbl.toLowerCase().includes('orchestrator');
+  });
+
+  if (!models.includes(state.selectedModel)) {
+    state.selectedModel = models.includes(info.current_model) ? info.current_model : (models[0] || '');
+  }
+
+  const liveBackend = state.status.backend;
+  const liveModel = state.status.available_backends?.[liveBackend]?.current_model || state.status.model;
+
+  if (state.selectedBackend === 'agy_acp') {
+    const parsed = models.map((mid) => parseModelFamily(mid, info.model_labels?.[mid] || mid));
+    const sections = [
+      { key: 'gemini', title: 'Gemini 系列', badgeClass: 'gemini', items: parsed.filter((x) => x.group === 'gemini') },
+      { key: 'claude', title: 'Claude 与 GPT 系列', badgeClass: 'claude', items: parsed.filter((x) => x.group === 'claude') },
+    ].filter((sec) => sec.items.length > 0);
+
+    container.innerHTML = sections.map((sec) => {
+      const byFamily = new Map();
+      sec.items.forEach((item) => {
+        if (!byFamily.has(item.family)) byFamily.set(item.family, []);
+        byFamily.get(item.family).push(item);
+      });
+
+      const rowsHtml = Array.from(byFamily.entries()).map(([familyName, variants]) => {
+        const hasSelected = variants.some((v) => v.id === state.selectedModel);
+        const chipsHtml = variants.map((v) => {
+          const isSel = v.id === state.selectedModel;
+          const isLive = state.selectedBackend === liveBackend && v.id === liveModel;
+          return `
+            <button type="button"
+              class="tier-chip ${sec.key === 'claude' ? 'claude' : ''} ${isSel ? 'selected' : ''} ${isLive ? 'live' : ''}"
+              data-model="${esc(v.id)}"
+              title="${esc(v.label)}${isLive ? '（当前运行中）' : ''}">
+              ${esc(v.tier)}${isLive && !isSel ? ' · 当前' : ''}
+            </button>
+          `;
+        }).join('');
+        return `
+          <div class="family-row ${sec.key === 'claude' ? 'claude-family' : ''} ${hasSelected ? 'active-family' : ''}">
+            <div class="family-info">
+              <span class="family-name">${esc(familyName)}</span>
+            </div>
+            <div class="tier-group">${chipsHtml}</div>
+          </div>
+        `;
+      }).join('');
+
+      return `
+        <div class="model-section">
+          <div class="model-section-head">
+            <span>${sec.title}</span>
+            <span class="badge ${sec.badgeClass}">${sec.key === 'claude' ? '消耗 Claude & GPT 池' : '消耗 Gemini 池'}</span>
+          </div>
+          <div class="family-list">${rowsHtml}</div>
+        </div>
+      `;
+    }).join('');
+  } else {
+    const chipsHtml = models.map((mid) => {
+      const lbl = info.model_labels?.[mid] || mid;
+      const isSel = mid === state.selectedModel;
+      const isLive = state.selectedBackend === liveBackend && mid === liveModel;
+      return `
+        <button type="button" class="tier-chip ${isSel ? 'selected' : ''} ${isLive ? 'live' : ''}" data-model="${esc(mid)}">
+          ${esc(lbl)}${isLive && !isSel ? ' · 当前' : ''}
+        </button>
+      `;
+    }).join('');
+    container.innerHTML = `
+      <div class="model-section">
+        <div class="model-section-head">
+          <span>可选档位 / 模型</span>
+          <span class="muted">${info.available ? 'CLI 已就绪' : '该服务器未安装此 CLI'}</span>
+        </div>
+        <div class="family-row active-family">
+          <div class="family-info"><span class="family-name">${esc(info.label)}</span></div>
+          <div class="tier-group">${chipsHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  updateSwitchBar(info);
+  // 联动刷新右侧配额高亮（预览所选模型对应的额度池）
+  renderQuota(state.status.quota);
+}
+
+function updateSwitchBar(info) {
+  const s = state.status;
+  const btn = $('btn-switch-backend');
+  const summary = $('switch-summary');
+  const liveBackend = s.backend;
+  const liveModel = s.available_backends?.[liveBackend]?.current_model || s.model;
+  const targetLabel = info.model_labels?.[state.selectedModel] || state.selectedModel;
+  const isSame = state.selectedBackend === liveBackend && state.selectedModel === liveModel;
+
+  if (!state.selectedModel || !info.available) {
+    summary.innerHTML = `<strong>${esc(info.label)}</strong> 尚未在当前服务器安装或登录，无法切换。`;
+    btn.disabled = true;
+    btn.textContent = 'CLI 未就绪';
+    return;
+  }
+
+  if (isSame) {
+    summary.innerHTML = `当前已运行 <strong>${esc(targetLabel)}</strong>，无需重复切换。`;
+    btn.disabled = true;
+    btn.textContent = '已是当前配置';
+  } else {
+    summary.innerHTML = `准备热切换至 <strong>${esc(targetLabel)}</strong>（持久化到 settings.json）`;
+    btn.disabled = false;
+    btn.textContent = '立即热切换并持久化';
+  }
+}
+
+/* ==================== 双地时空同步 ==================== */
+const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function formatLiveZoneClock(tzName, fallbackClock) {
+  try {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tzName,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const map = {};
+    parts.forEach((p) => { map[p.type] = p.value; });
+    const wdMap = { Sun: '周日', Mon: '周一', Tue: '周二', Wed: '周三', Thu: '周四', Fri: '周五', Sat: '周六' };
+    const wd = wdMap[map.weekday] || WEEKDAY_CN[now.getDay()];
+    return {
+      clock: `${map.hour}:${map.minute}:${map.second}`,
+      date: `${map.year}-${map.month}-${map.day} ${wd}`,
+    };
+  } catch {
+    const raw = String(fallbackClock || '');
+    const m = raw.match(/^(\d{4}-\d{2}-\d{2}\s+\S+)\s+(\d{2}:\d{2})$/);
+    if (m) return { clock: `${m[2]}:00`, date: m[1] };
+    return { clock: '--:--:--', date: raw || '等待同步' };
+  }
+}
+
+function tickSpacetimeClocks() {
+  const st = state.status?.spacetime;
+  if (!st) return;
+  const bot = formatLiveZoneClock(st.bot_timezone, st.bot_time);
+  const usr = formatLiveZoneClock(st.user_timezone, st.user_time);
+  $('st-bot-clock').textContent = bot.clock;
+  $('st-bot-date').textContent = bot.date;
+  $('st-user-clock').textContent = usr.clock;
+  $('st-user-date').textContent = usr.date;
+}
+
+function renderSpacetime(st) {
+  if (!st) return;
+  $('st-bot-offset').textContent = st.bot_offset || 'UTC-8';
+  $('st-bot-loc').textContent = st.bot_location || '—';
+  $('st-bot-loc').title = `${st.bot_location || ''} (${st.bot_timezone || ''})`;
+  $('st-user-offset').textContent = st.user_offset || 'UTC+8';
+  $('st-user-label').textContent = st.user_time_label || '当地时间';
+  $('st-user-loc').textContent = st.user_location || '—';
+  $('st-user-loc').title = `${st.user_location || ''} (${st.user_timezone || ''})`;
+  $('st-diff-badge').textContent = `相差 ${st.diff_hours ?? '--'} 小时`;
+  if ($('gr-spacetime-preview')) {
+    $('gr-spacetime-preview').textContent = st.note || '等待同步…';
+  }
+  tickSpacetimeClocks();
+}
+
+/* ==================== 状态刷新与动作 ==================== */
+async function refreshAll({ silent = false } = {}) {
+  const request = ++state.statusRequest;
+  const refreshBtn = $('btn-refresh-all');
+  const svg = refreshBtn.querySelector('svg');
+  svg?.classList.add('spin');
+  try {
+    const s = await api('/api/status');
+    if (request !== state.statusRequest) return;
+    const previous = state.status;
+    const prevBackend = previous?.backend;
+    const prevModel = state.status?.model;
+    state.status = s;
+
+    // 若服务端实际运行配置发生了变化，同步选中项
+    if (!state.selectedBackend || prevBackend !== s.backend || prevModel !== s.model) {
+      state.selectedBackend = s.backend;
+      state.selectedModel = s.available_backends?.[s.backend]?.current_model || s.model;
+    }
+
+    $('hdr-version').textContent = `v${s.version}`;
+    const qqEl = $('hdr-qq');
+    qqEl.innerHTML = `<span class="dot ${s.qq_ready ? 'ok' : 'warn'}"></span>${s.qq_ready ? 'QQ 网关在线' : '仅 WebUI 模式'}`;
+    qqEl.className = `badge ${s.qq_ready ? 'ok' : 'warn'}`;
+
+    const tosEl = $('hdr-tos');
+    tosEl.innerHTML = `<span class="dot ${s.strict_tos_mode ? 'ok' : 'warn'}"></span>${s.strict_tos_mode ? '单人合规保护中' : '群聊已放开群友 @'}`;
+    tosEl.className = `badge ${s.strict_tos_mode ? 'ok' : 'warn'}`;
+
+    const displayModel = /orchestrator/i.test(`${s.model} ${s.model_display}`) ? '调度模型' : s.model_display || s.model;
+    $('side-backend-tag').textContent = s.backend;
+    $('side-model-name').textContent = displayModel;
+    $('nav-stk-cnt').textContent = `${s.stickers_enabled}/${s.stickers_total}`;
+
+    // KPI 卡片
+    $('kpi-model').textContent = displayModel;
+    $('kpi-model').title = displayModel;
+    $('kpi-backend').textContent = s.available_backends?.[s.backend]?.label || s.backend;
+    $('kpi-p50').textContent = s.p50_latency_ms > 0 ? `${s.p50_latency_ms ?? '—'} ms` : '—';
+    $('kpi-hour').textContent = s.guardrails.current_hour_requests;
+    $('kpi-hour-sub').textContent = `每小时上限 ${s.guardrails.max_requests_per_hour} 次`;
+    $('kpi-stickers').textContent = `${s.stickers_enabled} / ${s.stickers_total}`;
+
+    const catalogChanged = JSON.stringify(previous?.available_backends) !== JSON.stringify(s.available_backends);
+    if (catalogChanged || prevBackend !== s.backend || prevModel !== s.model) renderBackends(s);
+    else renderQuota(s.quota);
+    renderRouting(s);
+    renderSpacetime(s.spacetime);
+    $('sync-time').textContent = new Date().toLocaleTimeString('zh-CN', {hour12: false}) + ' 更新';
+    renderMetrics(s.recent_metrics || []);
+    renderScopes(s.scopes || []);
+
+    if (!silent) showToast('控制台状态已同步', 'ok');
+  } catch (e) {
+    showToast(`状态加载失败：${e.message}`, 'err');
+  } finally {
+    svg?.classList.remove('spin');
+  }
+}
+
+async function applyBackendSwitch() {
+  const btn = $('btn-switch-backend');
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '切换并校验配额中...';
+  try {
+    await api('/api/backend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backend: state.selectedBackend, model: state.selectedModel }),
+    });
+    showToast(`已热切换至 ${state.selectedModel}`, 'ok');
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`切换失败：${e.message}`, 'err');
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function refreshQuota() {
+  const btn = $('btn-refresh-quota');
+  const svg = btn.querySelector('svg');
+  btn.disabled = true;
+  svg?.classList.add('spin');
+  try {
+    const d = await api('/api/quota/refresh', { method: 'POST' });
+    if (state.status) state.status.quota = d.quota;
+    renderQuota(d.quota);
+    showToast(`配额已刷新：${d.quota.raw_summary}`, 'ok');
+  } catch (e) {
+    showToast(`刷新额度失败：${e.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    svg?.classList.remove('spin');
+  }
+}
+
+async function resetSessions() {
+  const ok = await askConfirm({
+    title: '重置全部后端对话 Session？',
+    desc: '将重建常驻 CLI 会话上下文（不会删除 SQLite 里的历史记忆与对话记录）。',
+    okText: '立即重置',
+    danger: false,
+  });
+  if (!ok) return;
+  try {
+    await api('/api/sessions/reset', { method: 'POST', body: '{}' });
+    showToast('已重置全部后端对话 Session', 'ok');
+  } catch (e) {
+    showToast(`重置失败：${e.message}`, 'err');
+  }
+}
+
+function renderRouting(s) {
+  const rt = s.routing;
+  if (!rt) return;
+  const agyInfo = s.available_backends?.agy_acp || {};
+  const models = (agyInfo.models || []).filter((mid) => {
+    const lbl = agyInfo.model_labels?.[mid] || mid;
+    return !mid.toLowerCase().includes('orchestrator') && !lbl.toLowerCase().includes('orchestrator');
+  });
+
+  if (!state.routingDirty) $('rt-enabled').checked = !!rt.enabled;
+  const badge = $('rt-status-badge');
+  badge.textContent = rt.enabled ? `已开启 · 短熔断 ${rt.cooldown_sec}s` : '已关闭';
+  badge.className = `badge tabular ${rt.enabled ? 'ok' : ''}`;
+
+  const chainBox = $('rt-chain-visual');
+  const chain = rt.effective_chain || [];
+  if (!rt.enabled || !chain.length) {
+    chainBox.innerHTML = '<span class="muted">自动容灾路由已关闭，仅使用当前主模型。</span>';
+  } else {
+    chainBox.innerHTML = chain.map((node, idx) => {
+      const role = idx === 0 ? '主模型' : node.model === rt.fallback_1 ? '备选 1' : '保底';
+      const theme = node.pool === 'claude' ? 'claude' : 'gemini';
+      const arrow = idx > 0 ? '<span class="routing-arrow">→</span>' : '';
+      return `${arrow}<span class="route-node ${theme}"><small>${role}</small><strong>${esc(node.label)}</strong></span>`;
+    }).join('');
+  }
+
+  const cdBar = $('rt-cooldown-bar');
+  const cds = rt.active_cooldowns || [];
+  if (cds.length) {
+    const summary = cds.map((c) => `${c.label}（剩余 ${c.remaining_sec}s）`).join(' · ');
+    cdBar.style.display = 'flex';
+    cdBar.innerHTML = `
+      <span class="tabular">短熔断冷却中：${esc(summary)}</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-cooldown">立即恢复探活</button>
+    `;
+    $('btn-clear-cooldown').addEventListener('click', clearRoutingCooldown);
+  } else {
+    cdBar.style.display = 'none';
+    cdBar.innerHTML = '';
+  }
+
+  if (state.routingDirty) return;
+  const fillSelect = (elId, selectedVal) => {
+    const sel = $(elId);
+    const opts = ['<option value="">（不启用该级备选）</option>'].concat(
+      models.map((mid) => `<option value="${esc(mid)}">${esc(agyInfo.model_labels?.[mid] || mid)}</option>`)
+    );
+    sel.innerHTML = opts.join('');
+    sel.value = selectedVal || '';
+    sel.disabled = !rt.enabled;
+  };
+  fillSelect('rt-fallback-1', rt.fallback_1);
+  fillSelect('rt-fallback-2', rt.fallback_2);
+}
+
+async function saveRoutingConfig() {
+  const btn = $('btn-save-routing');
+  btn.disabled = true;
+  try {
+    await api('/api/routing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: $('rt-enabled').checked,
+        fallback_1: $('rt-fallback-1').value,
+        fallback_2: $('rt-fallback-2').value,
+      }),
+    });
+    state.routingDirty = false;
+    showToast('容灾路由链已保存并生效', 'ok');
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`保存路由失败：${e.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function clearRoutingCooldown() {
+  try {
+    await api('/api/routing/clear-cooldown', { method: 'POST', body: '{}' });
+    showToast('已清除模型短熔断冷却状态', 'ok');
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`操作失败：${e.message}`, 'err');
+  }
+}
+
+function renderMetrics(list) {
+  const tbody = $('metrics-body');
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">暂无推理调用记录</td></tr>';
+    return;
+  }
+  tbody.innerHTML = list.map((m) => {
+    const isRouted = m.ok && m.note && m.note.startsWith('已路由');
+    let statusHtml = '<span class="badge ok">成功</span>';
+    if (isRouted) {
+      statusHtml = `
+        <div class="metric-status-cell">
+          <span class="badge warn" title="${esc(m.note)}">成功 · 已路由</span>
+          <div class="metric-note" title="${esc(m.note)}">${esc(m.note)}</div>
+        </div>
+      `;
+    } else if (!m.ok) {
+      const errText = m.note || '未知失败';
+      statusHtml = `
+        <div class="metric-status-cell">
+          <span class="badge danger">失败</span>
+          <div class="metric-note metric-note-err" title="${esc(errText)}">${esc(errText)}</div>
+        </div>
+      `;
+    }
+    return `
+      <tr>
+        <td class="tabular">${esc(m.ts)}</td>
+        <td><span class="badge">${esc(m.channel)}</span></td>
+        <td class="muted">${esc(m.scope_key)}</td>
+        <td>${esc(m.model)}</td>
+        <td class="tabular">${m.latency_ms} ms</td>
+        <td>${m.sticker ? `<span class="badge gemini">${esc(m.sticker)}</span>` : '<span class="muted">-</span>'}</td>
+        <td>${statusHtml}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+/* ==================== 极简人设工坊 ==================== */
+async function loadPersona() {
+  try {
+    const d = await api('/api/persona');
+    if ($('persona-editor').value !== state.personaSavedText || state.personaSaving) return;
+    state.personaSavedText = d.text;
+    $('persona-editor').value = d.text;
+    updatePersonaStats();
+    renderPersonaBackups(d.backups || []);
+  } catch (e) {
+    showToast(`人设加载失败：${e.message}`, 'err');
+  }
+}
+
+function updatePersonaStats() {
+  const txt = $('persona-editor').value;
+  const bytes = new Blob([txt]).size;
+  const stats = $('persona-stats');
+  stats.textContent = `${Array.from(txt).length} 字符 / ${bytes} B`;
+  stats.className = `badge tabular ${bytes <= 1500 ? 'ok' : 'warn'}`;
+  const dirty = txt !== state.personaSavedText;
+  $('persona-dirty').style.display = dirty ? 'inline-flex' : 'none';
+  $('btn-persona-discard').disabled = !dirty;
+}
+
+function renderPersonaBackups(backups) {
+  const box = $('persona-backups');
+  if (!backups.length) {
+    box.innerHTML = '<div class="empty-state">暂无历史备份快照</div>';
+    return;
+  }
+  box.innerHTML = backups.map((b) => `
+    <div class="backup-item">
+      <div>
+        <div class="backup-time tabular">${esc(b.mtime)}</div>
+        <div class="backup-meta tabular">${esc(b.name)} · ${b.bytes} B</div>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" data-rollback="${esc(b.name)}">回滚</button>
+    </div>
+  `).join('');
+}
+
+async function savePersona() {
+  if (state.personaSaving || $('persona-editor').value === state.personaSavedText) return;
+  state.personaSaving = true;
+  const text = $('persona-editor').value;
+  try {
+    const d = await api('/api/persona', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    state.personaSavedText = text.trim() + '\n';
+    if ($('persona-editor').value === text) $('persona-editor').value = state.personaSavedText;
+    updatePersonaStats();
+    renderPersonaBackups(d.backups || []);
+    showToast(`人设已热生效，并自动备份为 ${d.backup}`, 'ok');
+  } catch (e) {
+    showToast(`保存失败：${e.message}`, 'err');
+  } finally {
+    state.personaSaving = false;
+  }
+}
+
+async function rollbackPersona(backupName) {
+  const ok = await askConfirm({
+    title: '回滚人设到历史快照？',
+    desc: `即将恢复备份 ${backupName}，当前版本也会自动留存一份备份。`,
+    okText: '确认回滚',
+    danger: false,
+  });
+  if (!ok) return;
+  try {
+    const d = await api('/api/persona/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backup: backupName }),
+    });
+    state.personaSavedText = d.text;
+    $('persona-editor').value = d.text;
+    updatePersonaStats();
+    renderPersonaBackups(d.backups || []);
+    showToast('已回滚人设并热生效', 'ok');
+  } catch (e) {
+    showToast(`回滚失败：${e.message}`, 'err');
+  }
+}
+
+/* ==================== 表情包库与侧滑抽屉 ==================== */
+async function loadStickers() {
+  try {
+    const q = $('stk-search').value.trim();
+    const d = await api(`/api/stickers?q=${encodeURIComponent(q)}`);
+    if (q !== $('stk-search').value.trim()) return;
+    state.stickers = d.items || [];
+    renderStickers();
+  } catch (e) {
+    showToast(`表情包加载失败：${e.message}`, 'err');
+  }
+}
+
+function renderStickers() {
+  const grid = $('sticker-grid');
+  const filtered = state.stickers.filter((s) => {
+    if (state.stickerFilter === 'enabled') return s.enabled;
+    if (state.stickerFilter === 'disabled') return !s.enabled;
+    return true;
+  });
+
+  if (!filtered.length) {
+    grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;">没有符合条件的表情包</div>';
+    return;
+  }
+
+  grid.innerHTML = filtered.map((s) => {
+    const tags = (s.tags || '').split(/[\/、,，\s]+/).filter(Boolean).slice(0, 4);
+    return `
+      <div class="sticker-card ${s.enabled ? '' : 'disabled'}" data-sid="${s.id}">
+        <div class="sticker-stage">
+          <span class="sticker-fmt">${esc(s.fmt)}</span>
+          <span class="sticker-use tabular">用过 ${s.usage_count} 次</span>
+          <img class="sticker-thumb" src="/stickers/${encodeURIComponent(s.file_name)}" alt="${esc(s.alias)}" loading="lazy" decoding="async" />
+        </div>
+        <div class="sticker-body">
+          <div class="row-between">
+            <span class="sticker-alias">${esc(s.alias)}</span>
+            <span class="badge ${s.enabled ? 'ok' : ''}">${s.enabled ? '启用' : '已停用'}</span>
+          </div>
+          <div class="sticker-tags">
+            ${tags.length ? tags.map((t) => `<span class="tag-chip">${esc(t)}</span>`).join('') : '<span class="muted">无情绪标签</span>'}
+          </div>
+          <div class="sticker-scene">${esc(s.scene || '未填写适用场景')}</div>
+          <div class="sticker-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-stk-action="edit" data-sid="${s.id}">编辑详情</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-stk-action="toggle" data-sid="${s.id}">${s.enabled ? '禁用' : '启用'}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function openStickerDrawer(mode, sticker = null) {
+  state.drawerOpener = document.activeElement;
+  state.drawerMode = mode;
+  state.editingStickerId = sticker ? sticker.id : null;
+  const isUpload = mode === 'upload';
+
+  $('drawer-title').textContent = isUpload ? '上传新表情包' : `编辑表情包 · ${sticker.alias}`;
+  $('drawer-upload-area').style.display = isUpload ? 'block' : 'none';
+  $('drawer-edit-preview').style.display = isUpload ? 'none' : 'grid';
+  $('drawer-enabled-wrap').style.display = isUpload ? 'none' : 'flex';
+  $('btn-drawer-delete').style.display = isUpload ? 'none' : 'inline-flex';
+  $('btn-drawer-submit').textContent = isUpload ? '上传并启用' : '保存修改';
+
+  if (isUpload) {
+    state.uploadFile = null;
+    $('stk-upload-file').value = '';
+    $('stk-upload-preview').style.display = 'none';
+    $('stk-upload-preview').removeAttribute('src');
+    $('stk-dropzone-text').textContent = '点击或拖拽图片到这里（jpg / png / gif / webp，上限 10MB）';
+    $('drawer-alias').value = '';
+    $('drawer-tags').value = '';
+    $('drawer-scene').value = '';
+  } else {
+    $('drawer-edit-img').src = `/stickers/${encodeURIComponent(sticker.file_name)}`;
+    $('drawer-alias').value = sticker.alias || '';
+    $('drawer-tags').value = sticker.tags || '';
+    $('drawer-scene').value = sticker.scene || '';
+    $('drawer-enabled').checked = !!sticker.enabled;
+  }
+
+  $('backdrop').classList.add('open');
+  const drawer = $('sticker-drawer');
+  drawer.inert = false;
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  $('btn-close-drawer').focus();
+}
+
+function closeStickerDrawer() {
+  const drawer = $('sticker-drawer');
+  state.drawerOpener?.focus();
+  drawer.inert = true;
+  state.uploadFile = null;
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  state.drawerMode = null;
+  state.editingStickerId = null;
+  if (!$('confirm-modal').classList.contains('open') && !$('sidebar').classList.contains('open')) {
+    $('backdrop').classList.remove('open');
+  }
+}
+
+function readPreview(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('读取图片失败，请重新选择'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function previewUploadFile(file) {
+  const img = $('stk-upload-preview');
+  state.uploadFile = file || null;
+  img.removeAttribute('src');
+  img.style.display = 'none';
+  if (!file) return;
+  if (file.size > 10 * 1024 * 1024 || !file.size) {
+    state.uploadFile = null;
+    $('stk-upload-file').value = '';
+    $('stk-dropzone-text').textContent = '请重新选择 10 MB 以内的图片';
+    showToast('图片大小必须在 1 B 至 10 MB 之间', 'err');
+    return;
+  }
+  $('stk-dropzone-text').textContent = `${file.name || '已选图片'} · ${(file.size / 1024).toFixed(1)} KB`;
+  try {
+    const url = await readPreview(file);
+    if (state.uploadFile !== file) return;
+    img.src = url;
+    img.style.display = 'block';
+  } catch (e) {
+    if (state.uploadFile === file) showToast(e.message, 'err');
+  }
+}
+
+async function submitStickerDrawer() {
+  const btn = $('btn-drawer-submit');
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = state.drawerMode === 'upload' ? '上传中...' : '保存中...';
+  try {
+    if (state.drawerMode === 'upload') {
+      const file = state.uploadFile || $('stk-upload-file').files?.[0];
+      if (!file) {
+        showToast('请先选择或拖拽一张图片', 'err');
+        return;
+      }
+      const fd = new FormData();
+      fd.append('file', file, file.name || 'upload.jpg');
+      fd.append('alias', $('drawer-alias').value.trim());
+      fd.append('tags', $('drawer-tags').value.trim());
+      fd.append('scene', $('drawer-scene').value.trim());
+      await api('/api/stickers', { method: 'POST', body: fd });
+      showToast('表情包上传成功并已启用', 'ok');
+    } else if (state.drawerMode === 'edit' && state.editingStickerId != null) {
+      await api(`/api/stickers/${state.editingStickerId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          alias: $('drawer-alias').value.trim(),
+          tags: $('drawer-tags').value.trim(),
+          scene: $('drawer-scene').value.trim(),
+          enabled: $('drawer-enabled').checked,
+        }),
+      });
+      showToast('表情包信息已更新', 'ok');
+    }
+    closeStickerDrawer();
+    await loadStickers();
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`操作失败：${e.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
+}
+
+async function toggleStickerQuick(sid) {
+  const rec = state.stickers.find((s) => s.id === sid);
+  if (!rec) return;
+  try {
+    await api(`/api/stickers/${sid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !rec.enabled }),
+    });
+    showToast(rec.enabled ? `已禁用「${rec.alias}」` : `已启用「${rec.alias}」`, 'ok');
+    await loadStickers();
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(e.message, 'err');
+  }
+}
+
+async function deleteEditingSticker() {
+  const rec = state.stickers.find((s) => s.id === state.editingStickerId);
+  if (!rec) return;
+  const ok = await askConfirm({
+    title: `删除表情包「${rec.alias}」？`,
+    desc: '将同时从数据库和磁盘移除该图片文件，操作不可撤销。',
+    okText: '永久删除',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/stickers/${rec.id}`, { method: 'DELETE' });
+    showToast(`已删除「${rec.alias}」`, 'ok');
+    closeStickerDrawer();
+    await loadStickers();
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`删除失败：${e.message}`, 'err');
+  }
+}
+
+/* ==================== 记忆与上下文（原地内联编辑） ==================== */
+function renderScopes(scopes) {
+  const list = scopes.length ? scopes : [{ scope_key: 'group:guowang_fuxian', memories: 0, turns: 0 }];
+  if (!state.selectedScope || !list.some((s) => s.scope_key === state.selectedScope)) {
+    state.selectedScope = list[0].scope_key;
+  }
+  const box = $('scope-pills');
+  box.innerHTML = list.map((s) => {
+    const isPriv = s.scope_key.startsWith('private:');
+    const label = isPriv ? `私聊 · ${s.scope_key.slice(-8)}` : `群聊 · ${s.scope_key.slice(-8)}`;
+    return `
+      <button type="button" class="scope-pill ${s.scope_key === state.selectedScope ? 'active' : ''}" data-scope="${esc(s.scope_key)}" title="${esc(s.scope_key)}">
+        <span>${esc(label)}</span>
+        <span class="badge tabular">${s.memories} 记忆 / ${s.turns} 轮</span>
+      </button>
+    `;
+  }).join('');
+}
+
+async function loadScopeData() {
+  if (!state.selectedScope) return;
+  await Promise.all([loadMemories(), loadTurns()]);
+}
+
+async function loadMemories() {
+  const scope = state.selectedScope;
+  const q = $('mem-search').value.trim();
+  try {
+    const d = await api(`/api/memories?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`);
+    if (state.selectedScope !== scope || q !== $('mem-search').value.trim()) return;
+    const items = d.items || [];
+    $('mem-count-badge').textContent = items.length;
+    const box = $('memory-list');
+    if (!items.length) {
+      box.innerHTML = '<div class="empty-state">当前作用域暂无匹配记忆</div>';
+      return;
+    }
+    box.innerHTML = items.map((m) => `
+      <div class="mem-item" data-mid="${m.id}">
+        <div class="row-between">
+          <div class="row" style="gap:6px;">
+            <span class="badge gemini tabular">#${m.id}</span>
+            <span class="badge">${esc(m.source)}</span>
+          </div>
+          <div class="row" style="gap:6px;">
+            <button type="button" class="btn btn-secondary btn-sm" data-mem-action="edit" data-mid="${m.id}">编辑</button>
+            <button type="button" class="btn btn-danger btn-sm" data-mem-action="delete" data-mid="${m.id}">归档</button>
+          </div>
+        </div>
+        <div class="mem-text" data-mem-content="${m.id}">${esc(m.content)}</div>
+      </div>
+    `).join('');
+  } catch (e) {
+    showToast(`加载记忆失败：${e.message}`, 'err');
+  }
+}
+
+function startInlineMemoryEdit(mid) {
+  const contentEl = document.querySelector(`[data-mem-content="${mid}"]`);
+  if (!contentEl || contentEl.dataset.editing === '1') return;
+  const oldText = contentEl.textContent;
+  contentEl.dataset.editing = '1';
+  contentEl.innerHTML = `
+    <div style="display:flex; flex-direction:column; gap:8px;">
+      <input class="input" id="mem-edit-input-${mid}" type="text" value="${esc(oldText)}" />
+      <div class="row" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary btn-sm" data-mem-inline="cancel" data-mid="${mid}">取消</button>
+        <button type="button" class="btn btn-primary btn-sm" data-mem-inline="save" data-mid="${mid}">保存更新</button>
+      </div>
+    </div>
+  `;
+  const inp = $(`mem-edit-input-${mid}`);
+  inp.focus();
+  inp.setSelectionRange(inp.value.length, inp.value.length);
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') saveInlineMemoryEdit(mid, oldText);
+    if (e.key === 'Escape') {
+      contentEl.dataset.editing = '0';
+      contentEl.textContent = oldText;
+    }
+  });
+}
+
+async function saveInlineMemoryEdit(mid, oldText) {
+  const inp = $(`mem-edit-input-${mid}`);
+  if (!inp) return;
+  const next = inp.value.trim();
+  if (!next || next === oldText) {
+    loadMemories();
+    return;
+  }
+  try {
+    await api(`/api/memories/${mid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope_key: state.selectedScope, content: next }),
+    });
+    showToast('记忆已更新并保留历史版本', 'ok');
+    await loadMemories();
+  } catch (e) {
+    showToast(`更新失败：${e.message}`, 'err');
+  }
+}
+
+async function addMemory() {
+  const inp = $('mem-new-content');
+  const content = inp.value.trim();
+  if (!content || !state.selectedScope) return;
+  try {
+    await api('/api/memories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope_key: state.selectedScope, content }),
+    });
+    inp.value = '';
+    showToast('已添加持久化记忆', 'ok');
+    await loadMemories();
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`新增失败：${e.message}`, 'err');
+  }
+}
+
+async function archiveMemory(mid) {
+  const ok = await askConfirm({
+    title: `归档记忆 #${mid}？`,
+    desc: '归档后该条目将不再被检索召回。',
+    okText: '确认归档',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/memories/${mid}?scope=${encodeURIComponent(state.selectedScope)}`, { method: 'DELETE' });
+    showToast(`已归档记忆 #${mid}`, 'ok');
+    await loadMemories();
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`归档失败：${e.message}`, 'err');
+  }
+}
+
+async function loadTurns() {
+  try {
+    const scope = state.selectedScope;
+    const d = await api(`/api/turns?scope=${encodeURIComponent(scope)}`);
+    if (state.selectedScope !== scope) return;
+    const items = d.items || [];
+    $('turn-count-badge').textContent = items.length;
+    const box = $('turn-list');
+    if (!items.length) {
+      box.innerHTML = '<div class="empty-state">当前作用域暂无短期对话记录</div>';
+      return;
+    }
+    box.innerHTML = items.map((t) => `
+      <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : ''}">
+        <div class="row-between" style="margin-bottom:4px;">
+          <strong style="font-size:12.5px;">${esc(t.sender_label || t.role)}</strong>
+          ${t.image_note ? `<span class="badge">${esc(t.image_note)}</span>` : ''}
+        </div>
+        <div style="font-size:13px;">${esc(t.content)}</div>
+        ${t.sticker ? `<div style="margin-top:6px;"><span class="badge gemini">表情包：${esc(t.sticker)}</span></div>` : ''}
+      </div>
+    `).join('');
+  } catch (e) {
+    showToast(`加载对话失败：${e.message}`, 'err');
+  }
+}
+
+async function clearTurns() {
+  if (!state.selectedScope) return;
+  const ok = await askConfirm({
+    title: '清空该作用域短期对话？',
+    desc: `将清空 ${state.selectedScope} 的短期对话轮次并重置对应后端会话（保留长期记忆）。`,
+    okText: '确认清空',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/turns?scope=${encodeURIComponent(state.selectedScope)}`, { method: 'DELETE' });
+    showToast('已清空当前作用域短期对话', 'ok');
+    await loadTurns();
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(e.message, 'err');
+  }
+}
+
+/* ==================== 合规与护栏 ==================== */
+function renderTosBanner(enabled) {
+  const banner = $('compliance-banner');
+  const badge = $('gr-tos-badge');
+  const title = $('gr-tos-title');
+  banner.classList.toggle('unlocked', !enabled);
+  if (enabled) {
+    title.textContent = '单人订阅保护（仅允许已绑定主人触发群聊 @）';
+    badge.className = 'badge ok';
+    badge.innerHTML = '<span class="dot ok"></span>strict_tos_mode = true';
+  } else {
+    title.textContent = '群聊已放开（白名单群内所有群友均可 @大肥鱼）';
+    badge.className = 'badge warn';
+    badge.innerHTML = '<span class="dot warn"></span>strict_tos_mode = false';
+  }
+}
+
+async function loadGuardrails() {
+  try {
+    const g = await api('/api/guardrails');
+    const strict = !!g.strict_tos_mode;
+    $('gr-strict-tos').checked = strict;
+    renderTosBanner(strict);
+    $('gr-max-hour').value = g.max_requests_per_hour;
+    $('gr-max-turns').value = g.max_turns;
+    $('gr-top-k').value = g.top_k_memories;
+    $('gr-media-win').value = g.media_link_window_sec;
+    $('gr-model-cooldown').value = g.model_cooldown_sec ?? 120;
+    $('gr-min-5h').value = g.min_five_hour_remaining_pct;
+    $('gr-min-wk').value = g.min_weekly_remaining_pct;
+    $('gr-max-stk').value = g.max_sticker_candidates;
+    $('gr-stk-gap').value = g.sticker_min_gap_turns ?? 2;
+    $('gr-bot-loc').value = g.bot_location_label || '';
+    $('gr-bot-tz').value = g.bot_timezone || 'America/Los_Angeles';
+    $('gr-user-loc').value = g.user_location_label || '';
+    $('gr-user-tz').value = g.user_timezone || 'Asia/Shanghai';
+    if (state.status?.spacetime?.note) {
+      $('gr-spacetime-preview').textContent = state.status.spacetime.note;
+    }
+  } catch (e) {
+    showToast(`护栏配置加载失败：${e.message}`, 'err');
+  }
+}
+
+async function saveGuardrails() {
+  try {
+    await api('/api/guardrails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        strict_tos_mode: $('gr-strict-tos').checked,
+        max_requests_per_hour: Number($('gr-max-hour').value),
+        max_turns: Number($('gr-max-turns').value),
+        top_k_memories: Number($('gr-top-k').value),
+        media_link_window_sec: Number($('gr-media-win').value),
+        model_cooldown_sec: Number($('gr-model-cooldown').value),
+        min_five_hour_remaining_pct: Number($('gr-min-5h').value),
+        min_weekly_remaining_pct: Number($('gr-min-wk').value),
+        max_sticker_candidates: Number($('gr-max-stk').value),
+        sticker_min_gap_turns: Number($('gr-stk-gap').value),
+        bot_location_label: $('gr-bot-loc').value.trim(),
+        bot_timezone: $('gr-bot-tz').value.trim(),
+        user_location_label: $('gr-user-loc').value.trim(),
+        user_timezone: $('gr-user-tz').value.trim(),
+      }),
+    });
+    showToast('护栏与时空配置已保存并生效', 'ok');
+    await refreshAll({ silent: true });
+    await loadGuardrails();
+  } catch (e) {
+    showToast(`保存失败：${e.message}`, 'err');
+  }
+}
+
+/* ==================== 网页试聊沙箱 ==================== */
+async function setSandboxImage(file) {
+  state.sandboxFile = file || null;
+  state.sandboxPreview = '';
+  const chip = $('sb-img-preview');
+  const thumb = $('sb-img-thumb');
+  thumb.removeAttribute('src');
+  chip.style.display = 'none';
+  if (!file) {
+    $('sb-image').value = '';
+    return;
+  }
+  const extension = SANDBOX_IMAGE_EXT[file.type];
+  if (!extension && !/\.(jpe?g|png|gif|webp)$/i.test(file.name)) {
+    setSandboxImage(null);
+    showToast('请选择 JPG、PNG、GIF 或 WebP 图片', 'err');
+    return;
+  }
+  try {
+    const url = await readPreview(file);
+    if (state.sandboxFile !== file) return;
+    state.sandboxPreview = url;
+    thumb.src = url;
+    $('sb-img-name').textContent = file.name || '剪贴板图片';
+    chip.style.display = 'inline-flex';
+  } catch (e) {
+    if (state.sandboxFile !== file) return;
+    setSandboxImage(null);
+    showToast(e.message, 'err');
+  }
+}
+
+async function sendSandbox() {
+  const btn = $('sb-send-btn');
+  const txtEl = $('sb-text');
+  const text = txtEl.value.trim();
+  const imgFile = state.sandboxFile;
+  if (btn.disabled || (!text && !imgFile)) return;
+  if (imgFile && !state.sandboxPreview) return showToast('正在读取图片，请稍候');
+
+  const box = $('sb-chat-box');
+  if (box.querySelector('.empty-state')) box.innerHTML = '';
+
+  const uMsg = document.createElement('div');
+  uMsg.className = 'chat-msg user';
+  uMsg.innerHTML = `<div>${esc(text || '看看这张图')}</div>${imgFile ? `<div style="margin-top:8px;"><img src="${esc(state.sandboxPreview)}" style="max-height:130px; border-radius:8px;" alt="已发图片" /></div>` : ''}`;
+  box.appendChild(uMsg);
+
+  const thinking = document.createElement('div');
+  thinking.className = 'chat-msg bot';
+  thinking.innerHTML = '<div class="typing-dots"><span></span><span></span><span></span></div>';
+  box.appendChild(thinking);
+  box.scrollTop = box.scrollHeight;
+
+  btn.disabled = true;
+  txtEl.value = '';
+  setSandboxImage(null);
+
+  try {
+    const fd = new FormData();
+    fd.append('text', text);
+    fd.append('scope_key', $('sb-scope').value);
+    fd.append('is_owner', $('sb-owner').value);
+    fd.append('persist', $('sb-persist').checked ? 'true' : 'false');
+    if (imgFile) {
+      const ext = SANDBOX_IMAGE_EXT[imgFile.type];
+      fd.append('image', imgFile, ext ? `sandbox.${ext}` : imgFile.name);
+    }
+
+    const res = await api('/api/sandbox/chat', { method: 'POST', body: fd });
+    const stkHtml = res.sticker_file
+      ? `<div style="margin-top:8px;"><img src="/stickers/${encodeURIComponent(res.sticker_file)}" style="max-height:140px; border-radius:10px;" alt="${esc(res.sticker)}" /></div>`
+      : '';
+    const memNote = res.memory_op && res.memory_op.action !== 'none'
+      ? ` · 记忆:${res.memory_op.action}`
+      : '';
+    const routeNote = res.routed_from ? ` · 容灾自 ${res.routed_from}` : '';
+    thinking.innerHTML = `
+      <div>${esc(res.reply || (res.sticker ? `[发送了表情包：${res.sticker}]` : '（空回复）'))}</div>
+      ${stkHtml}
+      <div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(memNote)}</div>
+    `;
+    box.scrollTop = box.scrollHeight;
+    await refreshAll({ silent: true });
+  } catch (e) {
+    thinking.remove();
+    showToast(`试聊失败：${e.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    txtEl.focus();
+  }
+}
+
+/* ==================== 事件绑定初始化 ==================== */
+function bindEvents() {
+  // 侧边栏导航
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+  $('btn-mobile-menu').addEventListener('click', () => setMobileSidebar(true));
+  $('btn-refresh-all').addEventListener('click', () => refreshAll());
+
+  // 总览：后端卡片 & 模型矩阵（事件委托）
+  $('backend-pills').addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-backend]');
+    if (!pill) return;
+    const key = pill.dataset.backend;
+    state.selectedBackend = key;
+    state.selectedModel = state.status?.available_backends?.[key]?.current_model || '';
+    renderBackends(state.status);
+  });
+
+  $('model-matrix').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-model]');
+    if (!chip) return;
+    state.selectedModel = chip.dataset.model;
+    renderModelMatrix();
+  });
+
+  $('btn-switch-backend').addEventListener('click', applyBackendSwitch);
+  $('btn-save-routing').addEventListener('click', saveRoutingConfig);
+  ['rt-enabled', 'rt-fallback-1', 'rt-fallback-2'].forEach((id) => $(id).addEventListener('change', () => { state.routingDirty = true; }));
+  $('rt-enabled').addEventListener('change', (e) => {
+    $('rt-fallback-1').disabled = !e.target.checked;
+    $('rt-fallback-2').disabled = !e.target.checked;
+  });
+  $('btn-refresh-quota').addEventListener('click', refreshQuota);
+  $('btn-reset-sessions').addEventListener('click', resetSessions);
+
+  // 人设工坊
+  $('persona-editor').addEventListener('input', updatePersonaStats);
+  $('btn-persona-save').addEventListener('click', savePersona);
+  $('btn-persona-discard').addEventListener('click', () => {
+    $('persona-editor').value = state.personaSavedText;
+    updatePersonaStats();
+  });
+  $('persona-backups').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-rollback]');
+    if (btn) rollbackPersona(btn.dataset.rollback);
+  });
+
+  // 表情包库与抽屉
+  let stkTimer = null;
+  $('stk-search').addEventListener('input', () => {
+    clearTimeout(stkTimer);
+    stkTimer = setTimeout(loadStickers, 160);
+  });
+  $('stk-filter-pills').addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-filter]');
+    if (!pill) return;
+    state.stickerFilter = pill.dataset.filter;
+    document.querySelectorAll('#stk-filter-pills .filter-pill').forEach((p) => {
+      p.classList.toggle('active', p === pill);
+    });
+    renderStickers();
+  });
+  $('btn-stk-refresh').addEventListener('click', loadStickers);
+  $('btn-open-upload').addEventListener('click', () => openStickerDrawer('upload'));
+  $('btn-close-drawer').addEventListener('click', closeStickerDrawer);
+  $('btn-drawer-cancel').addEventListener('click', closeStickerDrawer);
+  $('btn-drawer-submit').addEventListener('click', submitStickerDrawer);
+  $('btn-drawer-delete').addEventListener('click', deleteEditingSticker);
+
+  $('sticker-grid').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-stk-action]');
+    if (!btn) return;
+    const sid = Number(btn.dataset.sid);
+    if (btn.dataset.stkAction === 'edit') {
+      const rec = state.stickers.find((s) => s.id === sid);
+      if (rec) openStickerDrawer('edit', rec);
+    } else if (btn.dataset.stkAction === 'toggle') {
+      toggleStickerQuick(sid);
+    }
+  });
+
+  const dz = $('stk-dropzone');
+  $('stk-upload-file').addEventListener('change', (e) => previewUploadFile(e.target.files?.[0]));
+  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dz.classList.remove('dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      previewUploadFile(file);
+    }
+  });
+
+  // 记忆与上下文
+  $('scope-pills').addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-scope]');
+    if (!pill) return;
+    if (state.selectedScope === pill.dataset.scope) return;
+    $('memory-list').textContent = $('turn-list').textContent = '正在读取…';
+    $('mem-count-badge').textContent = $('turn-count-badge').textContent = '—';
+    state.selectedScope = pill.dataset.scope;
+    renderScopes(state.status?.scopes || []);
+    loadScopeData();
+  });
+  $('btn-mem-search').addEventListener('click', loadMemories);
+  $('mem-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadMemories(); });
+  $('btn-mem-add').addEventListener('click', addMemory);
+  $('mem-new-content').addEventListener('keydown', (e) => { if (e.key === 'Enter') addMemory(); });
+  $('btn-clear-turns').addEventListener('click', clearTurns);
+
+  $('memory-list').addEventListener('click', (e) => {
+    const act = e.target.closest('[data-mem-action]');
+    if (act) {
+      const mid = Number(act.dataset.mid);
+      if (act.dataset.memAction === 'edit') startInlineMemoryEdit(mid);
+      if (act.dataset.memAction === 'delete') archiveMemory(mid);
+      return;
+    }
+    const inl = e.target.closest('[data-mem-inline]');
+    if (inl) {
+      const mid = Number(inl.dataset.mid);
+      if (inl.dataset.memInline === 'cancel') loadMemories();
+      if (inl.dataset.memInline === 'save') saveInlineMemoryEdit(mid, '');
+    }
+  });
+
+  // 合规与护栏
+  $('gr-strict-tos').addEventListener('change', (e) => renderTosBanner(e.target.checked));
+  $('btn-save-guardrails').addEventListener('click', saveGuardrails);
+  $('btn-edit-spacetime').addEventListener('click', () => {
+    switchTab('guardrails');
+    setTimeout(() => {
+      $('spacetime-settings-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      $('gr-bot-loc')?.focus();
+    }, 80);
+  });
+
+  // 网页试聊沙箱
+  $('btn-sb-pick-img').addEventListener('click', () => $('sb-image').click());
+  $('sb-image').addEventListener('change', (e) => setSandboxImage(e.target.files?.[0]));
+  $('btn-sb-rm-img').addEventListener('click', () => setSandboxImage(null));
+  $('sb-send-btn').addEventListener('click', sendSandbox);
+  $('sb-text').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      sendSandbox();
+    }
+  });
+  $('sb-text').addEventListener('paste', (e) => {
+    const item = Array.from(e.clipboardData?.items || []).find((i) => i.type.startsWith('image/'));
+    if (item) {
+      const file = item.getAsFile();
+      if (file) setSandboxImage(file);
+    }
+  });
+  $('btn-sb-clear').addEventListener('click', () => {
+    $('sb-chat-box').innerHTML = '<div class="empty-state">已清空当前试聊画布</div>';
+  });
+
+  // 遮罩与全局快捷键
+  $('backdrop').addEventListener('click', () => {
+    if ($('confirm-modal').classList.contains('open')) closeConfirm(false);
+    else if ($('sticker-drawer').classList.contains('open')) closeStickerDrawer();
+    else setMobileSidebar(false);
+  });
+  $('btn-confirm-cancel').addEventListener('click', () => closeConfirm(false));
+  $('btn-confirm-ok').addEventListener('click', () => closeConfirm(true));
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      const layer = [$('confirm-modal'), $('sticker-drawer'), $('sidebar')].find((el) => el.classList.contains('open'));
+      if (layer) {
+        const controls = [...layer.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')].filter((el) => el.getClientRects().length);
+        const first = controls[0], last = controls[controls.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+        if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+      }
+    }
+    if (e.key === 'Escape') {
+      if ($('confirm-modal').classList.contains('open')) closeConfirm(false);
+      else if ($('sticker-drawer').classList.contains('open')) closeStickerDrawer();
+      else setMobileSidebar(false);
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.activeTab === 'persona') {
+      e.preventDefault();
+      savePersona();
+    }
+  });
+}
+
+/* ==================== 启动引导 ==================== */
+(async function init() {
+  bindEvents();
+  const navBreakpoint = window.matchMedia('(max-width: 900px)');
+  navBreakpoint.addEventListener('change', () => setMobileSidebar(false));
+  window.addEventListener('hashchange', () => switchTab(location.hash.slice(1), { updateHash: false }));
+  try { $('auto-sync').checked = localStorage.getItem('dafeiyu.autoSync') !== 'off'; } catch {}
+  $('auto-sync').addEventListener('change', (e) => {
+    try { localStorage.setItem('dafeiyu.autoSync', e.target.checked ? 'on' : 'off'); } catch {}
+  });
+  setInterval(() => {
+    if (!document.hidden && state.activeTab === 'overview' && $('auto-sync').checked && !$('backdrop').classList.contains('open'))
+      refreshAll({ silent: true });
+  }, 30000);
+  setInterval(() => {
+    if (!document.hidden && state.activeTab === 'overview') tickSpacetimeClocks();
+  }, 1000);
+  setMobileSidebar(false);
+  renderQuota(null);
+  switchTab(location.hash.slice(1) || 'overview', { updateHash: false });
+  await refreshAll({ silent: true });
+  if (state.activeTab === 'memories') loadScopeData();
+})();

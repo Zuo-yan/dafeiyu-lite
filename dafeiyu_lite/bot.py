@@ -1,0 +1,374 @@
+"""轻量单服务 QQ 入口：同循环托管 WebUI，并接入 RuntimeHub、严格个人合规护栏与 26 张表情包库。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import botpy
+from botpy.message import C2CMessage, GroupMessage
+
+from .config import AppConfig
+from .qq_media import download_images, extract_media_and_ref
+from .runtime_hub import RuntimeHub
+from .stickers import STICKERS, send_sticker
+from .webui import WebUIServer
+
+logging.disable(logging.INFO)
+
+
+class DafeiyuLiteClient(botpy.Client):
+    """大肥鱼轻量单服务 QQ 客户端（内置 WebUI 控制台）。"""
+
+    def __init__(self, hub: RuntimeHub, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.hub = hub
+        self.webui = WebUIServer(hub)
+        self._webui_started = False
+
+        # 身份与白名单仅从环境变量读取，绝不落盘
+        self.owner_private_openid = os.environ.get("QQ_OWNER_PRIVATE_OPENID", "").strip()
+        self.owner_group_openid = os.environ.get("QQ_OWNER_GROUP_OPENID", "").strip()
+        self.allowed_group_openid = os.environ.get("QQ_GROUP_OPENID", "").strip()
+        self.group_name = os.environ.get("QQ_GROUP_NAME", "过往浮现").strip()
+        self.media_token = None
+
+    async def on_ready(self) -> None:
+        if not self._webui_started:
+            self._webui_started = True
+            port = await self.webui.start()
+            print(
+                f"dafeiyu-lite WebUI ready: http://{self.hub.config.webui_host}:{port}/",
+                flush=True,
+            )
+            await self.hub.start(warmup_backend=True)
+        self.hub.qq_ready = True
+        print(
+            f"dafeiyu-lite QQ READY (backend={self.hub.config.backend}, "
+            f"model={self.hub.current_model_label()}, strict_tos_mode={self.hub.config.strict_tos_mode})",
+            flush=True,
+        )
+
+    async def close(self) -> None:
+        self.hub.qq_ready = False
+        await self.webui.stop()
+        await self.hub.close()
+        await super().close()
+
+    async def _bot_login(self, token) -> None:
+        await super()._bot_login(token)
+        self.media_token = token
+        for event, message_type in (
+            ("c2c_message_create", C2CMessage),
+            ("group_at_message_create", GroupMessage),
+        ):
+            self._connection.parser[event] = self._media_parser(event, message_type)
+
+    def _media_parser(self, event: str, message_type: type):
+        def parse(payload: dict) -> None:
+            data = payload.get("d") or {}
+            urls, quoted, ref_msg_id, ref_raw_text = extract_media_and_ref(data)
+            message = message_type(self.api, payload.get("id"), data)
+            self.ws_dispatch(
+                event,
+                message,
+                image_urls=urls,
+                quoted=quoted,
+                ref_msg_id=ref_msg_id,
+                ref_raw_text=ref_raw_text,
+            )
+
+        return parse
+
+    async def on_c2c_message_create(
+        self,
+        message: C2CMessage,
+        *,
+        image_urls: tuple[str, ...] = (),
+        quoted: bool = False,
+        ref_msg_id: str = "",
+        ref_raw_text: str = "",
+    ) -> None:
+        sender = getattr(message.author, "user_openid", "") or ""
+        allowed, reason = self.hub.check_tos_sender_allowed(
+            scope_type="private",
+            sender_id=sender,
+            owner_private_openid=self.owner_private_openid,
+            owner_group_openid=self.owner_group_openid,
+        )
+        if not allowed:
+            print(f"QQ private ignored: {reason}", flush=True)
+            return
+
+        content = (message.content or "").strip()
+        if (not content and not image_urls and not quoted) or len(content) > 500:
+            return
+        await self._handle_message(
+            message=message,
+            scope_key=f"private:{sender}",
+            scope_type="private",
+            scope_name="主人私聊",
+            sender_id=sender,
+            sender_label="佐言（主人）",
+            is_owner=True,
+            msg_id=getattr(message, "id", "") or "",
+            content=content,
+            image_urls=image_urls,
+            quoted=quoted,
+            ref_msg_id=ref_msg_id,
+            ref_raw_text=ref_raw_text,
+        )
+
+    async def on_group_at_message_create(
+        self,
+        message: GroupMessage,
+        *,
+        image_urls: tuple[str, ...] = (),
+        quoted: bool = False,
+        ref_msg_id: str = "",
+        ref_raw_text: str = "",
+    ) -> None:
+        group = getattr(message, "group_openid", "") or ""
+        sender = getattr(message.author, "member_openid", "") or ""
+        if not group or not sender:
+            return
+        if self.allowed_group_openid and group != self.allowed_group_openid:
+            return
+
+        allowed, reason = self.hub.check_tos_sender_allowed(
+            scope_type="group",
+            sender_id=sender,
+            owner_private_openid=self.owner_private_openid,
+            owner_group_openid=self.owner_group_openid,
+        )
+        if not allowed:
+            print(f"QQ group @ ignored by ToS guardrail: {reason}", flush=True)
+            return
+
+        content = re.sub(r"^\s*<@!?[^>]+>\s*", "", message.content or "").strip()
+        if len(content) > 500:
+            return
+        is_owner = bool(self.owner_group_openid and sender == self.owner_group_openid)
+        sender_label = "佐言" if is_owner else f"群友({sender[-6:]})"
+        await self._handle_message(
+            message=message,
+            scope_key=f"group:{group}",
+            scope_type="group",
+            scope_name=self.group_name,
+            sender_id=sender,
+            sender_label=sender_label,
+            is_owner=is_owner,
+            msg_id=getattr(message, "id", "") or "",
+            content=content,
+            image_urls=image_urls,
+            quoted=quoted,
+            ref_msg_id=ref_msg_id,
+            ref_raw_text=ref_raw_text,
+        )
+
+    async def _handle_message(
+        self,
+        *,
+        message: object,
+        scope_key: str,
+        scope_type: str,
+        scope_name: str,
+        sender_id: str,
+        sender_label: str,
+        is_owner: bool,
+        msg_id: str,
+        content: str,
+        image_urls: tuple[str, ...],
+        quoted: bool,
+        ref_msg_id: str,
+        ref_raw_text: str,
+    ) -> None:
+        private = scope_type == "private"
+
+        # 1) 同群同人 30 秒图文聚合
+        mode, merged_urls, merged_text = self.hub.store.link_pending_media(
+            scope_key, sender_id, text=content, image_urls=image_urls
+        )
+        if mode == "defer_image":
+            return
+
+        # 2) 点名表情包短路直发（全库查表，零模型调用）
+        if merged_text == "表情包测试" or merged_text.startswith("发表情包 "):
+            req_name = "肥鱼心虚" if merged_text == "表情包测试" else merged_text.removeprefix("发表情包 ").strip()
+            stk = self.hub.store.resolve_sticker(req_name)
+            if stk is not None:
+                ok = await self._try_send_sticker(message, stk.alias, file_name=stk.file_name, private=private, sequence=1)
+                if ok:
+                    self.hub.store.mark_sticker_used(stk.alias)
+                else:
+                    await message.reply(content="本鱼没能把这张表情包发出去。")
+                return
+            if req_name in STICKERS:
+                await self._try_send_sticker(message, req_name, file_name=STICKERS[req_name], private=private, sequence=1)
+                return
+
+        effective_text = merged_text or (
+            "对方只 @ 了你，没有附带文字，自然地应一声。" if not merged_urls and not quoted else "看看这条消息附带或引用的图片。"
+        )
+        with TemporaryDirectory(prefix="dafeiyu-img-") as folder:
+            images = await download_images(self.media_token, merged_urls, Path(folder))
+            # 区分「确实有图片下载失败 / 引用了带图消息」与「普通纯文字引用」，避免误判 unavailable 导致追问拒答
+            quoted_ref = self.hub.store.lookup_ref(scope_key, ref_msg_id) if ref_msg_id else None
+            quoted_has_image = bool(
+                quoted
+                and (
+                    (quoted_ref is not None and bool(quoted_ref.image_note))
+                    or (quoted_ref is None and not ref_raw_text)
+                )
+            )
+            image_status = (
+                f"available:{len(images)}"
+                if images
+                else ("unavailable" if (merged_urls or quoted_has_image) else "none")
+            )
+            allow_memory = (scope_type == "group") and not (merged_urls or quoted)
+            try:
+                res = await self.hub.chat_turn(
+                    channel="qq_private" if private else "qq_group",
+                    scope_key=scope_key,
+                    scope_type=scope_type,
+                    scope_name=scope_name,
+                    sender_id=sender_id,
+                    sender_label=sender_label,
+                    is_owner=is_owner,
+                    text=effective_text,
+                    images=tuple(images),
+                    image_status=image_status,
+                    msg_id=msg_id,
+                    ref_msg_id=ref_msg_id,
+                    ref_raw_text=ref_raw_text,
+                    allow_memory=allow_memory,
+                    persist_turns=True,
+                )
+            except Exception as err:
+                detail = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+                print(f"QQ {scope_type} reply failed: {detail}", flush=True)
+                await self._reply_text_with_retry(
+                    message,
+                    "本鱼刚刚脑袋转不过弯来，稍等再试一下。",
+                    scope_type=scope_type,
+                    max_attempts=2,
+                )
+                return
+
+        sent_msg_id = ""
+        delivered = True
+        if res["reply"]:
+            delivered, sent_msg_id = await self._reply_text_with_retry(
+                message,
+                res["reply"],
+                scope_type=scope_type,
+                max_attempts=3,
+            )
+        if not delivered:
+            self.hub.store.mark_last_assistant_undelivered(scope_key)
+            print(
+                f"QQ {scope_type} delivery failed after retries: {res['backend']}/{res['model']} {res['latency_ms']}ms",
+                flush=True,
+            )
+            return
+        if sent_msg_id:
+            self.hub.store.save_ref(
+                scope_key,
+                msg_id=sent_msg_id,
+                sender_label="大肥鱼",
+                content=res["reply"],
+            )
+        if res["sticker"] and res["sticker_file"]:
+            await self._try_send_sticker(
+                message,
+                res["sticker"],
+                file_name=res["sticker_file"],
+                private=private,
+                sequence=2 if res["reply"] else 1,
+            )
+
+        print(
+            f"QQ {scope_type} ok: {res['backend']}/{res['model']} "
+            f"{res['latency_ms']}ms sticker={res['sticker'] or '-'}",
+            flush=True,
+        )
+
+    async def _reply_text_with_retry(
+        self,
+        message: object,
+        content: str,
+        *,
+        scope_type: str,
+        max_attempts: int = 3,
+    ) -> tuple[bool, str]:
+        """可靠发送 QQ 文本回复：检测 botpy 静默超时返回 None 的情况并自动重试。"""
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = await message.reply(content=content)
+                if isinstance(resp, dict) and (resp.get("id") or resp.get("timestamp")):
+                    return True, str(resp.get("id") or "")
+                print(
+                    f"QQ {scope_type} send returned empty/timeout (attempt {attempt}/{max_attempts})",
+                    flush=True,
+                )
+            except Exception as err:
+                err_text = str(err)
+                # 若第 2/3 次重试收到 QQ 官方去重码 40054005，说明首次超时请求其实已被服务端成功送达进群
+                if attempt > 1 and ("40054005" in err_text or "消息被去重" in err_text):
+                    print(
+                        f"QQ {scope_type} deduplicated on retry {attempt}/{max_attempts}: previous send already delivered",
+                        flush=True,
+                    )
+                    return True, ""
+                print(
+                    f"QQ {scope_type} send error (attempt {attempt}/{max_attempts}): {type(err).__name__}: {err}",
+                    flush=True,
+                )
+            if attempt < max_attempts:
+                await asyncio.sleep(1.2 * attempt)
+        return False, ""
+
+    async def _try_send_sticker(
+        self,
+        message: object,
+        sticker_alias: str,
+        *,
+        file_name: str,
+        private: bool,
+        sequence: int = 1,
+    ) -> bool:
+        try:
+            await send_sticker(
+                self.http,
+                message,
+                sticker_alias,
+                private=private,
+                sequence=sequence,
+                sticker_dir=self.hub.config.stickers_dir,
+                file_name=file_name,
+            )
+            return True
+        except Exception as err:
+            print(f"Sticker send failed ({sticker_alias}): {type(err).__name__}", flush=True)
+            return False
+
+
+def main() -> None:
+    app_id = os.environ["QQ_APP_ID"]
+    secret = os.environ.pop("QQ_APP_SECRET")
+    config = AppConfig()
+    hub = RuntimeHub(config, load_persisted=True)
+    client = DafeiyuLiteClient(hub, intents=botpy.Intents(public_messages=True))
+    try:
+        client.run(appid=app_id, secret=secret)
+    finally:
+        asyncio.run(hub.close())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1094 @@
+"""dafeiyu-lite 核心离线单元测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from aiohttp.test_utils import TestClient, TestServer
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+from dafeiyu_lite import __version__  # noqa: E402
+from dafeiyu_lite.backends import AgyAcpBackend, GeminiCliAcpBackend, ReplyRequest, ReplyResult  # noqa: E402
+from dafeiyu_lite.backends.agy_acp import filter_and_sort_models, parse_usage  # noqa: E402
+from dafeiyu_lite.config import AppConfig  # noqa: E402
+from dafeiyu_lite.guardrails import QuotaGuard, QuotaPool, QuotaSnapshot, RateLimiter  # noqa: E402
+from dafeiyu_lite.persona import build_turn_prompt, load_persona_text, load_reply_schema, parse_model_output  # noqa: E402
+from dafeiyu_lite.qq_media import image_extension  # noqa: E402
+from dafeiyu_lite.runtime_hub import RuntimeHub  # noqa: E402
+from dafeiyu_lite.spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone  # noqa: E402
+from dafeiyu_lite.sticker_seed import seed_stickers_from_manifest  # noqa: E402
+from dafeiyu_lite.storage import LiteStore  # noqa: E402
+from dafeiyu_lite.webui import WebUIServer  # noqa: E402
+from scripts.import_legacy_memories import DEFAULT_GROUP_JSON, DEFAULT_PRIVATE_JSON, import_all  # noqa: E402
+from scripts.import_legacy_stickers import DEFAULT_BACKUP_ROOT, import_exclusive_stickers  # noqa: E402
+
+
+class CoreTests(unittest.TestCase):
+    def test_antigravity_uses_selected_model_quota(self) -> None:
+        usage = (
+            "Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-13T01:29:09Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t99%\t2026-12-06T16:29:09Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t30%\t2026-12-11T08:26:01Z\n"
+            "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        )
+        g_snap = parse_usage(usage, "gemini-4-neon-low")
+        self.assertEqual(g_snap.weekly_remaining_pct, 80)
+        self.assertEqual(g_snap.active_pool, "gemini")
+        self.assertEqual([p.key for p in g_snap.pools], ["gemini", "claude"])
+        claude_pool = next(p for p in g_snap.pools if p.key == "claude")
+        self.assertEqual(claude_pool.weekly_remaining_pct, 30)
+        self.assertEqual(claude_pool.five_hour_remaining_pct, 100)
+        self.assertEqual(claude_pool.five_hour_reset_at, "")
+        self.assertEqual(claude_pool.weekly_reset_at, "2026-12-11T08:26:01Z")
+
+        c_snap = parse_usage(usage, "claude-sonnet-5-5-low")
+        self.assertEqual(c_snap.weekly_remaining_pct, 30)
+        self.assertEqual(c_snap.active_pool, "claude")
+        self.assertEqual(len(c_snap.to_dict()["pools"]), 2)
+
+        # 同时验证 `agy usage --json` 格式解析
+        usage_json = (
+            '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":['
+            '{"name":"Gemini Models","buckets":['
+            '{"window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-13T01:29:09Z"},'
+            '{"window":"5h","remaining_fraction":0.98,"reset_time":"2026-12-06T16:29:09Z"}]},'
+            '{"name":"Claude and GPT models","buckets":['
+            '{"window":"weekly","remaining_fraction":0.298,"reset_time":"2026-12-11T08:26:01Z"},'
+            '{"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}'
+        )
+        j_snap = parse_usage(usage_json, "gemini-4-neon-low")
+        self.assertEqual(j_snap.five_hour_remaining_pct, 98.0)
+        self.assertEqual(len(j_snap.pools), 2)
+        self.assertAlmostEqual(j_snap.pools[1].weekly_remaining_pct, 29.8, places=1)
+        self.assertEqual(j_snap.pools[1].five_hour_reset_at, "")
+
+        with self.assertRaises(RuntimeError):
+            parse_usage(usage.split("Claude")[0], "claude-opus-5-5-high")
+
+    def test_filter_and_sort_models_excludes_orchestrator(self) -> None:
+        raw = {
+            "gemini-4-neon-high": "Gemini 4 Neon (High)",
+            "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+            "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+            "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
+            "claude-opus-5-5-high": "Claude Opus 5.5 (High)",
+            "gemini-4-neon-low": "Gemini 4 Neon (Low)",
+            "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
+            "gemini-4-carbon-low": "Gemini 4 Carbon (Low)",
+        }
+        filtered = filter_and_sort_models(raw)
+        for mid, lbl in filtered.items():
+            self.assertNotIn("orchestrator", mid.lower())
+            self.assertNotIn("orchestrator", lbl.lower())
+        self.assertEqual(
+            list(filtered.keys()),
+            [
+                "gemini-4-neon-low",
+                "gemini-4-neon-high",
+                "gemini-4-carbon-low",
+                "claude-sonnet-5-5-low",
+                "claude-opus-5-5-high",
+            ],
+        )
+
+    def test_persona_minimal_and_clean(self) -> None:
+        cfg = AppConfig()
+        text = load_persona_text(cfg.persona_path)
+        byte_len = len(text.encode("utf-8"))
+        self.assertLess(byte_len, 1500, f"极简人设应小于 1500 字节，当前为 {byte_len}")
+        for required in ("大肥鱼", "鲸鱼尾巴", "女仆小裙子"):
+            self.assertIn(required, text)
+        for deprecated in (
+            "file_download",
+            "unified_tts_action",
+            "get_setu",
+            "tieba_share",
+            "adjust_score",
+            "Planner",
+        ):
+            self.assertNotIn(deprecated, text)
+
+    def test_turns_persistence_and_scope_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.sqlite3"
+            store = LiteStore(db_path)
+            store.append_turn("group:g1", role="user", sender_id="u1", sender_label="老王", content="昨天显卡涨价了", msg_id="m1")
+            store.append_turn("group:g1", role="assistant", sender_id="dafeiyu", sender_label="大肥鱼", content="确实离谱", msg_id="m2")
+            store.append_turn("private:owner", role="user", sender_id="owner", sender_label="佐言", content="秘密约定123", msg_id="p1")
+
+            # 重新打开连接，验证持久化与物理隔离
+            store2 = LiteStore(db_path)
+            g_turns = store2.recent_turns("group:g1", limit=10)
+            p_turns = store2.recent_turns("private:owner", limit=10)
+            self.assertEqual([t.content for t in g_turns], ["昨天显卡涨价了", "确实离谱"])
+            self.assertEqual([t.content for t in p_turns], ["秘密约定123"])
+
+            ref = store2.lookup_ref("group:g1", "m2")
+            self.assertIsNotNone(ref)
+            self.assertEqual(ref.content, "确实离谱")
+            self.assertIsNone(store2.lookup_ref("group:g1", "p1"))
+
+    @unittest.skipUnless(
+        DEFAULT_GROUP_JSON.is_file() and DEFAULT_PRIVATE_JSON.is_file(),
+        "需要本机遗留数据",
+    )
+    def test_fts_recall_update_and_legacy_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LiteStore(Path(tmp) / "mem.sqlite3")
+            g_added, p_added = import_all(store)
+            self.assertGreaterEqual(g_added, 50)
+            self.assertGreaterEqual(p_added, 10)
+
+            # 幂等重复导入应返回 0 新增
+            g_dup, p_dup = import_all(store)
+            self.assertEqual((g_dup, p_dup), (0, 0))
+
+            # 群聊检索耳机相关记忆，绝不包含私聊秘密
+            hits = store.search_memories("group:guowang_fuxian", "拓品 DX5 II 耳机", limit=6)
+            self.assertTrue(any("DX5 II" in h.content for h in hits))
+            self.assertFalse(any("洗车店" in h.content for h in hits))
+
+            # 群聊不可见私聊记忆，私聊可命中自己的记忆
+            p_hits = store.search_memories("private:owner", "洗车店", limit=6)
+            self.assertTrue(any("洗车店" in h.content for h in p_hits))
+            g_leak = store.search_memories("group:guowang_fuxian", "洗车店", limit=6)
+            self.assertFalse(any("洗车店" in h.content for h in g_leak))
+
+            # 记忆新增与纠错覆盖
+            mid = store.apply_memory_op(
+                "group:guowang_fuxian",
+                {"action": "add", "target_id": None, "content": "周末约了周六晚上八点开黑打守望"},
+            )
+            self.assertIsNotNone(mid)
+            uid = store.apply_memory_op(
+                "group:guowang_fuxian",
+                {"action": "update", "target_id": mid, "content": "周末改约到周日晚上九点开黑打守望"},
+            )
+            self.assertIsNotNone(uid)
+            active = store.list_memories("group:guowang_fuxian", status="active")
+            superseded = store.list_memories("group:guowang_fuxian", status="superseded")
+            self.assertTrue(any(m.id == uid and "周日晚上九点" in m.content for m in active))
+            self.assertTrue(any(m.id == mid for m in superseded))
+
+    def test_pending_media_window_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LiteStore(Path(tmp) / "media.sqlite3", media_window_sec=30)
+            # 先发图后提问：同群同人在 30s 内命中
+            m1, urls1, _ = store.link_pending_media("group:g1", "u1", text="", image_urls=("https://a.qpic.cn/1.jpg",), now=100.0)
+            self.assertEqual(m1, "defer_image")
+            self.assertEqual(urls1, ())
+
+            # 跨人绝不能吃掉 u1 的图片
+            m_other, urls_other, text_other = store.link_pending_media("group:g1", "u2", text="帮我看图", image_urls=(), now=105.0)
+            self.assertEqual(m_other, "ready")
+            self.assertEqual(urls_other, ())
+            self.assertEqual(text_other, "帮我看图")
+
+            # 同群 u1 在 10 秒后发文字提问命中挂起图片
+            m2, urls2, text2 = store.link_pending_media("group:g1", "u1", text="帮我看看里面写了啥", image_urls=(), now=110.0)
+            self.assertEqual(m2, "ready")
+            self.assertEqual(urls2, ("https://a.qpic.cn/1.jpg",))
+            self.assertEqual(text2, "帮我看看里面写了啥")
+
+            # 超时（> 30s）自动过期不误关联
+            store.link_pending_media("group:g1", "u1", text="", image_urls=("https://a.qpic.cn/2.jpg",), now=200.0)
+            m3, urls3, _ = store.link_pending_media("group:g1", "u1", text="刚刚的图呢", image_urls=(), now=235.0)
+            self.assertEqual(m3, "ready")
+            self.assertEqual(urls3, ())
+
+    def test_parse_model_output_and_prompt_builder(self) -> None:
+        cfg = AppConfig()
+        persona = load_persona_text(cfg.persona_path)
+        schema = load_reply_schema(cfg.schema_path)
+        bundle = build_turn_prompt(
+            persona_text=persona,
+            schema=schema,
+            scope_type="group",
+            scope_name="过往浮现",
+            sender_label="佐言",
+            is_owner=True,
+            current_text="那后来呢",
+            recent_turns=[],
+            recalled_memories=[],
+            quoted_ref=None,
+            quoted_raw_text="",
+            image_status="unavailable",
+            available_stickers=("肥鱼心虚", "肥鱼累瘫"),
+            allow_memory_write=True,
+        )
+        self.assertIn("unavailable", bundle.prompt_text)
+        self.assertIn("那后来呢", bundle.prompt_text)
+
+        # 带 Markdown 代码围栏与非法 sticker 应被清洗
+        raw = '```json\n{"reply": "没看到图呀，重发一下。", "sticker": "不存在的图", "memory_op": {"action": "add", "target_id": null, "content": "测试记忆"}}\n```'
+        reply, sticker, op = parse_model_output(raw, valid_stickers=("肥鱼心虚",), allow_memory=False)
+        self.assertEqual(reply, "没看到图呀，重发一下。")
+        self.assertEqual(sticker, "")
+        self.assertEqual(op, {"action": "none", "target_id": None, "content": ""})
+
+        # JSON 后带尾随杂项字符或多个对象时，应通过 raw_decode 容错提取而不报 Extra data
+        raw_extra = (
+            '{"reply": "这条带尾随文字也能稳稳解析！", "sticker": "", "memory_op": {"action": "none", "target_id": null, "content": ""}}'
+            ' 附带一句多余尾巴 {"ignored": true}'
+        )
+        r_ex, s_ex, _ = parse_model_output(raw_extra, valid_stickers=("肥鱼心虚",), allow_memory=True)
+        self.assertEqual(r_ex, "这条带尾随文字也能稳稳解析！")
+        self.assertEqual(s_ex, "")
+
+        # GIF 魔数识别与未送达标注
+        self.assertEqual(image_extension(b"GIF89a\x01\x00"), ".gif")
+        self.assertEqual(image_extension(b"GIF87a\x01\x00"), ".gif")
+        with tempfile.TemporaryDirectory() as tmp:
+            st = LiteStore(Path(tmp) / "undeliv.sqlite3")
+            st.append_turn("group:u", role="assistant", sender_id="dafeiyu", sender_label="大肥鱼", content="原本的回复", sticker="肥鱼心虚")
+            self.assertTrue(st.mark_last_assistant_undelivered("group:u"))
+            last = st.recent_turns("group:u", limit=1)[0]
+            self.assertTrue(last.content.startswith("[QQ发送超时未送达] "))
+            self.assertEqual(last.sticker, "")
+
+    def test_quota_guard_and_rate_limiter(self) -> None:
+        calls = 0
+
+        async def _run() -> None:
+            nonlocal calls
+            guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=15.0)
+
+            async def ok_fetch() -> QuotaSnapshot:
+                nonlocal calls
+                calls += 1
+                return QuotaSnapshot(five_hour_remaining_pct=90.0, weekly_remaining_pct=80.0, checked_at=0.0)
+
+            ok1, _ = await guard.check(ok_fetch, now=10.0)
+            ok2, _ = await guard.check(ok_fetch, now=100.0)
+            self.assertTrue(ok1 and ok2)
+            self.assertEqual(calls, 1)  # 命中缓存
+
+            async def low_fetch() -> QuotaSnapshot:
+                return QuotaSnapshot(five_hour_remaining_pct=5.0, weekly_remaining_pct=80.0, checked_at=0.0)
+
+            # 超过 TTL 但仍在 stale_max_sec 内且缓存健康：先放行并在后台静默刷新
+            bg_called = asyncio.Event()
+
+            async def bg_fetch() -> QuotaSnapshot:
+                bg_called.set()
+                return QuotaSnapshot(five_hour_remaining_pct=88.0, weekly_remaining_pct=79.0, checked_at=0.0)
+
+            ok_swr, snap_swr = await guard.check(bg_fetch, now=350.0)
+            self.assertTrue(ok_swr)
+            self.assertEqual(snap_swr.five_hour_remaining_pct, 90.0)
+            await asyncio.wait_for(bg_called.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            self.assertEqual(guard.cached_snapshot.five_hour_remaining_pct, 88.0)
+
+            # 非强制同步刷新（超 stale_max_sec）遇到超时故障时，若旧缓存健康则优雅降级不炸聊
+            async def failing_fetch() -> QuotaSnapshot:
+                raise TimeoutError("agy usage 查询超时（>30s）")
+
+            ok_deg, snap_deg = await guard.check(failing_fetch, now=5000.0)
+            self.assertTrue(ok_deg)
+            self.assertEqual(snap_deg.five_hour_remaining_pct, 88.0)
+
+            ok3, _ = await guard.check(low_fetch, force=True, now=5100.0)
+            self.assertFalse(ok3)
+            guard.cancel_background_refresh()
+
+        asyncio.run(_run())
+
+        limiter = RateLimiter(max_per_hour=2)
+        self.assertTrue(limiter.try_acquire(now=1.0))
+        self.assertTrue(limiter.try_acquire(now=2.0))
+        self.assertFalse(limiter.try_acquire(now=3.0))
+        self.assertTrue(limiter.try_acquire(now=3602.0))
+
+    @unittest.skipUnless(
+        (DEFAULT_BACKUP_ROOT / "data" / "MaiBot.db").is_file(),
+        "需要本机遗留数据",
+    )
+    def test_exclusive_stickers_import_fts_and_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = LiteStore(tmp_path / "stk.sqlite3")
+            stk_dir = tmp_path / "stickers"
+            imported = import_exclusive_stickers(store, stickers_dir=stk_dir)
+            self.assertEqual(imported, 26)
+            self.assertEqual(len(store.list_stickers(only_enabled=True)), 26)
+
+            # 语境检索与防复读冷却：假设“肥鱼无语”刚用过，应退居冷却位，优先返回其他候选
+            cands = store.select_candidate_stickers("太离谱了真无语", recent_aliases=("肥鱼无语",), limit=12)
+            self.assertEqual(len(cands), 12)
+            self.assertNotEqual(cands[0].alias, "肥鱼无语")
+
+            # 精确别名与语义兜底匹配
+            exact = store.resolve_sticker("肥鱼心虚")
+            self.assertIsNotNone(exact)
+            self.assertEqual(exact.alias, "肥鱼心虚")
+
+            fuzzy = store.resolve_sticker("饿了讨饭求投喂", recent_aliases=())
+            self.assertIsNotNone(fuzzy)
+            self.assertIn(fuzzy.alias, ("肥鱼讨饭", "肥鱼干饭", "肥鱼开饭", "肥鱼敲锅"))
+
+    def test_runtime_hub_tos_settings_persona_and_webui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                runtime_dir=root / "runtime",
+                db_path=root / "runtime" / "db.sqlite3",
+                persona_path=root / "persona.md",
+                persona_backup_dir=root / "runtime" / "backups",
+                settings_path=root / "runtime" / "settings.json",
+                stickers_dir=root / "stickers",
+                agy_sandbox_dir=root / "runtime" / "agy",
+                codex_sandbox_dir=root / "runtime" / "codex",
+                gemini_sandbox_dir=root / "runtime" / "gemini",
+            )
+            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            hub = RuntimeHub(cfg, load_persisted=False)
+
+            # 1) 严格个人合规校验
+            ok_priv, _ = hub.check_tos_sender_allowed(
+                scope_type="private", sender_id="o_priv", owner_private_openid="o_priv", owner_group_openid="o_grp"
+            )
+            deny_priv, _ = hub.check_tos_sender_allowed(
+                scope_type="private", sender_id="stranger", owner_private_openid="o_priv", owner_group_openid="o_grp"
+            )
+            ok_grp, _ = hub.check_tos_sender_allowed(
+                scope_type="group", sender_id="o_grp", owner_private_openid="o_priv", owner_group_openid="o_grp"
+            )
+            deny_grp, _ = hub.check_tos_sender_allowed(
+                scope_type="group", sender_id="other_member", owner_private_openid="o_priv", owner_group_openid="o_grp"
+            )
+            self.assertTrue(ok_priv and ok_grp)
+            self.assertFalse(deny_priv)
+            self.assertFalse(deny_grp)
+
+            # 解除群聊单人锁定后，白名单群内群友可触发且配置可持久化；陌生人私聊仍拦截
+            hub.update_guardrails({"strict_tos_mode": False})
+            self.assertFalse(cfg.strict_tos_mode)
+            allow_other_grp, _ = hub.check_tos_sender_allowed(
+                scope_type="group", sender_id="other_member", owner_private_openid="o_priv", owner_group_openid="o_grp"
+            )
+            still_deny_priv, _ = hub.check_tos_sender_allowed(
+                scope_type="private", sender_id="stranger", owner_private_openid="o_priv", owner_group_openid="o_grp"
+            )
+            self.assertTrue(allow_other_grp)
+            self.assertFalse(still_deny_priv)
+            cfg_reload = AppConfig(settings_path=cfg.settings_path)
+            cfg_reload.load_persisted_settings()
+            self.assertFalse(cfg_reload.strict_tos_mode)
+            hub.update_guardrails({"strict_tos_mode": True})
+
+            # 2) 人设热更新与备份回滚
+            orig = hub.get_persona()
+            saved = hub.save_persona("测试新版极简人设\n大肥鱼")
+            self.assertEqual(hub.get_persona(), "测试新版极简人设\n大肥鱼")
+            rolled = hub.rollback_persona(saved["backup"])
+            self.assertEqual(rolled.strip(), orig.strip())
+
+            # 3) 护栏持久化
+            hub.update_guardrails({"max_requests_per_hour": 42, "top_k_memories": 6})
+            cfg2 = AppConfig(settings_path=cfg.settings_path)
+            cfg2.load_persisted_settings()
+            self.assertEqual(cfg2.max_requests_per_hour, 42)
+            self.assertEqual(cfg2.top_k_memories, 6)
+
+            # 4) GeminiCliAcpBackend 构造校验
+            g_backend = GeminiCliAcpBackend(cfg)
+            self.assertEqual(g_backend.backend_name, "gemini_cli_acp")
+
+            # 5) WebUI HTTP 接口全链路测试
+            hub.store.upsert_sticker(alias="肥鱼心虚", file_name="x.jpg", fmt="jpg", tags="尴尬", scene="闯祸")
+
+            async def _check_web() -> None:
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    r0 = await client.get("/")
+                    self.assertEqual(r0.status, 200)
+                    html = await r0.text()
+                    self.assertNotIn("__ASSET_VERSION__", html)
+                    self.assertIn(f"/assets/styles.css?v={__version__}", html)
+
+                    ra = await client.get("/assets/styles.css")
+                    self.assertEqual(ra.status, 200)
+                    rb = await client.get("/assets/app.js")
+                    self.assertEqual(rb.status, 200)
+                    rbad = await client.get("/assets/secret.py")
+                    self.assertEqual(rbad.status, 400)
+
+                    r1 = await client.get("/api/status")
+                    self.assertEqual(r1.status, 200)
+                    d1 = await r1.json()
+                    self.assertEqual(d1["version"], __version__)
+                    self.assertTrue(d1["strict_tos_mode"])
+                    self.assertIn("model_display", d1)
+
+                    r2 = await client.get("/api/stickers")
+                    self.assertEqual(r2.status, 200)
+                    d2 = await r2.json()
+                    self.assertEqual(len(d2["items"]), 1)
+
+                    r3 = await client.post("/api/memories", json={"scope_key": "group:g1", "content": "测试Web添加记忆"})
+                    self.assertEqual(r3.status, 200)
+                    r4 = await client.get("/api/memories?scope=group:g1")
+                    d4 = await r4.json()
+                    self.assertEqual(len(d4["items"]), 1)
+
+                    r5 = await client.get("/api/guardrails")
+                    self.assertEqual(r5.status, 200)
+                    d5 = await r5.json()
+                    self.assertEqual(d5["max_requests_per_hour"], 42)
+
+                    # 模拟手机端上传无扩展名的 JPEG 图片（应通过文件魔数自动识别为 .jpg）
+                    from aiohttp import FormData
+
+                    form = FormData()
+                    form.add_field("file", b"\xff\xd8\xff\xe0testjpeg", filename="image", content_type="image/jpeg")
+                    form.add_field("alias", "手机测试图")
+                    form.add_field("tags", "测试")
+                    form.add_field("scene", "测试场景")
+                    r6 = await client.post("/api/stickers", data=form)
+                    self.assertEqual(r6.status, 200)
+                    d6 = await r6.json()
+                    self.assertEqual(d6["item"]["file_name"], "手机测试图.jpg")
+                    self.assertEqual(d6["item"]["fmt"], "jpg")
+
+            asyncio.run(_check_web())
+
+            # 6) 推理或配额阶段失败时：记录带异常类名的指标，并将用户原提问保留到短期上下文防追问断档
+            class _FailingBackend:
+                backend_name = "mock_fail"
+
+                async def check_quota(self, *, force: bool = False):
+                    raise TimeoutError("模拟配额超时")
+
+                async def close(self) -> None:
+                    pass
+
+            hub.backend = _FailingBackend()  # type: ignore[assignment]
+            with self.assertRaises(TimeoutError):
+                asyncio.run(
+                    hub.chat_turn(
+                        channel="qq_group",
+                        scope_key="group:fail_ctx",
+                        scope_type="group",
+                        scope_name="测试群",
+                        sender_id="u1",
+                        sender_label="群友A",
+                        is_owner=False,
+                        text="为什么常熟阿诺打了九龙之力还没死？",
+                        persist_turns=True,
+                    )
+                )
+            turns = hub.store.recent_turns("group:fail_ctx", limit=10)
+            self.assertEqual(len(turns), 2)
+            self.assertEqual(turns[0].content, "为什么常熟阿诺打了九龙之力还没死？")
+            self.assertIn("未成功回答", turns[1].content)
+            self.assertIn("TimeoutError", hub.metrics[-1].note)
+
+    def test_model_failover_routing_cooldown_and_sticker_min_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                backend="agy_acp",
+                agy_model="gemini-4-neon-low",
+                fallback_model_1="claude-sonnet-5-5-low",
+                fallback_model_2="gemini-4-hydrogen-low",
+                model_routing_enabled=True,
+                model_cooldown_sec=120,
+                sticker_min_gap_turns=2,
+                runtime_dir=root / "runtime",
+                db_path=root / "runtime" / "route.sqlite3",
+                persona_path=root / "persona.md",
+                persona_backup_dir=root / "runtime" / "backups",
+                settings_path=root / "runtime" / "settings.json",
+                stickers_dir=root / "stickers",
+                agy_sandbox_dir=root / "runtime" / "agy",
+                codex_sandbox_dir=root / "runtime" / "codex",
+                gemini_sandbox_dir=root / "runtime" / "gemini",
+            )
+            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            hub = RuntimeHub(cfg, load_persisted=False)
+            hub.agy_model_catalog = {
+                "gemini-4-neon-low": "Gemini 4 Neon (Low)",
+                "gemini-4-carbon-low": "Gemini 4 Carbon (Low)",
+                "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
+                "gemini-4-hydrogen-low": "Gemini 4 Hydrogen (Low)",
+            }
+            hub.store.upsert_sticker(alias="肥鱼心虚", file_name="x.jpg", fmt="jpg", tags="心虚", scene="尴尬")
+
+            class _RoutingMockBackend:
+                backend_name = "agy_acp"
+
+                def __init__(self) -> None:
+                    self.quota_guard = QuotaGuard(min_five_hour_pct=10.0, min_weekly_pct=15.0)
+                    self.fail_models: set[str] = set()
+                    self.quota = QuotaSnapshot(
+                        five_hour_remaining_pct=90.0,
+                        weekly_remaining_pct=80.0,
+                        checked_at=0.0,
+                        active_pool="gemini",
+                        pools=(
+                            QuotaPool("gemini", "Gemini 模型池", 90.0, 80.0),
+                            QuotaPool("claude", "Claude & GPT 模型池", 100.0, 40.0),
+                        ),
+                    )
+                    self.seen_calls: list[tuple[str, str]] = []
+
+                async def check_quota(self, *, force: bool = False):
+                    return True, self.quota
+
+                async def generate(self, req):
+                    model = req.model_override or "gemini-4-neon-low"
+                    self.seen_calls.append((model, req.prompt_text))
+                    if model in self.fail_models:
+                        raise TimeoutError(f"{model} timeout")
+                    return ReplyResult(
+                        reply=f"由 {model} 回答",
+                        sticker="肥鱼心虚",
+                        memory_op={"action": "none", "target_id": None, "content": ""},
+                        latency_ms=123.0,
+                        backend_name="agy_acp",
+                        model_name=model,
+                        raw_text="{}",
+                    )
+
+                async def close(self) -> None:
+                    pass
+
+            mock = _RoutingMockBackend()
+            hub.backend = mock  # type: ignore[assignment]
+
+            # 1) 主模型 Neon 失败 -> 自动路由到 Claude Sonnet 5.5，且带运行态自知与表情包
+            mock.fail_models = {"gemini-4-neon-low"}
+            r1 = asyncio.run(
+                hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:rt",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="第一轮测试",
+                    persist_turns=True,
+                )
+            )
+            self.assertEqual(r1["model"], "claude-sonnet-5-5-low")
+            self.assertEqual(r1["routed_from"], "gemini-4-neon-low")
+            self.assertEqual(r1["sticker"], "肥鱼心虚")
+            self.assertIn("自动容灾模型路由", mock.seen_calls[-1][1])
+            self.assertIn("Claude Sonnet 5.5 (Low)", mock.seen_calls[-1][1])
+            self.assertIn("时空自知", mock.seen_calls[-1][1])
+
+            # 2) 短熔断期内 Neon 冷却 + Claude 池耗尽 -> 直接跳过两者直达保底 Hydrogen；
+            # 且刚发过 1 张表情包，本轮进入软冷却（仍提供候选允许绝佳时机破例，Prompt 含软冷却提示）
+            mock.fail_models = set()
+            mock.quota = QuotaSnapshot(
+                five_hour_remaining_pct=90.0,
+                weekly_remaining_pct=80.0,
+                checked_at=0.0,
+                active_pool="gemini",
+                pools=(
+                    QuotaPool("gemini", "Gemini 模型池", 90.0, 80.0),
+                    QuotaPool("claude", "Claude & GPT 模型池", 5.0, 5.0),
+                ),
+            )
+            mock.seen_calls.clear()
+            r2 = asyncio.run(
+                hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:rt",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="第二轮测试（绝佳时机破例）",
+                    persist_turns=True,
+                )
+            )
+            self.assertEqual([m for m, _ in mock.seen_calls], ["gemini-4-hydrogen-low"])
+            self.assertEqual(r2["model"], "gemini-4-hydrogen-low")
+            self.assertEqual(r2["sticker"], "肥鱼心虚")
+            self.assertGreater(r2["candidate_stickers"], 0)
+            self.assertIn("软冷却", mock.seen_calls[-1][1])
+
+            # 3) 连续 2 轮已发表情包 -> 第 3 轮触发防刷屏硬保险（blocked，不传候选且强置空 sticker）
+            r3 = asyncio.run(
+                hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:rt",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="第三轮测试（连发硬休息）",
+                    persist_turns=True,
+                )
+            )
+            self.assertEqual(r3["sticker"], "")
+            self.assertEqual(r3["candidate_stickers"], 0)
+            self.assertIn("休息一下", mock.seen_calls[-1][1])
+
+            # 4) 休息 1 轮后连发记录清零 -> 第 4 轮回到软冷却窗口（绝佳时机仍可破例）
+            r4 = asyncio.run(
+                hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:rt",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="第四轮测试",
+                    persist_turns=True,
+                )
+            )
+            self.assertEqual(r4["sticker"], "肥鱼心虚")
+
+            # 4) 路由配置禁止填入 Orchestrator，并可正常保存与持久化
+            with self.assertRaises(ValueError):
+                hub.update_routing_config({"fallback_1": "gemini-pro-orchestrator-neon"})
+            hub.update_routing_config({"fallback_1": "gemini-4-carbon-low", "fallback_2": "gemini-4-hydrogen-low"})
+            cfg_re = AppConfig(settings_path=cfg.settings_path)
+            cfg_re.load_persisted_settings()
+            self.assertEqual(cfg_re.fallback_model_1, "gemini-4-carbon-low")
+            self.assertEqual(cfg_re.sticker_min_gap_turns, 2)
+
+    def test_quota_guard_deferred_refresh_and_failure_cooldown(self) -> None:
+        async def _run() -> None:
+            guard = QuotaGuard(ttl_sec=60, stale_max_sec=3600, failure_cooldown_sec=300)
+            calls = 0
+
+            async def ok_fetch() -> QuotaSnapshot:
+                nonlocal calls
+                calls += 1
+                return QuotaSnapshot(five_hour_remaining_pct=92.0, weekly_remaining_pct=70.0, checked_at=0.0)
+
+            ok1, _ = await guard.check(ok_fetch, now=10.0)
+            self.assertTrue(ok1)
+            self.assertEqual(calls, 1)
+
+            # defer_refresh=True 时超 TTL 不立即拉起 fetcher
+            ok2, snap2 = await guard.check(ok_fetch, now=100.0, defer_refresh=True)
+            self.assertTrue(ok2)
+            self.assertEqual(snap2.five_hour_remaining_pct, 92.0)
+            self.assertEqual(calls, 1)
+
+            # 忙碌窗口应跳过执行并保持挂起标记
+            started_busy = guard.schedule_deferred_refresh(ok_fetch, delay_sec=0.01, is_busy=lambda: True)
+            self.assertTrue(started_busy)
+            await asyncio.sleep(0.05)
+            self.assertEqual(calls, 1)
+
+            # 空闲窗口应顺利完成刷新
+            started_idle = guard.schedule_deferred_refresh(ok_fetch, delay_sec=0.01, is_busy=lambda: False)
+            self.assertTrue(started_idle)
+            await asyncio.sleep(0.05)
+            self.assertEqual(calls, 2)
+
+            # 刷新失败后进入 failure_cooldown_sec 冷却期，不再反复重试
+            fail_calls = 0
+
+            async def failing_fetch() -> QuotaSnapshot:
+                nonlocal fail_calls
+                fail_calls += 1
+                raise TimeoutError("agy usage --json 超时")
+
+            guard._cache.checked_at = 0.0  # type: ignore[union-attr]
+            ok3, _ = await guard.check(failing_fetch, now=5000.0, defer_refresh=False)
+            self.assertTrue(ok3)
+            self.assertEqual(fail_calls, 1)
+            # 仍在冷却期内，即使超 stale_max_sec 也不重复调用 failing_fetch
+            ok4, _ = await guard.check(failing_fetch, now=5100.0, defer_refresh=False)
+            self.assertTrue(ok4)
+            self.assertEqual(fail_calls, 1)
+            guard.cancel_background_refresh()
+
+        asyncio.run(_run())
+
+    def test_agy_acp_session_filter_and_control_plane_timeout_recovery(self) -> None:
+        import json as _json
+        from unittest.mock import patch
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = AppConfig(
+                    agy_bin="mock-agy",
+                    request_timeout_sec=5.0,
+                    runtime_dir=Path(tmp) / "runtime",
+                    agy_sandbox_dir=Path(tmp) / "sandbox",
+                )
+                backend = AgyAcpBackend(cfg)
+
+                # 1) _rpc_call 传入 expected_session_id 时应过滤其他旧会话的残留分片
+                lines = [
+                    (_json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "old-sid", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "旧串台文本"}}}}) + "\n").encode(),
+                    (_json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "new-sid", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "正确文本"}}}}) + "\n").encode(),
+                    (_json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"usage": {"totalTokens": 12}}}) + "\n").encode(),
+                ]
+
+                class _FakeStdout:
+                    def __init__(self, payload_lines: list[bytes]) -> None:
+                        self._lines = list(payload_lines)
+
+                    async def readline(self) -> bytes:
+                        return self._lines.pop(0) if self._lines else b""
+
+                class _FakeStdin:
+                    def __init__(self) -> None:
+                        self.written: list[dict] = []
+
+                    def write(self, data: bytes) -> None:
+                        self.written.append(_json.loads(data.decode("utf-8")))
+
+                    async def drain(self) -> None:
+                        pass
+
+                class _FakeProc:
+                    def __init__(self, payload_lines: list[bytes]) -> None:
+                        self.returncode = None
+                        self.stdout = _FakeStdout(payload_lines)
+                        self.stdin = _FakeStdin()
+
+                backend._proc = _FakeProc(lines)  # type: ignore[assignment]
+                _, collected = await backend._rpc_call(
+                    "session/prompt",
+                    {"sessionId": "new-sid", "prompt": []},
+                    timeout=2.0,
+                    expected_session_id="new-sid",
+                )
+                self.assertEqual(collected, "正确文本")
+
+                # 2) session/new 控制面超时应终止卡死进程并在首次尝试自愈重试；session/prompt 超时应取消会话并直接抛出
+                from dafeiyu_lite.backends.agy_acp import _RpcTimeoutError
+
+                term_calls = 0
+                cancel_sids: list[str] = []
+                session_attempts = 0
+
+                async def fake_ensure_started() -> None:
+                    pass
+
+                async def fake_terminate_proc() -> None:
+                    nonlocal term_calls
+                    term_calls += 1
+
+                async def fake_try_cancel(sid: str) -> None:
+                    cancel_sids.append(sid)
+
+                async def fake_get_or_create(scope_key: str, *, target_model: str | None = None, force_new: bool = False) -> str:
+                    nonlocal session_attempts
+                    session_attempts += 1
+                    if session_attempts == 1:
+                        raise _RpcTimeoutError("session/new", 12.0)
+                    return "sid-ok"
+
+                async def fake_rpc_prompt(method: str, params: dict, *, timeout: float = 45.0, expected_session_id: str | None = None):
+                    if params.get("prompt") and "触发推理超时" in str(params):
+                        raise _RpcTimeoutError("session/prompt", timeout)
+                    return {"usage": {"totalTokens": 10}}, '{"reply":"自愈成功","sticker":"","memory_op":{"action":"none","target_id":null,"content":""}}'
+
+                backend._ensure_started = fake_ensure_started  # type: ignore[method-assign]
+                backend._terminate_proc = fake_terminate_proc  # type: ignore[method-assign]
+                backend._try_cancel_session = fake_try_cancel  # type: ignore[method-assign]
+                backend._get_or_create_session = fake_get_or_create  # type: ignore[method-assign]
+                backend._rpc_call = fake_rpc_prompt  # type: ignore[method-assign]
+
+                ok_res = await backend.generate(
+                    ReplyRequest(scope_key="group:test", prompt_text="你好", schema={}, model_override="gemini-4-neon-medium")
+                )
+                self.assertEqual(ok_res.reply, "自愈成功")
+                self.assertEqual(term_calls, 1)
+                self.assertEqual(session_attempts, 2)
+
+                with self.assertRaises(TimeoutError) as ctx:
+                    await backend.generate(
+                        ReplyRequest(scope_key="group:test", prompt_text="触发推理超时", schema={}, model_override="gemini-4-neon-medium")
+                    )
+                self.assertIn("推理超时", str(ctx.exception))
+                self.assertEqual(cancel_sids, ["sid-ok"])
+
+                # 3) agy usage --json 超时应立即止损，绝不连跑第二次 usage
+                spawn_count = 0
+
+                class _HangProc:
+                    returncode = None
+
+                    async def communicate(self):
+                        await asyncio.sleep(0.05)
+                        return b"", b""
+
+                    def kill(self) -> None:
+                        pass
+
+                    async def wait(self) -> int:
+                        return -9
+
+                async def fake_exec(*args, **kwargs):
+                    nonlocal spawn_count
+                    spawn_count += 1
+                    return _HangProc()
+
+                orig_wait_for = asyncio.wait_for
+
+                async def fast_wait_for(coro, timeout=None):
+                    return await orig_wait_for(coro, timeout=0.005)
+
+                with patch("dafeiyu_lite.backends.agy_acp.asyncio.create_subprocess_exec", side_effect=fake_exec), \
+                     patch("dafeiyu_lite.backends.agy_acp.asyncio.wait_for", side_effect=fast_wait_for):
+                    with self.assertRaises(TimeoutError):
+                        await backend._fetch_quota_snapshot()
+                self.assertEqual(spawn_count, 1)
+
+        asyncio.run(_run())
+
+    def test_spacetime_note_bot_oregon_and_user_beijing(self) -> None:
+        cfg = AppConfig()
+        # 1) 冬令时基准用例：2026-12-12 02:40 UTC -> 俄勒冈 2026-12-11 周五 18:40 (UTC-8) / 北京 2026-12-12 周六 10:40 (UTC+8)
+        now_winter = datetime.datetime(2026, 12, 12, 2, 40, tzinfo=datetime.timezone.utc)
+        winter_note = build_spacetime_note(
+            bot_location=cfg.bot_location_label,
+            bot_tz=cfg.bot_timezone,
+            user_location=cfg.user_location_label,
+            user_tz=cfg.user_timezone,
+            now_utc=now_winter,
+        )
+        for token in ("俄勒冈", "2026-12-11 周五 18:40", "UTC-8", "2026-12-12 周六 10:40", "UTC+8", "北京时间", "相差 16 小时"):
+            self.assertIn(token, winter_note)
+
+        # 2) 夏令时基准用例：2026-07-01 12:00 UTC -> 俄勒冈 05:00 (UTC-7) / 北京 20:00 (UTC+8)，相差 15 小时
+        now_summer = datetime.datetime(2026, 7, 1, 12, 0, tzinfo=datetime.timezone.utc)
+        summer_note = build_spacetime_note(
+            bot_location=cfg.bot_location_label,
+            bot_tz=cfg.bot_timezone,
+            user_location=cfg.user_location_label,
+            user_tz=cfg.user_timezone,
+            now_utc=now_summer,
+        )
+        self.assertIn("05:00", summer_note)
+        self.assertIn("UTC-7", summer_note)
+        self.assertIn("20:00", summer_note)
+        self.assertIn("相差 15 小时", summer_note)
+
+        # 3) 时区数据缺失或无效时安全回退（不抛异常，bot 回退 UTC-8）
+        fallback_note = build_spacetime_note(
+            bot_location=cfg.bot_location_label,
+            bot_tz="Invalid/Zone",
+            user_location=cfg.user_location_label,
+            user_tz=cfg.user_timezone,
+            now_utc=now_winter,
+        )
+        self.assertIn("UTC-8", fallback_note)
+
+        # 4) 验证 build_turn_prompt 正确将时空自知注入当前会话上下文
+        persona = load_persona_text(cfg.persona_path)
+        schema = load_reply_schema(cfg.schema_path)
+        bundle = build_turn_prompt(
+            persona_text=persona,
+            schema=schema,
+            scope_type="group",
+            scope_name="过往浮现",
+            sender_label="佐言",
+            is_owner=True,
+            current_text="现在几点啦",
+            recent_turns=[],
+            recalled_memories=[],
+            quoted_ref=None,
+            quoted_raw_text="",
+            image_status="none",
+            available_stickers=("肥鱼心虚",),
+            allow_memory_write=True,
+            spacetime_note="时空自知：测试",
+        )
+        self.assertIn("时空自知：测试", bundle.prompt_text)
+
+    def test_spacetime_snapshot_validate_and_persist_via_guardrails(self) -> None:
+        self.assertEqual(validate_timezone("America/Los_Angeles"), "America/Los_Angeles")
+        with self.assertRaises(ValueError):
+            validate_timezone("Mars/Olympus_Mons")
+
+        snap = get_spacetime_snapshot(
+            bot_location="美国俄勒冈州",
+            bot_tz="America/Los_Angeles",
+            user_location="中国",
+            user_tz="Asia/Shanghai",
+            now_utc=datetime.datetime(2026, 12, 12, 2, 40, tzinfo=datetime.timezone.utc),
+        )
+        self.assertEqual(snap["bot_offset"], "UTC-8")
+        self.assertEqual(snap["user_offset"], "UTC+8")
+        self.assertEqual(snap["diff_hours"], "16")
+        self.assertIn("时空自知", snap["note"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                runtime_dir=root / "runtime",
+                db_path=root / "runtime" / "db.sqlite3",
+                persona_path=root / "persona.md",
+                persona_backup_dir=root / "runtime" / "backups",
+                settings_path=root / "runtime" / "settings.json",
+                stickers_dir=root / "stickers",
+                agy_sandbox_dir=root / "runtime" / "agy",
+                codex_sandbox_dir=root / "runtime" / "codex",
+                gemini_sandbox_dir=root / "runtime" / "gemini",
+            )
+            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            hub = RuntimeHub(cfg, load_persisted=False)
+
+            async def _check() -> None:
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    # 1) 非法时区应被拒绝返回 400
+                    r_bad = await client.post("/api/guardrails", json={"bot_timezone": "Bad/Zone"})
+                    self.assertEqual(r_bad.status, 400)
+
+                    # 2) 合法修改应生效并持久化到 settings.json，且 /api/status 同步返回最新 spacetime
+                    r_ok = await client.post(
+                        "/api/guardrails",
+                        json={
+                            "bot_location_label": "美国纽约机房",
+                            "bot_timezone": "America/New_York",
+                            "user_location_label": "日本东京",
+                            "user_timezone": "Asia/Tokyo",
+                        },
+                    )
+                    self.assertEqual(r_ok.status, 200)
+                    r_st = await client.get("/api/status")
+                    d_st = await r_st.json()
+                    self.assertEqual(d_st["spacetime"]["bot_location"], "美国纽约机房")
+                    self.assertEqual(d_st["spacetime"]["bot_timezone"], "America/New_York")
+                    self.assertEqual(d_st["spacetime"]["user_timezone"], "Asia/Tokyo")
+                    self.assertEqual(d_st["spacetime"]["user_time_label"], "当地时间")
+
+            asyncio.run(_check())
+            cfg_re = AppConfig(settings_path=cfg.settings_path)
+            cfg_re.load_persisted_settings()
+            self.assertEqual(cfg_re.bot_location_label, "美国纽约机房")
+            self.assertEqual(cfg_re.bot_timezone, "America/New_York")
+            self.assertEqual(cfg_re.user_timezone, "Asia/Tokyo")
+
+    def test_startup_quota_retry_populates_last_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                runtime_dir=root / "runtime",
+                db_path=root / "runtime" / "retry.sqlite3",
+                persona_path=root / "persona.md",
+                persona_backup_dir=root / "runtime" / "backups",
+                settings_path=root / "runtime" / "settings.json",
+                stickers_dir=root / "stickers",
+                agy_sandbox_dir=root / "runtime" / "agy",
+                codex_sandbox_dir=root / "runtime" / "codex",
+                gemini_sandbox_dir=root / "runtime" / "gemini",
+            )
+            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            hub = RuntimeHub(cfg, load_persisted=False)
+
+            class _FlakyQuotaBackend:
+                backend_name = "mock_retry"
+
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                async def start(self) -> None:
+                    pass
+
+                async def close(self) -> None:
+                    pass
+
+                async def check_quota(self, *, force: bool = False):
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise TimeoutError("冷启动首次查询超时")
+                    return True, QuotaSnapshot(
+                        five_hour_remaining_pct=95.0,
+                        weekly_remaining_pct=77.0,
+                        checked_at=1.0,
+                        raw_summary="mock ok",
+                    )
+
+            mock = _FlakyQuotaBackend()
+            hub.backend = mock  # type: ignore[assignment]
+
+            async def _run() -> None:
+                await hub.start(warmup_backend=True, quota_retry_delays=(0.01, 0.02))
+                self.assertIsNone(hub.last_quota)
+                await asyncio.sleep(0.08)
+                self.assertIsNotNone(hub.last_quota)
+                self.assertEqual(hub.last_quota.five_hour_remaining_pct, 95.0)
+                self.assertEqual(mock.calls, 2)
+                await hub.close()
+
+            asyncio.run(_run())
+
+    def test_sticker_seed_from_manifest_idempotent(self) -> None:
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc`\x00\x02"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = LiteStore(root / "seed.sqlite3")
+            stk_dir = root / "stickers"
+            stk_dir.mkdir(parents=True, exist_ok=True)
+            (stk_dir / "fish_ok.png").write_bytes(png_1x1)
+            manifest_path = root / "stickers_manifest.json"
+
+            # 1) 清单不存在时平稳返回 0
+            self.assertEqual(seed_stickers_from_manifest(store, stk_dir, manifest_path), 0)
+
+            # 2) 含 2 条（其中 1 条图片文件缺失），应仅插入存在的 1 条
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "stickers": [
+                            {
+                                "alias": "肥鱼测试",
+                                "file_name": "fish_ok.png",
+                                "fmt": "png",
+                                "is_exclusive": True,
+                                "tags": "初始标签",
+                                "scene": "测试场景",
+                                "description": "初始描述",
+                                "enabled": True,
+                            },
+                            {
+                                "alias": "缺失图",
+                                "file_name": "missing.png",
+                                "fmt": "png",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(seed_stickers_from_manifest(store, stk_dir, manifest_path), 1)
+            rec = store.get_sticker_by_alias("肥鱼测试")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.tags, "初始标签")
+
+            # 3) 幂等再次执行返回 0，且不会覆盖用户在 WebUI 中修改过的 tags
+            self.assertEqual(seed_stickers_from_manifest(store, stk_dir, manifest_path), 0)
+            store.update_sticker(rec.id, tags="用户自定义标签")
+            self.assertEqual(seed_stickers_from_manifest(store, stk_dir, manifest_path), 0)
+            rec_after = store.get_sticker_by_alias("肥鱼测试")
+            self.assertIsNotNone(rec_after)
+            self.assertEqual(rec_after.tags, "用户自定义标签")
+
+
+if __name__ == "__main__":
+    unittest.main()
