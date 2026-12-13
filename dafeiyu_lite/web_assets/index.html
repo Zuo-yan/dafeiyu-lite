@@ -3,66 +3,61 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<title>大肥鱼 Lite 控制台</title>
+<title>大肥鱼 Lite 控制台 · 肥鱼海屿手账</title>
 <link rel="stylesheet" href="/assets/styles.css?v=__ASSET_VERSION__" />
 </head>
 <body>
 <div class="app-shell">
-  <!-- 左侧导航栏 -->
+  <!-- 左侧手账索引侧边栏 -->
   <aside id="sidebar" class="sidebar" aria-label="主导航">
     <div class="brand-box">
-      <div class="brand-icon" aria-hidden="true">
-        <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
-          <path d="M5 25c5-9 16-14 25-10 3 1 6 4 9 3 1-4 3-7 7-8 0 5-1 9-5 12 2 3 2 6 1 9-4-1-6-4-7-6-4 7-14 12-22 9-4-1-7-4-8-9Z" fill="#9af1e8"/>
-          <path d="M7 27c6 3 13 1 17-3-2 5-7 8-13 8m12-5c2 1 6 4 5 9-3-1-6-3-8-6" fill="#318bb1"/>
-          <path d="m15 5 1.4 3.6L20 10l-3.6 1.4L15 15l-1.4-3.6L10 10l3.6-1.4Z" fill="#efce91"/>
-          <circle cx="13" cy="24" r="1.35" fill="#123445"/>
-        </svg>
+      <div class="brand-avatar-wrap">
+        <img class="brand-avatar" src="/assets/mascot_avatar.png?v=__ASSET_VERSION__" alt="大肥鱼头像" />
       </div>
       <div class="brand-meta">
         <div class="brand-title">
           <span>大肥鱼 Lite</span>
           <span id="hdr-version" class="badge gemini tabular">v-</span>
         </div>
-        <div class="brand-sub">Abyssal Atelier</div>
+        <div class="brand-sub">肥鱼海屿手账</div>
       </div>
     </div>
 
     <nav class="nav-list" aria-label="控制台模块">
-      <button class="nav-item active" data-tab="overview">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
-          <rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>
+      <button class="nav-item active" data-tab="overview" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/>
+          <rect x="14" y="14" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/>
         </svg>
         <span>总览与模型调度</span>
       </button>
-      <button class="nav-item" data-tab="persona">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <button class="nav-item" data-tab="persona" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>
         </svg>
         <span>极简人设工坊</span>
       </button>
-      <button class="nav-item" data-tab="stickers">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <button class="nav-item" data-tab="stickers" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/>
         </svg>
         <span>表情包库</span>
         <span id="nav-stk-cnt" class="nav-count tabular">0/0</span>
       </button>
-      <button class="nav-item" data-tab="memories">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <button class="nav-item" data-tab="memories" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>
         </svg>
         <span>记忆与上下文</span>
       </button>
-      <button class="nav-item" data-tab="guardrails">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <button class="nav-item" data-tab="guardrails" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>
         </svg>
         <span>合规与护栏</span>
       </button>
-      <button class="nav-item" data-tab="sandbox">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <button class="nav-item" data-tab="sandbox" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>
         </svg>
         <span>网页试聊沙箱</span>
@@ -72,13 +67,13 @@
     <div class="sidebar-footer">
       <div class="runtime-pill">
         <div class="runtime-pill-top">
-          <span>当前运行引擎</span>
+          <span class="runtime-live-label"><i class="pulse-dot" aria-hidden="true"></i>当前运行引擎</span>
           <span id="side-backend-tag" class="tabular">-</span>
         </div>
         <div id="side-model-name" class="runtime-pill-model">等待同步</div>
       </div>
       <button id="btn-refresh-all" class="btn btn-secondary" type="button">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>
         </svg>
         <span>同步状态</span>
@@ -93,7 +88,15 @@
         <button id="btn-mobile-menu" class="btn btn-secondary btn-sm mobile-menu-btn" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         </button>
-        <span class="crumb">工作台 <b>/</b></span><h1 id="page-title" class="page-heading">总览与模型调度</h1>
+        <span class="crumb">工作台 <b>/</b></span>
+        <span class="whale-mini-icon" aria-hidden="true">
+          <svg viewBox="0 0 32 24" fill="none">
+            <path d="M3 13c3-6 10-9 16-6 2 1 4 2 6 1.5.5-2.5 2-4.5 4.5-5 0 3-.5 5.5-3 7.5 1 2 1 4 .5 6-2.5-.5-4-2-4.5-3.5-3 4.5-9.5 7.5-15 5.5-2.5-.8-4.3-2.8-5-6Z" fill="#3a89d6"/>
+            <path d="M6 15c4 2 9 1 12-2" stroke="#d8f0ff" stroke-width="1.4" stroke-linecap="round"/>
+            <circle cx="8.5" cy="12" r="1.1" fill="#ffffff"/>
+          </svg>
+        </span>
+        <h1 id="page-title" class="page-heading">总览与模型调度</h1>
       </div>
       <div class="topbar-right">
         <span id="hdr-qq" class="badge"><span class="dot"></span>QQ 状态加载中</span>
@@ -104,109 +107,137 @@
     <main class="content-wrap">
       <!-- ==================== 1. 总览与模型调度 ==================== -->
       <section id="tab-overview" class="tab-panel active">
-        <div class="atlas-hero">
-          <svg class="sea-lines" viewBox="0 0 1200 240" preserveAspectRatio="none" aria-hidden="true" fill="none"><g stroke="currentColor" stroke-width=".95"><path d="M-10 189 C190 173 296 287 480 193 S743 132 895 168 S1100 223 1210 104"/><path d="M-10 194 C190 178 296 283 480 196 S743 140 895 172 S1100 217 1210 110"/><path d="M-10 199 C190 183 296 279 480 199 S743 148 895 176 S1100 211 1210 116"/><path d="M-10 204 C190 188 296 275 480 202 S743 156 895 180 S1100 205 1210 122"/><path d="M-10 209 C190 193 296 271 480 205 S743 164 895 184 S1100 199 1210 128"/><path d="M-10 214 C190 198 296 267 480 208 S743 172 895 188 S1100 193 1210 134"/><path d="M-10 219 C190 203 296 263 480 211 S743 180 895 192 S1100 187 1210 140"/><path d="M-10 224 C190 208 296 259 480 214 S743 188 895 196 S1100 181 1210 146"/><path d="M-10 229 C190 213 296 255 480 217 S743 196 895 200 S1100 175 1210 152"/><path d="M-10 234 C190 218 296 251 480 220 S743 204 895 204 S1100 169 1210 158"/><path d="M-10 239 C190 223 296 247 480 223 S743 212 895 208 S1100 163 1210 164"/><path d="M-10 244 C190 228 296 243 480 226 S743 220 895 212 S1100 157 1210 170"/><path d="M-10 249 C190 233 296 239 480 229 S743 228 895 216 S1100 151 1210 176"/></g></svg>
-          <svg class="whale-atlas" viewBox="0 0 530 218" fill="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="cetacean" x1="0" y1="0" x2=".86" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#c0fae8"/><stop offset=".27" stop-color="#68ced4"/><stop offset=".57" stop-color="#3979a3"/><stop offset=".8" stop-color="#34537e"/><stop offset="1" stop-color="#777eba"/></linearGradient>
-          <linearGradient id="flipper" x2="1" y2=".8"><stop stop-color="#416889"/><stop offset=".55" stop-color="#6ca6bd"/><stop offset="1" stop-color="#b2e3dc"/></linearGradient>
-          <pattern id="skin" width="13" height="9" patternUnits="userSpaceOnUse"><circle cx="2" cy="3" r=".65" fill="#e6fff1"/><circle cx="8" cy="6" r=".6" fill="#b3f3ff"/><path d="m11 1 1.6-.5" stroke="#d2fffc" stroke-width=".75"/></pattern>
-          <clipPath id="whale-clip"><path d="M56 126 C66 103 105 77 151 71 C194 65 219 78 237 77 C247 78 254 65 262 65 C264 71 260 78 255 81 C287 94 321 88 347 69 C363 57 373 45 381 37 C379 25 365 19 365 6 C378 12 392 12 400 28 C409 13 426 10 444 13 C434 19 431 35 419 41 C409 46 401 44 394 44 C372 79 342 108 309 122 C267 141 235 137 201 151 C169 166 128 174 94 163 C71 156 51 141 56 126Z"/></clipPath>
-          <path id="star-sigil" d="m0-6 1.3 4.7L6 0 1.3 1.3 0 6-1.3 1.3-6 0l4.7-1.3Z"/>
-        </defs>
-        <g stroke="#83ccc7" opacity=".36"><circle cx="290" cy="106" r="87" stroke-dasharray="1 5"/><circle cx="290" cy="106" r="75" stroke-width=".6"/><ellipse cx="282" cy="105" rx="190" ry="77" transform="rotate(-12 282 105)" stroke-width=".7"/><path d="m40 82 53-34 50 9 32-32m209 132 46-22 47 10" stroke-width=".8"/></g>
-        <g fill="#abdbdb"><circle cx="40" cy="82" r="2"/><circle cx="93" cy="48" r="2"/><circle cx="143" cy="57" r="1.5"/><circle cx="384" cy="157" r="1.6"/><circle cx="430" cy="135" r="2"/><circle cx="477" cy="145" r="2"/></g>
-        <g fill="#e8d5a2"><use href="#star-sigil" x="175" y="25"/><use href="#star-sigil" x="442" y="90"/><use href="#star-sigil" x="69" y="184"/></g>
-        <g transform="rotate(3 250 105)">
-          <path d="M161 139q29 28 43 40-8 2-23-2-33-8-47-29" fill="#3b718d" stroke="#7ba9b3"/>
-          <path d="M56 126 C66 103 105 77 151 71 C194 65 219 78 237 77 C247 78 254 65 262 65 C264 71 260 78 255 81 C287 94 321 88 347 69 C363 57 373 45 381 37 C379 25 365 19 365 6 C378 12 392 12 400 28 C409 13 426 10 444 13 C434 19 431 35 419 41 C409 46 401 44 394 44 C372 79 342 108 309 122 C267 141 235 137 201 151 C169 166 128 174 94 163 C71 156 51 141 56 126Z" fill="url(#cetacean)" stroke="#9ae0db" stroke-width="1.3"/>
-          <g clip-path="url(#whale-clip)">
-            <path d="M43 123q18 30 67 14c66-27 107-12 161-26q55-7 92-43-53 76-124 77-104 55-166 34Z" fill="#aad7d9" opacity=".72"/>
-            <g stroke="#43758c" stroke-width=".85"><path d="M49 130 Q99 169 178 126 T329 94"/>
-          <path d="M50.3 131.1 Q102.6 172.1 182.6 126.6 T331 94.25"/>
-          <path d="M51.6 132.2 Q106.2 175.2 187.2 127.2 T333 94.5"/>
-          <path d="M52.9 133.3 Q109.8 178.3 191.8 127.8 T335 94.75"/>
-          <path d="M54.2 134.4 Q113.4 181.4 196.4 128.4 T337 95"/>
-          <path d="M55.5 135.5 Q117 184.5 201 129 T339 95.25"/>
-          <path d="M56.8 136.6 Q120.6 187.6 205.6 129.6 T341 95.5"/>
-          <path d="M58.1 137.7 Q124.2 190.7 210.2 130.2 T343 95.75"/>
-          <path d="M59.4 138.8 Q127.8 193.8 214.8 130.8 T345 96"/>
-          <path d="M60.7 139.9 Q131.4 196.9 219.4 131.4 T347 96.25"/>
-          <path d="M62 141 Q135 200 224 132 T349 96.5"/></g>
-            <path d="M55 122q78-66 177-40t159-43" stroke="#c9fff3" opacity=".65" stroke-width="2"/>
-            <path d="M56 126 C66 103 105 77 151 71 C194 65 219 78 237 77 C247 78 254 65 262 65 C264 71 260 78 255 81 C287 94 321 88 347 69 C363 57 373 45 381 37 C379 25 365 19 365 6 C378 12 392 12 400 28 C409 13 426 10 444 13 C434 19 431 35 419 41 C409 46 401 44 394 44 C372 79 342 108 309 122 C267 141 235 137 201 151 C169 166 128 174 94 163 C71 156 51 141 56 126Z" fill="url(#skin)" opacity=".72"/>
-          </g>
-          <path d="M156 122c28 1 44 32 67 42 19 8 34 14 48 13-14 11-39 13-63 4-23-8-42-24-52-37" fill="url(#flipper)" stroke="#99cdcf" stroke-width="1.2"/>
-          <path d="M162 130q46 53 86 52m-79-47q41 39 66 43M59 130q19 15 55-1" stroke="#34647f" stroke-linecap="round"/>
-          <path d="M93 121q6-6 15-3" stroke="#9de2dd"/><ellipse cx="101" cy="122" rx="3" ry="2.7" fill="#112c42"/><circle cx="101.8" cy="121.3" r=".8" fill="white"/>
-          <g stroke="#c7ffef" stroke-width=".7" opacity=".83"><path d="m138 100 23-11 27 8 28-8"/><g fill="#e1faf1"><circle cx="138" cy="100" r="1.6"/><circle cx="161" cy="89" r="2"/><circle cx="188" cy="97" r="1.6"/><circle cx="216" cy="89" r="1.8"/></g></g>
-        </g>
-      </svg>
-          <div class="hero-copy"><div class="atlas-signature"><i></i> ABYSSAL ATELIER</div>
-            <h2>深海控制台<span class="hero-star" aria-hidden="true">✧</span></h2>
-            <p>大肥鱼的运行状态、模型调度与订阅配额</p>
-            <div class="sync-line"><label title="每 30 秒同步总览"><input id="auto-sync" type="checkbox" checked /> 自动同步</label><time id="sync-time">等待同步</time></div>
-          </div>
-        </div>
-        <div class="kpi-grid">
-          <div class="kpi-card tone-0">
-            <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4Zm0 5 8 4 8-4M4 17l8 4 8-4"/></svg>当前模型</div>
-            <div id="kpi-model" class="kpi-value tabular">—</div><div id="kpi-backend" class="kpi-sub">等待引擎状态</div>
-          </div>
-          <div class="kpi-card tone-1">
-            <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m5 10V5m5 14v-7m5 7H3"/></svg>本小时请求</div>
-            <div id="kpi-hour" class="kpi-value tabular">—</div><div id="kpi-hour-sub" class="kpi-sub">每小时请求上限</div>
-          </div>
-          <div class="kpi-card tone-2">
-            <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-8 4 15 3-9h5"/></svg>P50 延迟</div>
-            <div id="kpi-p50" class="kpi-value tabular">—</div><div id="kpi-latency-sub" class="kpi-sub">最近推理的中位耗时</div>
-          </div>
-          <div class="kpi-card tone-3">
-            <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v8l-8 8H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm8 17v-4a3 3 0 0 1 3-3h4M7 9h1m4 0h1"/></svg>专属表情</div>
-            <div id="kpi-stickers" class="kpi-value tabular">—</div><div id="kpi-sticker-sub" class="kpi-sub">当前启用 / 库存总数</div>
-          </div>
-        </div>
-        <section class="spacetime-strip" aria-label="双地时空同步">
-          <div class="spacetime-card bot-side">
-            <div class="spacetime-head">
-              <span class="spacetime-role"><i class="st-dot bot"></i>大肥鱼机房 · 当地时间</span>
-              <span id="st-bot-offset" class="badge gemini tabular">UTC-8</span>
-            </div>
-            <div class="spacetime-time-row">
-              <div id="st-bot-clock" class="spacetime-clock tabular">--:--:--</div>
-              <div id="st-bot-date" class="spacetime-date tabular">等待同步</div>
-            </div>
-            <div id="st-bot-loc" class="spacetime-loc">正在读取服务器位置…</div>
-          </div>
-          <div class="spacetime-bridge" aria-hidden="true">
-            <span class="st-line"></span>
-            <span id="st-diff-badge" class="badge tabular">时差 -- 小时</span>
-            <span class="st-line"></span>
-          </div>
-          <div class="spacetime-card user-side">
-            <div class="spacetime-head">
-              <span class="spacetime-role"><i class="st-dot user"></i>群友 / 主人 · <span id="st-user-label">北京时间</span></span>
-              <div class="row" style="gap:6px;">
-                <span id="st-user-offset" class="badge claude tabular">UTC+8</span>
-                <button id="btn-edit-spacetime" class="btn btn-secondary btn-sm st-edit-btn" type="button">修改时区</button>
+        <!-- 首行非对称 Bento 双卡：大肥鱼迎宾手账主卡 + 双地时空航空明信片 -->
+        <div class="overview-bento-top">
+          <article class="journal-hero-card">
+            <div class="washi-tape" aria-hidden="true"></div>
+            <div class="hero-main">
+              <div class="hero-copy">
+                <div class="hero-title-row">
+                  <h2>大肥鱼控制台</h2>
+                  <span class="hero-tag">COASTAL JOURNAL</span>
+                </div>
+                <p>深海小女仆的日常调度手账 · 模型路由与订阅配额观测</p>
+                <div class="sync-line">
+                  <label title="每 30 秒同步总览"><input id="auto-sync" type="checkbox" checked /> 自动同步</label>
+                  <time id="sync-time">等待同步</time>
+                </div>
+              </div>
+
+              <div class="kpi-grid">
+                <div class="kpi-card tone-0">
+                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4Zm0 5 8 4 8-4M4 17l8 4 8-4"/></svg>当前模型</div>
+                  <div id="kpi-model" class="kpi-value tabular">—</div>
+                  <div id="kpi-backend" class="kpi-sub">等待引擎状态</div>
+                </div>
+                <div class="kpi-card tone-1">
+                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m5 10V5m5 14v-7m5 7H3"/></svg>本小时请求</div>
+                  <div id="kpi-hour" class="kpi-value tabular">—</div>
+                  <div id="kpi-hour-sub" class="kpi-sub">每小时请求上限</div>
+                </div>
+                <div class="kpi-card tone-2">
+                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-8 4 15 3-9h5"/></svg>P50 延迟</div>
+                  <div id="kpi-p50" class="kpi-value tabular">—</div>
+                  <div id="kpi-latency-sub" class="kpi-sub">最近推理的中位耗时</div>
+                </div>
+                <div class="kpi-card tone-3">
+                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v8l-8 8H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm8 17v-4a3 3 0 0 1 3-3h4M7 9h1m4 0h1"/></svg>专属表情</div>
+                  <div id="kpi-stickers" class="kpi-value tabular">—</div>
+                  <div id="kpi-sticker-sub" class="kpi-sub">当前启用 / 库存总数</div>
+                </div>
               </div>
             </div>
-            <div class="spacetime-time-row">
-              <div id="st-user-clock" class="spacetime-clock tabular">--:--:--</div>
-              <div id="st-user-date" class="spacetime-date tabular">等待同步</div>
+
+            <div class="hero-mascot-stage" aria-hidden="true">
+              <svg class="mascot-sparkles" viewBox="0 0 220 260" fill="none">
+                <circle cx="38" cy="48" r="7" fill="#bce6ff" opacity=".7"/>
+                <circle cx="186" cy="64" r="5" fill="#9de2d5" opacity=".75"/>
+                <circle cx="196" cy="176" r="8" fill="#bce6ff" opacity=".55"/>
+                <circle cx="32" cy="186" r="4.5" fill="#fbd8a7" opacity=".8"/>
+                <path d="m176 28 2.2 5.8L184 36l-5.8 2.2-2.2 5.8-2.2-5.8L168 36l5.8-2.2Z" fill="#f3b85d"/>
+                <path d="m36 96 1.6 4.4L42 102l-4.4 1.6L36 108l-1.6-4.4L30 102l4.4-1.6Z" fill="#70b4ea"/>
+              </svg>
+              <img class="hero-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="大肥鱼正面立绘" />
             </div>
-            <div id="st-user-loc" class="spacetime-loc">正在读取群友位置…</div>
+          </article>
+
+          <section class="postcard-spacetime" aria-label="双地时空同步">
+            <div class="postcard-inner">
+              <div class="postcard-head">
+                <div class="postcard-title-wrap">
+                  <span class="postcard-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                  </span>
+                  <h2>双地时空同步</h2>
+                </div>
+                <div class="postcard-head-right">
+                  <svg class="postmark-svg" viewBox="0 0 76 36" fill="none" aria-hidden="true">
+                    <circle cx="56" cy="18" r="14" stroke="#7eb4e6" stroke-width="1.3" stroke-dasharray="3 2"/>
+                    <circle cx="56" cy="18" r="9.5" stroke="#7eb4e6" stroke-width="1"/>
+                    <path d="M4 11q8-4 16 0t16 0M4 18q8-4 16 0t16 0M4 25q8-4 16 0t16 0" stroke="#9ec7ec" stroke-width="1.1" stroke-linecap="round"/>
+                  </svg>
+                  <button id="btn-edit-spacetime" class="btn btn-secondary btn-sm st-edit-btn" type="button">修改时区</button>
+                </div>
+              </div>
+
+              <div class="spacetime-sky-banner">
+                <svg class="sky-arc-svg" viewBox="0 0 360 92" fill="none" aria-hidden="true">
+                  <circle cx="44" cy="24" r="1.4" fill="#e6f2ff"/><circle cx="76" cy="16" r="1.1" fill="#fde5b4"/>
+                  <circle cx="96" cy="36" r="1.2" fill="#e6f2ff"/><circle cx="122" cy="18" r="1" fill="#e6f2ff"/>
+                  <path d="M46 27a13 13 0 1 0 15 15 10.5 10.5 0 1 1-15-15Z" fill="#fde08d"/>
+                  <path d="M68 58Q180 12 292 54" stroke="rgba(255,255,255,0.68)" stroke-width="1.6" stroke-dasharray="4 4"/>
+                  <path d="m286 50 7 4.5-6.5 4.2" stroke="rgba(255,255,255,0.85)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  <circle cx="316" cy="36" r="11" fill="#ffb84d"/>
+                  <circle cx="316" cy="36" r="16" fill="#ffd98e" opacity=".32"/>
+                </svg>
+                <span id="st-diff-badge" class="badge diff-pill tabular">相差 -- 小时</span>
+              </div>
+
+              <div class="spacetime-cards-grid">
+                <div class="spacetime-card bot-side">
+                  <div class="spacetime-head">
+                    <span class="spacetime-role"><i class="st-dot bot"></i>大肥鱼机房</span>
+                    <span id="st-bot-offset" class="badge gemini tabular">UTC-8</span>
+                  </div>
+                  <div id="st-bot-clock" class="spacetime-clock tabular">--:--:--</div>
+                  <div id="st-bot-date" class="spacetime-date tabular">等待同步</div>
+                  <div id="st-bot-loc" class="spacetime-loc">正在读取服务器位置…</div>
+                </div>
+                <div class="spacetime-card user-side">
+                  <div class="spacetime-head">
+                    <span class="spacetime-role"><i class="st-dot user"></i><span id="st-user-label">北京时间</span></span>
+                    <span id="st-user-offset" class="badge claude tabular">UTC+8</span>
+                  </div>
+                  <div id="st-user-clock" class="spacetime-clock tabular">--:--:--</div>
+                  <div id="st-user-date" class="spacetime-date tabular">等待同步</div>
+                  <div id="st-user-loc" class="spacetime-loc">正在读取群友位置…</div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 第二行：双池订阅配额 -->
+        <section class="card quota-section" aria-labelledby="quota-title">
+          <div class="card-header">
+            <div class="section-heading">
+              <span class="section-icon" aria-hidden="true">◉</span>
+              <div>
+                <h2 id="quota-title" class="card-title">双池订阅配额</h2>
+                <div class="card-desc">实时监测 Gemini 与 Claude &amp; GPT 独立额度池</div>
+              </div>
+            </div>
+            <button id="btn-refresh-quota" class="btn btn-secondary btn-sm" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 10a8 8 0 1 0 .1 5M21 3v7h-7"/></svg>
+              <span>刷新额度</span>
+            </button>
           </div>
-        </section>
-        <section class="quota-section" aria-labelledby="quota-title">
-          <div class="card-header"><div class="section-heading"><span class="section-icon" aria-hidden="true">◉</span><h2 id="quota-title" class="card-title">双池订阅配额</h2></div>
-            <button id="btn-refresh-quota" class="btn btn-secondary btn-sm" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 10a8 8 0 1 0 .1 5M21 3v7h-7"/></svg>刷新额度</button></div>
           <div id="quota-pools" class="quota-pools"><div class="empty-state">正在读取配额…</div></div>
           <div class="quota-footer"><span id="ov-threshold-tip"></span><span class="ring-key">外环 · 5 小时　内环 · 本周</span></div>
         </section>
 
+        <!-- 第三行：模型调度矩阵 + 容灾路由拓扑 -->
         <div class="overview-grid">
-          <!-- 左栏：可视化引擎与模型矩阵 -->
           <div class="card">
             <div class="card-header">
               <div>
@@ -223,17 +254,17 @@
               <div id="switch-summary" class="switch-summary">正在加载可用模型...</div>
               <button id="btn-switch-backend" class="btn btn-primary" type="button" disabled>立即热切换并持久化</button>
             </div>
-
           </div>
+
           <div class="card failover-panel">
             <div class="routing-box">
-              <div class="row-between" style="margin-bottom:10px;">
+              <div class="row-between" style="margin-bottom:12px;">
                 <div>
                   <div class="row" style="gap:8px;">
-                    <h2 class="card-title">容灾路由</h2>
+                    <h2 class="card-title">容灾路由拓扑</h2>
                     <span id="rt-status-badge" class="badge ok">已开启</span>
                   </div>
-                  <div class="muted" style="margin-top:2px;">主模型超时、报错或额度池触线时，自动按链路回退并短熔断冷却</div>
+                  <div class="muted" style="margin-top:3px;">主模型超时、报错或额度池触线时，自动按链路回退并短熔断冷却</div>
                 </div>
                 <label class="toggle-switch" title="开启或关闭自动容灾路由">
                   <input type="checkbox" aria-label="启用自动容灾路由" id="rt-enabled" checked />
@@ -259,12 +290,15 @@
               </div>
             </div>
           </div>
-
         </div>
 
+        <!-- 第四行：最近推理记录 -->
         <div class="card">
           <div class="card-header">
-            <h2 class="card-title">最近推理记录</h2>
+            <div class="row" style="gap:10px;">
+              <h2 class="card-title">最近推理记录</h2>
+              <span class="badge gemini">实时更新</span>
+            </div>
             <span class="card-desc">仅保留最近 30 条非敏感运行观测指标</span>
           </div>
           <div class="table-wrap">
@@ -314,7 +348,7 @@
             </div>
           </div>
 
-          <div class="card">
+          <div class="card persona-side-card">
             <div class="card-header">
               <div>
                 <h2 class="card-title">历史备份时间线</h2>
@@ -323,6 +357,13 @@
             </div>
             <div id="persona-backups" class="backup-list">
               <div class="empty-state">暂无历史备份</div>
+            </div>
+            <div class="persona-mascot-note">
+              <img class="mascot-side-deco" src="/assets/mascot_side.png?v=__ASSET_VERSION__" alt="大肥鱼侧面立绘" />
+              <div class="persona-note-copy">
+                <strong>大肥鱼手账小贴士</strong>
+                <span>精简人设只保留性格与核心底线，时间、记忆和表情包都会自动在每轮会话动态注入哦~</span>
+              </div>
             </div>
           </div>
         </div>
@@ -549,7 +590,10 @@
 
           <div class="chat-shell">
             <div role="log" aria-live="polite" id="sb-chat-box" class="chat-feed">
-              <div class="empty-state">发一句话或直接粘贴/附带一张图片，测试当前模型、人设与表情包命中效果</div>
+              <div class="empty-state sandbox-welcome">
+                <img class="mascot-side-deco" src="/assets/mascot_side.png?v=__ASSET_VERSION__" alt="大肥鱼侧面立绘" />
+                <div>发一句话或直接粘贴/附带一张图片，测试当前模型、人设与表情包命中效果</div>
+              </div>
             </div>
 
             <div class="chat-composer">

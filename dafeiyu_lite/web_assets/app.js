@@ -699,13 +699,21 @@ function renderMetrics(list) {
         </div>
       `;
     }
+    const ms = Number(m.latency_ms) || 0;
+    const pct = ms > 0 ? Math.max(8, Math.min(100, Math.round((ms / 30000) * 100))) : 8;
+    const barCls = !m.ok ? 'fail' : ms > 15000 ? 'slow' : '';
     return `
       <tr>
         <td class="tabular">${esc(m.ts)}</td>
         <td><span class="badge">${esc(m.channel)}</span></td>
         <td class="muted">${esc(m.scope_key)}</td>
         <td>${esc(m.model)}</td>
-        <td class="tabular">${m.latency_ms} ms</td>
+        <td class="tabular">
+          <div class="latency-cell">
+            <span class="latency-bar" aria-hidden="true"><i class="latency-bar-fill ${barCls}" style="width:${pct}%"></i></span>
+            <span>${ms} ms</span>
+          </div>
+        </td>
         <td>${m.sticker ? `<span class="badge gemini">${esc(m.sticker)}</span>` : '<span class="muted">-</span>'}</td>
         <td>${statusHtml}</td>
       </tr>
