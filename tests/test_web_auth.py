@@ -93,6 +93,7 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         expected_assets = {
             "login.css": "text/css",
             "login.js": "application/javascript",
+            "login_bg_courtyard.webp": "image/webp",
             "mascot_front.png": "image/png",
             "mascot_back.png": "image/png",
             "mascot_side.png": "image/png",

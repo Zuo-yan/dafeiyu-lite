@@ -22,6 +22,7 @@ ASSETS_DIR = Path(__file__).resolve().parent / "web_assets"
 LOGIN_ASSET_FILES: dict[str, tuple[str, str, str]] = {
     "login.css": ("login.css", "text/css; charset=utf-8", "no-cache"),
     "login.js": ("login.js", "application/javascript; charset=utf-8", "no-cache"),
+    "login_bg_courtyard.webp": ("login_bg_courtyard.webp", "image/webp", "public, max-age=86400"),
     "mascot_front.png": ("mascot_front.png", "image/png", "public, max-age=86400"),
     "mascot_back.png": ("mascot_back.png", "image/png", "public, max-age=86400"),
     "mascot_side.png": ("mascot_side.png", "image/png", "public, max-age=86400"),
@@ -35,7 +36,7 @@ LOGIN_PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0a1520">
+<meta name="theme-color" content="#eef6fb">
 <title>登录 · 大肥鱼的深海工坊</title>
 <link rel="stylesheet" href="/_login/assets/login.css?v=__ASSET_VERSION__">
 <script defer src="/_login/assets/login.js?v=__ASSET_VERSION__"></script>

@@ -1,6 +1,6 @@
 # 大肥鱼轻量单服务版 (`dafeiyu-lite`)
 
-- **当前版本**：`0.5.11`
+- **当前版本**：`0.5.12`
 - **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `Google AI Plan` 与 `OpenAI GPT Plan`）
 - **内置控制台**：`http://127.0.0.1:18080/`（默认仅监听本机回环，通过 SSH 隧道或可选 Caddy Unix Socket 鉴权代理访问）
 
@@ -8,7 +8,7 @@
 
 ---
 
-## 1. 核心能力 (`v0.5.11`)
+## 1. 核心能力 (`v0.5.12`)
 
 1. **双官方协议后端运行时热切换（Google AI Plan / OpenAI GPT Plan）**：
    - `agy_acp`（Google AI Plan · 官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
@@ -18,7 +18,7 @@
    - 首次启动时由 `dafeiyu_lite/sticker_seed.py` 幂等导入至 SQLite FTS5 索引（仅补充缺失别名，绝不覆盖你在 WebUI 中修改过的标签与启停状态），支持按对话语境检索、最近轮次防复读冷却及 QQ 官方 `file_type=1` 富媒体直发。
 3. **内置可定制 WebUI（`http://127.0.0.1:18080/`）**：
    - 「肥鱼海屿手账」二次元萌系手账风界面，集成 33 段透明背景 VP9 动作动画（精选自 MIT 协议开源项目 [`PC2005-cloud/dsh-pet`](https://github.com/PC2005-cloud/dsh-pet)，详见 `dafeiyu_lite/web_assets/pet/CREDITS.md`），采用 A/B 双 `<video>` 零闪烁无缝缓冲驱动「海屿微景双层玻璃鱼缸中的大肥鱼」活体桌宠（爬出鱼缸、跳回入水、8 种即兴表演动作、连戳情绪升级链、三段式睡眠状态机、配额档位钱袋联动、过阻尼弹簧拖拽与速度倾斜抛掷、右键快捷互动菜单及 Safari/WebKit 自动静态降级防黑底）；
-   - 公网控制台登录页（`/_login`）升级为交互式 2D「深海庭院提水灌井」小游戏（支持键盘/触屏操作、右上角「直接输入密码」快捷直达、无刷新 JSON 密码校验与跳井暗道潜行过场，同时完整保留原生表单降级与严格 `scrypt` / `__Host-dafeiyu-session` 安全鉴权）；
+   - 公网控制台登录页（`/_login`）采用「海屿晴空手账绘本风」全屏 2D 交互场景（支持桌面端/移动端 RPG 跟随镜头、左右潮汐泉池舀水、古井三态发光与倾倒水流动画、右上角「直接输入密码」快捷直达、无刷新 JSON 密码校验与阳光海底暗道过场，同时完整保留原生表单降级与严格 `scrypt` / `__Host-dafeiyu-session` 安全鉴权）；
    - 精准本地托管 Claude / OpenAI / Gemini 御三家品牌图标、执勤手账护栏摘要卡、航空明信片双地时空同步与同心双环配额仪表盘；
    - 长期记忆按最近更新倒序与来源筛选（自主学习 / 手动添加 / 历史导入），支持群聊纯文字引用与私聊独立作用域自主学习及近重复去重。
 4. **严格个人合规护栏（`strict_tos_mode = true`）与时空自知**：
