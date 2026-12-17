@@ -26,6 +26,9 @@ LOGIN_ASSET_FILES: dict[str, tuple[str, str, str]] = {
     "mascot_front.png": ("mascot_front.png", "image/png", "public, max-age=86400"),
     "mascot_back.png": ("mascot_back.png", "image/png", "public, max-age=86400"),
     "mascot_side.png": ("mascot_side.png", "image/png", "public, max-age=86400"),
+    "sprite_run.webp": ("sprite_run.webp", "image/webp", "public, max-age=86400"),
+    "sprite_idle.webp": ("sprite_idle.webp", "image/webp", "public, max-age=86400"),
+    "sprite_float.webp": ("sprite_float.webp", "image/webp", "public, max-age=86400"),
 }
 COOKIE = "__Host-dafeiyu-session"
 SESSION_SECONDS = 12 * 60 * 60

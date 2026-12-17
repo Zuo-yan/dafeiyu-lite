@@ -111,19 +111,39 @@
 
   if (!shell || !canvas || !ctx) return;
 
+  const SPRITE_META = {
+    run: { frames: 12, frameW: 183, frameH: 216, minFps: 8.8, maxFps: 14.5, nativeFacing: -1 },
+    idle: { frames: 12, frameW: 192, frameH: 216, fps: 3.6, nativeFacing: -1 },
+    float: { frames: 12, frameW: 176, frameH: 216, fps: 9.5, nativeFacing: -1 },
+  };
+
   const assets = {
     bg: { img: new Image(), ready: false },
     front: { img: new Image(), ready: false },
     back: { img: new Image(), ready: false },
     side: { img: new Image(), ready: false },
+    spriteRun: { img: new Image(), ready: false },
+    spriteIdle: { img: new Image(), ready: false },
+    spriteFloat: { img: new Image(), ready: false },
   };
 
+  function getAssetVersionQuery() {
+    const scriptEl = document.querySelector('script[src*="/_login/assets/login.js"]');
+    const src = scriptEl ? scriptEl.getAttribute("src") || "" : "";
+    const qIdx = src.indexOf("?");
+    return qIdx >= 0 ? src.slice(qIdx) : "";
+  }
+
   function preloadAssets() {
+    const vQuery = getAssetVersionQuery();
     const map = {
       bg: "/_login/assets/login_bg_courtyard.webp",
       front: "/_login/assets/mascot_front.png",
       back: "/_login/assets/mascot_back.png",
       side: "/_login/assets/mascot_side.png",
+      spriteRun: "/_login/assets/sprite_run.webp",
+      spriteIdle: "/_login/assets/sprite_idle.webp",
+      spriteFloat: "/_login/assets/sprite_float.webp",
     };
     Object.keys(map).forEach((key) => {
       const entry = assets[key];
@@ -133,7 +153,7 @@
       entry.img.addEventListener("error", () => {
         entry.ready = false;
       });
-      entry.img.src = map[key];
+      entry.img.src = map[key] + vQuery;
     });
   }
 
@@ -158,13 +178,20 @@
     player: {
       nx: 0.500,
       ny: 0.785,
+      velX: 0,
+      velY: 0,
+      speedRatio: 0,
       targetNx: null,
       targetNy: null,
       pendingAction: null,
       pose: "front",
-      facing: 1, // -1 左, 1 右（注：mascot_side.png 原图朝左）
+      facing: -1, // -1 左, 1 右
+      flipScaleX: -1,
       moving: false,
       walkPhase: 0,
+      animFrame: 0,
+      animKey: "idle",
+      lastStepIdx: -1,
       squish: 0,
       dizzyTimer: 0,
       dripTimer: 0,
@@ -370,6 +397,9 @@
     world.state = nextState;
     if (nextState !== STATES.PLAYING) {
       world.keys.clear();
+      world.player.velX = 0;
+      world.player.velY = 0;
+      world.player.speedRatio = 0;
       world.player.targetNx = null;
       world.player.targetNy = null;
       world.player.pendingAction = null;
@@ -795,11 +825,31 @@
     }
   }
 
+  function spawnFootstepParticles() {
+    const p = world.player;
+    for (let i = 0; i < 2; i += 1) {
+      world.particles.push({
+        nx: p.nx + (Math.random() - 0.5) * 0.014,
+        ny: p.ny + 0.002,
+        vx: -p.velX * 0.18 + (Math.random() - 0.5) * 0.018,
+        vy: -0.014 - Math.random() * 0.016,
+        gravity: 0.06,
+        r: 1.8 + Math.random() * 1.5,
+        life: 0,
+        maxLife: 0.34 + Math.random() * 0.14,
+        tone: i === 0 ? "glow" : "mist",
+      });
+    }
+  }
+
   function updatePlaying(dt) {
     const p = world.player;
 
     if (p.pourAnim) {
       p.pourAnim.elapsed += dt;
+      p.velX = 0;
+      p.velY = 0;
+      p.speedRatio = 0;
       p.moving = false;
       p.pose = "back";
       if (!p.pourAnim.completed && p.pourAnim.elapsed >= p.pourAnim.duration * 0.7) {
@@ -814,31 +864,33 @@
       return;
     }
 
-    let vx = 0;
-    let vy = 0;
+    let inputX = 0;
+    let inputY = 0;
 
-    if (world.keys.has("KeyW") || world.keys.has("ArrowUp")) vy -= 1;
-    if (world.keys.has("KeyS") || world.keys.has("ArrowDown")) vy += 1;
-    if (world.keys.has("KeyA") || world.keys.has("ArrowLeft")) vx -= 1;
-    if (world.keys.has("KeyD") || world.keys.has("ArrowRight")) vx += 1;
+    if (world.keys.has("KeyW") || world.keys.has("ArrowUp")) inputY -= 1;
+    if (world.keys.has("KeyS") || world.keys.has("ArrowDown")) inputY += 1;
+    if (world.keys.has("KeyA") || world.keys.has("ArrowLeft")) inputX -= 1;
+    if (world.keys.has("KeyD") || world.keys.has("ArrowRight")) inputX += 1;
 
-    if (vx !== 0 || vy !== 0) {
+    let desiredVx = 0;
+    let desiredVy = 0;
+    let activeMove = false;
+
+    if (inputX !== 0 || inputY !== 0) {
       p.targetNx = null;
       p.targetNy = null;
       p.pendingAction = null;
-      const len = Math.hypot(vx, vy);
-      vx /= len;
-      vy /= len;
-      p.nx += vx * MOVE_SPEED * dt;
-      p.ny += vy * MOVE_SPEED * dt * SCENE.aspect;
-      p.moving = true;
-      updatePoseFromVelocity(vx, vy);
+      const len = Math.hypot(inputX, inputY);
+      desiredVx = (inputX / len) * MOVE_SPEED;
+      desiredVy = (inputY / len) * MOVE_SPEED;
+      activeMove = true;
     } else if (p.targetNx !== null && p.targetNy !== null) {
       const dx = p.targetNx - p.nx;
       const dy = (p.targetNy - p.ny) / SCENE.aspect;
       const dist = Math.hypot(dx, dy);
       const action = p.pendingAction;
-      let arrived = dist <= 0.014;
+      let exactSnap = dist <= 0.014;
+      let arrived = exactSnap;
       if (!arrived && action && action.type === "scoop") {
         const pd = SCENE.ponds[action.pondIndex];
         const pdNorm = Math.hypot((p.nx - pd.nx) / (pd.colRx + 0.055), (p.ny - pd.ny) / (pd.colRy + 0.060));
@@ -847,8 +899,13 @@
         if (isNearWell() && dist <= 0.055) arrived = true;
       }
       if (arrived) {
-        p.nx = p.targetNx;
-        p.ny = p.targetNy;
+        if (exactSnap) {
+          p.nx = p.targetNx;
+          p.ny = p.targetNy;
+        }
+        p.velX = 0;
+        p.velY = 0;
+        p.speedRatio = 0;
         p.targetNx = null;
         p.targetNy = null;
         p.moving = false;
@@ -856,32 +913,88 @@
         p.pendingAction = null;
         if (action) {
           if (action.type === "scoop") {
+            p.facing = SCENE.ponds[action.pondIndex].nx >= p.nx ? 1 : -1;
             executeScoop(SCENE.ponds[action.pondIndex]);
           } else if (action.type === "pour") {
+            p.facing = SCENE.well.nx >= p.nx ? 1 : -1;
             beginPourSequence();
           } else if (action.type === "open-modal") {
+            p.facing = SCENE.well.nx >= p.nx ? 1 : -1;
             openAuthModal();
           }
         }
       } else {
         const ux = dx / dist;
         const uy = dy / dist;
-        const stepDist = Math.min(dist, MOVE_SPEED * 1.15 * dt);
-        p.nx += ux * stepDist;
-        p.ny += uy * stepDist * SCENE.aspect;
-        p.moving = true;
-        updatePoseFromVelocity(ux, uy);
+        const approachScale = Math.min(1, dist / 0.045);
+        const targetSpeed = MOVE_SPEED * (0.45 + 0.7 * approachScale);
+        desiredVx = ux * targetSpeed;
+        desiredVy = uy * targetSpeed;
+        activeMove = true;
       }
+    }
+
+    // 指数阻尼加减速：柔和起步、松手自然刹停
+    const dampRate = activeMove ? 15 : 13;
+    const blend = 1 - Math.exp(-dampRate * dt);
+    p.velX += (desiredVx - p.velX) * blend;
+    p.velY += (desiredVy - p.velY) * blend;
+
+    let speed = Math.hypot(p.velX, p.velY);
+    if (!activeMove && speed < 0.008) {
+      p.velX = 0;
+      p.velY = 0;
+      speed = 0;
+    }
+
+    p.speedRatio = Math.min(1, speed / (MOVE_SPEED * 1.02));
+    p.moving = p.speedRatio > 0.08;
+
+    if (speed > 0.001) {
+      p.nx += p.velX * dt;
+      p.ny += p.velY * dt * SCENE.aspect;
+      if (Math.abs(p.velX) > 0.015) {
+        p.facing = p.velX > 0 ? 1 : -1;
+      }
+      updatePoseFromVelocity(p.velX / speed, p.velY / speed);
     } else {
-      p.moving = false;
       p.pose = "front";
     }
+
+    // 平滑翻面过渡，消除转向闪切
+    const flipBlend = 1 - Math.exp(-22 * dt);
+    p.flipScaleX += (p.facing - p.flipScaleX) * flipBlend;
 
     resolvePlayerCollisions();
     updateCamera(dt, false);
 
-    if (p.moving) p.walkPhase += dt * 11;
-    else p.walkPhase = 0;
+    // 同步精灵表帧率与落脚微光粒子
+    const nextAnimKey = p.moving ? "run" : "idle";
+    if (p.animKey !== nextAnimKey) {
+      p.animKey = nextAnimKey;
+      p.animFrame = 0;
+      p.lastStepIdx = -1;
+    }
+
+    if (p.moving) {
+      const runMeta = SPRITE_META.run;
+      const runFps = runMeta.minFps + (runMeta.maxFps - runMeta.minFps) * p.speedRatio;
+      p.animFrame = (p.animFrame + dt * runFps) % runMeta.frames;
+      if (assets.spriteRun.ready) {
+        p.walkPhase = (p.animFrame / runMeta.frames) * Math.PI * 4;
+      } else {
+        p.walkPhase += dt * (8 + 5 * p.speedRatio);
+      }
+      const frameIdx = Math.floor(p.animFrame);
+      if ((frameIdx === 2 || frameIdx === 8) && p.lastStepIdx !== frameIdx) {
+        p.lastStepIdx = frameIdx;
+        spawnFootstepParticles();
+      }
+    } else {
+      const idleMeta = SPRITE_META.idle;
+      p.animFrame = (p.animFrame + dt * idleMeta.fps) % idleMeta.frames;
+      p.walkPhase *= Math.exp(-10 * dt);
+    }
 
     if (world.carrying) {
       p.dripTimer += dt;
@@ -972,6 +1085,15 @@
 
     if (world.state === STATES.PLAYING) {
       updatePlaying(dt);
+    } else if (world.state === STATES.AUTH_MODAL) {
+      const p = world.player;
+      if (p.animKey !== "idle") {
+        p.animKey = "idle";
+        p.animFrame = 0;
+      }
+      p.animFrame = (p.animFrame + dt * SPRITE_META.idle.fps) % SPRITE_META.idle.frames;
+      const flipBlend = 1 - Math.exp(-22 * dt);
+      p.flipScaleX += (p.facing - p.flipScaleX) * flipBlend;
     } else if (world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL) {
       updateCutscene(dt);
     }
@@ -1241,8 +1363,34 @@
     const baseScale = Math.max(0.76, Math.min(1.18, world.cam.drawH / 860));
     const scale = (overrideScale !== undefined ? overrideScale : 1) * baseScale;
 
-    const bob = p.moving ? Math.abs(Math.sin(p.walkPhase)) * 7 * baseScale : Math.sin(world.time * 2.8) * 2 * baseScale;
-    const walkTilt = p.moving ? Math.sin(p.walkPhase) * 0.05 : 0;
+    // 选择当前渲染源：优先透明 WebP 精灵表（真实迈腿/待机呼吸/暗道潜泳），未就绪时自动降级 PNG
+    let spriteEntry = null;
+    let spriteMeta = null;
+    let spriteFrameIdx = 0;
+    if (world.state === STATES.CUTSCENE_TUNNEL && assets.spriteFloat.ready) {
+      spriteEntry = assets.spriteFloat;
+      spriteMeta = SPRITE_META.float;
+      spriteFrameIdx = Math.floor(world.cutsceneElapsed * spriteMeta.fps) % spriteMeta.frames;
+    } else if (!p.pourAnim && world.state !== STATES.CUTSCENE_JUMP) {
+      if (p.moving && assets.spriteRun.ready) {
+        spriteEntry = assets.spriteRun;
+        spriteMeta = SPRITE_META.run;
+        spriteFrameIdx = Math.floor(p.animFrame) % spriteMeta.frames;
+      } else if (!p.moving && assets.spriteIdle.ready) {
+        spriteEntry = assets.spriteIdle;
+        spriteMeta = SPRITE_META.idle;
+        spriteFrameIdx = Math.floor(p.animFrame) % spriteMeta.frames;
+      }
+    }
+
+    const usingSprite = Boolean(spriteEntry && spriteMeta);
+    // 使用精灵表时自身已含真实步态与呼吸起伏，大幅降低程序化弹跳避免双倍晃动
+    const bob = usingSprite
+      ? (p.moving ? Math.abs(Math.sin(p.walkPhase)) * 1.6 * p.speedRatio * baseScale : 0)
+      : (p.moving ? Math.abs(Math.sin(p.walkPhase)) * 7 * baseScale : Math.sin(world.time * 2.8) * 2 * baseScale);
+    const walkTilt = usingSprite
+      ? (p.moving ? Math.sin(p.walkPhase) * 0.022 * p.speedRatio : 0)
+      : (p.moving ? Math.sin(p.walkPhase) * 0.05 : 0);
     const dizzyShake = p.dizzyTimer > 0 ? Math.sin(world.time * 26) * 4 : 0;
     const pourLean = p.pourAnim ? -0.08 * Math.sin((p.pourAnim.elapsed / p.pourAnim.duration) * Math.PI) : 0;
 
@@ -1255,9 +1403,10 @@
     }
 
     if (overrideScale === undefined) {
+      const shadowPulse = p.moving ? 1 - Math.abs(Math.sin(p.walkPhase)) * 0.08 * p.speedRatio : 1;
       ctx.fillStyle = "rgba(38, 52, 68, 0.28)";
       ctx.beginPath();
-      ctx.ellipse(x, y + 4 * baseScale, 25 * baseScale * (1 - bob * 0.012), 8.5 * baseScale, 0, 0, Math.PI * 2);
+      ctx.ellipse(x, y + 4 * baseScale, 25 * baseScale * shadowPulse, 8.5 * baseScale * shadowPulse, 0, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -1267,21 +1416,43 @@
     else ctx.rotate(walkTilt + pourLean);
     ctx.scale(scale * sqX, scale * sqY);
 
-    const entry = assets[p.pose] || assets.front;
-    const drawHeight = 108;
+    const drawHeight = usingSprite ? 112 : 108;
 
-    if (entry.ready) {
-      const aspect = entry.img.naturalWidth / Math.max(1, entry.img.naturalHeight);
-      const drawWidth = drawHeight * aspect;
+    if (usingSprite) {
+      const drawWidth = drawHeight * (spriteMeta.frameW / spriteMeta.frameH);
+      const sx = spriteFrameIdx * spriteMeta.frameW;
+      const nativeFacing = spriteMeta.nativeFacing || -1;
+      const rawFlip = world.state === STATES.CUTSCENE_TUNNEL ? 1 : p.flipScaleX * nativeFacing;
+      const safeFlip = Math.abs(rawFlip) < 0.15 ? (rawFlip >= 0 ? 0.15 : -0.15) : rawFlip;
       ctx.save();
-      // mascot_side.png 原图朝左：向左走不翻转，向右走水平翻转
-      if (p.pose === "side" && p.facing > 0) {
-        ctx.scale(-1, 1);
-      }
-      ctx.drawImage(entry.img, -drawWidth * 0.5, -drawHeight, drawWidth, drawHeight);
+      ctx.scale(safeFlip, 1);
+      ctx.drawImage(
+        spriteEntry.img,
+        sx,
+        0,
+        spriteMeta.frameW,
+        spriteMeta.frameH,
+        -drawWidth * 0.5,
+        -drawHeight,
+        drawWidth,
+        drawHeight
+      );
       ctx.restore();
     } else {
-      drawFallbackWhale(1);
+      const entry = assets[p.pose] || assets.front;
+      if (entry.ready) {
+        const aspect = entry.img.naturalWidth / Math.max(1, entry.img.naturalHeight);
+        const drawWidth = drawHeight * aspect;
+        ctx.save();
+        // mascot_side.png 原图朝左：向左走不翻转，向右走水平翻转
+        if (p.pose === "side" && p.facing > 0) {
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(entry.img, -drawWidth * 0.5, -drawHeight, drawWidth, drawHeight);
+        ctx.restore();
+      } else {
+        drawFallbackWhale(1);
+      }
     }
 
     // 晕眩腮红与头顶绕圈金色小星星
@@ -1310,9 +1481,12 @@
 
     // 手提精致绘本木桶与倒水水流
     if (!hideBucket && world.state === STATES.PLAYING && (world.waterCount < MAX_WATER || p.pourAnim)) {
-      const sideOffset = (p.pose === "side" ? p.facing * 26 : 26) * scale;
-      const swing = p.moving ? Math.sin(p.walkPhase) * 0.14 : 0;
-      const pourTilt = p.pourAnim ? -0.95 * Math.sin((p.pourAnim.elapsed / p.pourAnim.duration) * Math.PI) : 0;
+      const wellDir = SCENE.well.nx >= p.nx ? 1 : -1;
+      const sideOffset = p.pourAnim
+        ? wellDir * 24 * scale
+        : (usingSprite ? p.flipScaleX * 26 : (p.pose === "side" ? p.facing * 26 : 26)) * scale;
+      const swing = p.moving ? Math.sin(p.walkPhase) * 0.14 * Math.max(0.4, p.speedRatio) : 0;
+      const pourTilt = p.pourAnim ? wellDir * 0.95 * Math.sin((p.pourAnim.elapsed / p.pourAnim.duration) * Math.PI) : 0;
       const bx = x + dizzyShake + sideOffset;
       const by = y - bob - 26 * scale;
       drawHandcraftedBucket(bx, by, world.carrying, scale, swing + pourTilt);
@@ -1337,9 +1511,13 @@
     world.particles.forEach((pt) => {
       const pos = worldToScreen(pt.nx, pt.ny);
       const alpha = 1 - pt.life / pt.maxLife;
-      ctx.fillStyle = pt.tone === "glow"
-        ? `rgba(112, 232, 240, ${alpha.toFixed(2)})`
-        : `rgba(218, 248, 255, ${alpha.toFixed(2)})`;
+      if (pt.tone === "glow") {
+        ctx.fillStyle = `rgba(56, 196, 198, ${(alpha * 0.9).toFixed(2)})`;
+      } else if (pt.tone === "mist") {
+        ctx.fillStyle = `rgba(196, 182, 158, ${(alpha * 0.72).toFixed(2)})`;
+      } else {
+        ctx.fillStyle = `rgba(116, 214, 232, ${(alpha * 0.92).toFixed(2)})`;
+      }
       ctx.beginPath();
       ctx.arc(pos.x, pos.y, pt.r, 0, Math.PI * 2);
       ctx.fill();

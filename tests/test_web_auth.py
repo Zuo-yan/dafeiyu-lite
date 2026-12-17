@@ -97,6 +97,9 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
             "mascot_front.png": "image/png",
             "mascot_back.png": "image/png",
             "mascot_side.png": "image/png",
+            "sprite_run.webp": "image/webp",
+            "sprite_idle.webp": "image/webp",
+            "sprite_float.webp": "image/webp",
         }
         for name, mime_prefix in expected_assets.items():
             r_get = await self.client.get(f"/_login/assets/{name}", headers=self._pub_headers())
@@ -108,6 +111,10 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
             r_head = await self.client.head(f"/_login/assets/{name}", headers=self._pub_headers())
             self.assertEqual(r_head.status, 200, msg=f"HEAD {name}")
             self.assertTrue(r_head.headers.get("Content-Type", "").startswith(mime_prefix), msg=f"HEAD {name}")
+
+        r_ver = await self.client.get("/_login/assets/sprite_run.webp?v=0.5.13", headers=self._pub_headers())
+        self.assertEqual(r_ver.status, 200)
+        self.assertTrue(r_ver.headers.get("Content-Type", "").startswith("image/webp"))
 
     async def test_unauthenticated_access_and_path_traversal_blocked(self) -> None:
         for bad_path in (
