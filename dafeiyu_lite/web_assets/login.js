@@ -14,6 +14,48 @@
   const MOVE_SPEED = 0.175; // 归一化世界宽度每秒
 
   // 基于 login_bg_courtyard.webp (1600x900) 实测归一化坐标
+  const LIQUIDS = {
+    water: {
+      label: "清水",
+      bucket: "#6ae3eb",
+      bucketHi: "rgba(232, 254, 255, 0.78)",
+      stream: "rgba(104, 224, 238, 0.88)",
+      streamHi: "rgba(236, 254, 255, 0.85)",
+      ripple: "255, 255, 255",
+      hint: "62, 212, 198",
+      particle: "116, 214, 232",
+    },
+    milk: {
+      label: "牛奶",
+      bucket: "#fbf5ea",
+      bucketHi: "rgba(255, 255, 255, 0.92)",
+      stream: "rgba(250, 244, 232, 0.95)",
+      streamHi: "rgba(255, 255, 255, 0.9)",
+      ripple: "176, 142, 108",
+      hint: "232, 164, 112",
+      particle: "250, 243, 230",
+    },
+  };
+
+  const TUNNEL_THEMES = {
+    water: {
+      stops: ["#f2fdff", "#8be4ec", "#2b7fa4", "#123d5a"],
+      arch: "218, 248, 255",
+      bubbleFill: "rgba(244, 254, 255, 0.72)",
+      bubbleStroke: "rgba(116, 214, 232, 0.55)",
+      portalMid: "rgba(176, 244, 242, 0.52)",
+      fadeRgb: "246, 250, 253",
+    },
+    milk: {
+      stops: ["#fffdf8", "#fdf1de", "#e8c9a4", "#a4785a"],
+      arch: "255, 250, 240",
+      bubbleFill: "rgba(255, 253, 248, 0.8)",
+      bubbleStroke: "rgba(214, 180, 140, 0.55)",
+      portalMid: "rgba(255, 236, 206, 0.55)",
+      fadeRgb: "255, 251, 244",
+    },
+  };
+
   const SCENE = {
     aspect: 1600 / 900,
     well: {
@@ -35,7 +77,8 @@
     ponds: [
       {
         id: "left",
-        label: "左潮汐泉池",
+        label: "清泉池",
+        liquid: "water",
         nx: 0.165,
         ny: 0.650,
         waveRx: 0.086,
@@ -54,7 +97,8 @@
       },
       {
         id: "right",
-        label: "右潮汐泉池",
+        label: "鲜奶池",
+        liquid: "milk",
         nx: 0.835,
         ny: 0.650,
         waveRx: 0.086,
@@ -77,11 +121,18 @@
   };
 
   const LINES = {
-    intro: "帮我往井里倒两桶水，就能打开深海工坊的暗道哦~",
-    scoop: "咕咚！泉水装满啦，快倒进中间的石井里吧。",
-    pourOne: "井水涨了一半，再去泉池舀一桶吧！",
-    pourTwo: "魔法古井亮起来了！输入暗号就可以潜下去啦。",
-    needWater: "木桶还是空的呢，先去左右两边的潮汐泉池舀水吧~",
+    intro: "往井里倒两桶清水就能进深海工坊；要是两桶都是牛奶……说不定会通往别的地方哦~",
+    scoop: {
+      water: "咕咚！泉水装满啦，快倒进中间的石井里吧。",
+      milk: "咕咚！满满一桶鲜牛奶，快倒进中间的石井里吧。",
+    },
+    pourOne: "井里满了一半，再去舀一桶吧！",
+    pourTwo: {
+      water: "魔法古井亮起来了！输入暗号就可以潜下去啦。",
+      milk: "奶香古井泛起暖光了！输入暗号去牛奶秘境看看吧~",
+      mixed: "清水里混了点牛奶……也能用！输入暗号就可以潜下去啦。",
+    },
+    needWater: "木桶还是空的呢，先去左边清泉池或右边鲜奶池舀一桶吧~",
     alreadyFull: "井水已经注满啦，点古井或右上角输入暗号就能进入！",
     err400: "暗号还没填呢，先输入访问密码吧！",
     err401: "密码不对哦，这条暗道可不能随便放行！",
@@ -162,6 +213,7 @@
 
   function preloadTunnelAsset() {
     loadAsset("spriteFloat");
+    portalSound.preload();
   }
 
   function loadAsset(key) {
@@ -213,6 +265,9 @@
     state: STATES.PLAYING,
     waterCount: 0,
     carrying: false,
+    carryLiquid: null,
+    pours: [],
+    route: "water",
     submitting: false,
     redirectUrl: "/",
     redirected: false,
@@ -423,6 +478,128 @@
     }
   }
 
+  const portalSound = (() => {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    let audioCtx = null;
+    let buffer = null;
+    let loadingPromise = null;
+
+    function ensureContext() {
+      if (!AudioCtx) return null;
+      if (!audioCtx) {
+        try {
+          audioCtx = new AudioCtx();
+        } catch (_err) {
+          audioCtx = null;
+        }
+      }
+      return audioCtx;
+    }
+
+    function unlock() {
+      const ctxAudio = ensureContext();
+      if (!ctxAudio) return;
+      if (ctxAudio.state === "suspended") {
+        try {
+          const res = ctxAudio.resume();
+          if (res && typeof res.catch === "function") res.catch(() => {});
+        } catch (_err) {}
+      }
+    }
+
+    function preload() {
+      const ctxAudio = ensureContext();
+      if (!ctxAudio) return Promise.resolve(null);
+      if (buffer) return Promise.resolve(buffer);
+      if (loadingPromise) return loadingPromise;
+
+      loadingPromise = fetch("/_login/assets/portal_whoosh.mp3" + assetVersionQuery, {
+        credentials: "same-origin",
+      })
+        .then((resp) => (resp.ok ? resp.arrayBuffer() : null))
+        .then((arrBuf) => {
+          if (!arrBuf) {
+            loadingPromise = null;
+            return null;
+          }
+          return new Promise((resolve) => {
+            try {
+              ctxAudio.decodeAudioData(
+                arrBuf,
+                (decoded) => {
+                  buffer = decoded;
+                  resolve(decoded);
+                },
+                () => {
+                  loadingPromise = null;
+                  resolve(null);
+                }
+              );
+            } catch (_err) {
+              loadingPromise = null;
+              resolve(null);
+            }
+          });
+        })
+        .catch(() => {
+          loadingPromise = null;
+          return null;
+        });
+
+      return loadingPromise;
+    }
+
+    function playDecoded(decoded) {
+      const ctxAudio = ensureContext();
+      if (!ctxAudio || !decoded) return;
+      try {
+        if (ctxAudio.state === "suspended") {
+          const res = ctxAudio.resume();
+          if (res && typeof res.catch === "function") res.catch(() => {});
+        }
+        const src = ctxAudio.createBufferSource();
+        src.buffer = decoded;
+        const gain = ctxAudio.createGain();
+        gain.gain.value = 0.55;
+        src.connect(gain);
+        gain.connect(ctxAudio.destination);
+        src.start(0);
+      } catch (_err) {}
+    }
+
+    function play() {
+      if (buffer) {
+        playDecoded(buffer);
+        return;
+      }
+      preload().then((decoded) => {
+        if (
+          decoded &&
+          (world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL)
+        ) {
+          playDecoded(decoded);
+        }
+      });
+    }
+
+    return { unlock, preload, play };
+  })();
+
+  function wellTint() {
+    if (world.pours.length === 0) return null;
+    const hasWater = world.pours.includes("water");
+    const hasMilk = world.pours.includes("milk");
+    if (hasMilk && !hasWater) return "milk";
+    if (hasWater && !hasMilk) return "water";
+    return "mixed";
+  }
+
+  function loginRoute() {
+    return world.pours.length >= MAX_WATER && world.pours.every((p) => p === "milk")
+      ? "milk"
+      : "water";
+  }
+
   function say(text, duration) {
     world.bubble.text = text;
     world.bubble.timer = duration || 3.8;
@@ -432,12 +609,21 @@
     shell.dataset.state = world.state;
     shell.dataset.water = String(world.waterCount);
     shell.dataset.carrying = world.carrying ? "true" : "false";
+    shell.dataset.carryLiquid = world.carryLiquid || "";
+    shell.dataset.wellTint = wellTint() || "";
+    shell.dataset.route = loginRoute();
 
     if (waterProgress) {
       waterProgress.textContent = `${world.waterCount}/${MAX_WATER}`;
     }
-    if (drop1) drop1.classList.toggle("filled", world.waterCount >= 1);
-    if (drop2) drop2.classList.toggle("filled", world.waterCount >= 2);
+    if (drop1) {
+      drop1.classList.toggle("filled", world.waterCount >= 1);
+      drop1.dataset.liquid = world.pours[0] || "";
+    }
+    if (drop2) {
+      drop2.classList.toggle("filled", world.waterCount >= 2);
+      drop2.dataset.liquid = world.pours[1] || "";
+    }
 
     const isCutscene = world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL;
     if (cutsceneSkip) {
@@ -477,9 +663,13 @@
     preloadTunnelAsset();
     const sub = document.querySelector(".auth-sub");
     if (sub) {
-      sub.textContent = world.waterCount >= MAX_WATER
-        ? "井水已满，输入访问暗号后潜入大肥鱼工作台。"
-        : "快捷验证通道，输入访问暗号即可直达大肥鱼工作台。";
+      if (world.waterCount >= MAX_WATER) {
+        sub.textContent = wellTint() === "milk"
+          ? "牛奶古井泛起暖光，输入访问暗号前往牛奶秘境。"
+          : "井水已满，输入访问暗号后潜入大肥鱼工作台。";
+      } else {
+        sub.textContent = "快捷验证通道，输入访问暗号即可直达大肥鱼工作台。";
+      }
     }
     setState(STATES.AUTH_MODAL);
   }
@@ -564,30 +754,34 @@
     }
 
     if (world.carrying) {
+      const carryPal = LIQUIDS[world.carryLiquid] || LIQUIDS.water;
       if (nearWell) {
         actionBtn.textContent = "倒入古井";
         actionBtn.dataset.action = "pour";
         actionBtn.hidden = false;
-        controlHint.textContent = "按 Space / E 或点击按钮，将泉水倒入古井";
+        controlHint.textContent = `按 Space / E 或点击按钮，将${carryPal.label}倒入古井`;
       } else {
-        actionBtn.textContent = "前往中央古井倒水";
+        actionBtn.textContent = "前往中央古井";
         actionBtn.dataset.action = "goto-well";
         actionBtn.hidden = world.w >= 760;
-        controlHint.textContent = "已提满水桶，前往中央古井倒水吧";
+        controlHint.textContent = `已提满${carryPal.label}，前往中央古井倒进去吧`;
       }
     } else if (nearPond) {
-      actionBtn.textContent = "舀一桶泉水";
+      const pond = pondInfo.pond;
+      const liq = LIQUIDS[pond.liquid] || LIQUIDS.water;
+      actionBtn.textContent = `舀一桶${liq.label}`;
       actionBtn.dataset.action = "scoop";
       actionBtn.hidden = false;
-      controlHint.textContent = "按 Space / E 或点击按钮，舀起清澈潮汐泉水";
+      controlHint.textContent = `按 Space / E 或点击按钮，从${pond.label}舀${liq.label}`;
     } else {
       const targetPond = world.player.nx <= 0.5 ? SCENE.ponds[0] : SCENE.ponds[1];
-      actionBtn.textContent = `去${targetPond.label}舀水`;
+      const targetLiq = LIQUIDS[targetPond.liquid] || LIQUIDS.water;
+      actionBtn.textContent = `去${targetPond.label}舀${targetLiq.label}`;
       actionBtn.dataset.action = `goto-pond-${targetPond.id}`;
       actionBtn.hidden = world.w >= 760;
       controlHint.textContent = world.w < 640
-        ? "点击泉池舀水，再点中央古井倒水"
-        : "WASD / 方向键移动，Space / E 舀水倒水，或点击左右泉池与古井";
+        ? "点击左右泉池舀水或牛奶，再点中央古井"
+        : "WASD / 方向键移动，Space / E 舀取与倾倒，或点击左右池与古井";
     }
   }
 
@@ -596,11 +790,13 @@
       say(LINES.alreadyFull, 3.2);
       return;
     }
+    const liquid = pond.liquid || "water";
     world.carrying = true;
+    world.carryLiquid = liquid;
     world.player.squish = 1;
-    spawnSplashWorld(pond.nx, pond.ny, 14, "water");
+    spawnSplashWorld(pond.nx, pond.ny, 14, liquid);
     spawnRippleWorld(pond.nx, pond.ny, 0.085, false);
-    say(LINES.scoop, 3.6);
+    say(LINES.scoop[liquid] || LINES.scoop.water, 3.6);
     syncDomState();
   }
 
@@ -629,16 +825,20 @@
       fromNy: p.ny,
       fromBelow,
       wellDir,
+      liquid: world.carryLiquid || "water",
       completed: false,
     };
     p.squish = 0.85;
   }
 
   function completePourSequence() {
+    const pouredLiquid = (world.player.pourAnim && world.player.pourAnim.liquid) || world.carryLiquid || "water";
     world.carrying = false;
-    world.waterCount = Math.min(MAX_WATER, world.waterCount + 1);
+    world.carryLiquid = null;
+    world.pours.push(pouredLiquid);
+    world.waterCount = Math.min(MAX_WATER, world.pours.length);
     world.player.squish = 1;
-    spawnSplashWorld(SCENE.well.nx, SCENE.well.ny, 22, "glow");
+    spawnSplashWorld(SCENE.well.nx, SCENE.well.ny, 22, pouredLiquid === "milk" ? "milk" : "glow");
     spawnRippleWorld(SCENE.well.nx, SCENE.well.ny, 0.095, true);
 
     if (world.waterCount === 1) {
@@ -647,7 +847,8 @@
       syncDomState();
     } else {
       preloadTunnelAsset();
-      say(LINES.pourTwo, 4.2);
+      const tint = wellTint() || "water";
+      say(LINES.pourTwo[tint] || LINES.pourTwo.water, 4.2);
       syncDomState();
       window.setTimeout(() => {
         if (world.state === STATES.PLAYING && world.waterCount >= MAX_WATER) {
@@ -680,7 +881,7 @@
       return;
     }
     if (world.carrying && nearPond) {
-      say("水桶已经满啦，快去中间的石井倒水吧~", 3.0);
+      say("桶已经满啦，快去中间的石井倒进去吧~", 3.0);
     }
   }
 
@@ -717,6 +918,7 @@
   }
 
   function handleCanvasPointerDown(ev) {
+    portalSound.unlock();
     if (world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL) {
       finishRedirect();
       return;
@@ -798,25 +1000,34 @@
     window.location.replace(world.redirectUrl || "/");
   }
 
-  function startSuccessCutscene(redirectUrl) {
+  function startSuccessCutscene(redirectUrl, routeName) {
     world.redirectUrl = redirectUrl || "/";
+    world.route = routeName || loginRoute();
     if (prefersReducedMotion()) {
       finishRedirect();
       return;
     }
     preloadTunnelAsset();
+    portalSound.play();
     world.cutsceneElapsed = 0;
     world.jumpStartNx = world.player.nx;
     world.jumpStartNy = world.player.ny;
     world.carrying = false;
+    world.carryLiquid = null;
     world.player.pourAnim = null;
     world.bubble.timer = 0;
     setState(STATES.CUTSCENE_JUMP);
-    spawnSplashWorld(world.player.nx, world.player.ny, 12, "water");
+    spawnSplashWorld(
+      world.player.nx,
+      world.player.ny,
+      12,
+      world.route === "milk" ? "milk" : "water"
+    );
   }
 
   async function handleFormSubmit(ev) {
     ev.preventDefault();
+    portalSound.unlock();
     if (world.submitting) return;
 
     const rawPassword = passwordInput ? passwordInput.value : "";
@@ -832,7 +1043,8 @@
     if (loginSubmit) loginSubmit.disabled = true;
 
     try {
-      const body = new URLSearchParams({ password: rawPassword }).toString();
+      const selectedRoute = loginRoute();
+      const body = new URLSearchParams({ password: rawPassword, route: selectedRoute }).toString();
       const resp = await fetch("/_login", {
         method: "POST",
         credentials: "same-origin",
@@ -851,7 +1063,7 @@
       }
 
       if (resp.ok && payload && payload.ok) {
-        startSuccessCutscene(payload.redirect || "/");
+        startSuccessCutscene(payload.redirect || "/", payload.route || selectedRoute);
         return;
       }
 
@@ -1084,7 +1296,7 @@
           r: 2.2,
           life: 0,
           maxLife: 0.42,
-          tone: "glow",
+          tone: world.carryLiquid === "milk" ? "milk" : "glow",
         });
       }
     }
@@ -1181,7 +1393,7 @@
     world.cutsceneElapsed += dt;
     if (world.state === STATES.CUTSCENE_JUMP) {
       if (world.cutsceneElapsed >= JUMP_DURATION) {
-        spawnSplashWorld(SCENE.well.nx, SCENE.well.ny, 28, "glow");
+        spawnSplashWorld(SCENE.well.nx, SCENE.well.ny, 28, world.route === "milk" ? "milk" : "glow");
         setState(STATES.CUTSCENE_TUNNEL);
         world.cutsceneElapsed = 0;
       }
@@ -1268,13 +1480,14 @@
   function drawPondEffects() {
     const shouldHintPond = !world.carrying && world.waterCount < MAX_WATER && world.state === STATES.PLAYING;
     SCENE.ponds.forEach((pd) => {
+      const pal = LIQUIDS[pd.liquid] || LIQUIDS.water;
       const center = worldToScreen(pd.nx, pd.ny);
       const rx = pd.waveRx * world.cam.drawW;
       const ry = pd.waveRy * world.cam.drawH;
       const wavePhase = (world.time * 0.42 + pd.phase) % 1;
 
       // 柔和动态池塘水波纹
-      ctx.strokeStyle = `rgba(255, 255, 255, ${(0.55 * (1 - wavePhase)).toFixed(2)})`;
+      ctx.strokeStyle = `rgba(${pal.ripple}, ${(0.55 * (1 - wavePhase)).toFixed(2)})`;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.ellipse(center.x, center.y, rx * (0.3 + 0.62 * wavePhase), ry * (0.3 + 0.62 * wavePhase), 0, 0, Math.PI * 2);
@@ -1283,7 +1496,7 @@
       // 空桶待舀水时外沿呼吸高光
       if (shouldHintPond) {
         const pulse = 0.5 + 0.5 * Math.sin(world.time * 2.8 + pd.phase);
-        ctx.strokeStyle = `rgba(62, 212, 198, ${(0.28 + 0.38 * pulse).toFixed(2)})`;
+        ctx.strokeStyle = `rgba(${pal.hint}, ${(0.28 + 0.38 * pulse).toFixed(2)})`;
         ctx.lineWidth = 2.6;
         ctx.beginPath();
         ctx.ellipse(center.x, center.y, rx * (0.98 + 0.08 * pulse), ry * (0.98 + 0.08 * pulse), 0, 0, Math.PI * 2);
@@ -1298,10 +1511,12 @@
     const rx = well.waterRx * world.cam.drawW;
     const ry = well.waterRy * world.cam.drawH;
     const pulse = 0.5 + 0.5 * Math.sin(world.time * 3.0);
+    const tint = wellTint();
 
-    // 提满水前往古井时外围呼吸提示光环
+    // 提满前往古井时外围呼吸提示光环
     if (world.carrying && world.waterCount < MAX_WATER && world.state === STATES.PLAYING) {
-      ctx.strokeStyle = `rgba(46, 178, 168, ${(0.36 + 0.42 * pulse).toFixed(2)})`;
+      const carryPal = LIQUIDS[world.carryLiquid] || LIQUIDS.water;
+      ctx.strokeStyle = `rgba(${carryPal.hint}, ${(0.36 + 0.42 * pulse).toFixed(2)})`;
       ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.ellipse(center.x, center.y + ry * 0.25, rx * (1.42 + 0.1 * pulse), ry * (1.55 + 0.1 * pulse), 0, 0, Math.PI * 2);
@@ -1331,20 +1546,37 @@
       ctx.lineTo(center.x + rx * 0.35, center.y - ry * 0.08);
       ctx.stroke();
     } else if (world.waterCount === 1) {
-      // 1/2：半水位（微暗过渡水色 + 柔和波纹）
-      ctx.fillStyle = "rgba(28, 72, 92, 0.45)";
-      ctx.fillRect(center.x - rx - 4, center.y - ry - 4, rx * 2 + 8, ry * 2 + 8);
+      // 1/2：半液位
       const rWave = (world.time * 0.55) % 1;
-      ctx.strokeStyle = `rgba(220, 252, 255, ${(0.55 * (1 - rWave)).toFixed(2)})`;
+      if (tint === "milk") {
+        ctx.fillStyle = "rgba(246, 238, 224, 0.92)";
+        ctx.fillRect(center.x - rx - 4, center.y - ry - 4, rx * 2 + 8, ry * 2 + 8);
+        ctx.strokeStyle = `rgba(176, 142, 108, ${(0.55 * (1 - rWave)).toFixed(2)})`;
+      } else {
+        ctx.fillStyle = "rgba(28, 72, 92, 0.45)";
+        ctx.fillRect(center.x - rx - 4, center.y - ry - 4, rx * 2 + 8, ry * 2 + 8);
+        ctx.strokeStyle = `rgba(220, 252, 255, ${(0.55 * (1 - rWave)).toFixed(2)})`;
+      }
       ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.ellipse(center.x, center.y + ry * 0.1, rx * (0.25 + 0.65 * rWave), ry * (0.25 + 0.65 * rWave), 0, 0, Math.PI * 2);
       ctx.stroke();
     } else {
-      // 2/2：满水魔力涌动光波（完全透出原图碧蓝水色 + 动态双环波纹）
+      // 2/2：满液位魔力涌动
+      if (tint === "milk") {
+        const milkGrad = ctx.createRadialGradient(center.x, center.y - ry * 0.18, rx * 0.08, center.x, center.y, rx * 1.12);
+        milkGrad.addColorStop(0, "#fffaf0");
+        milkGrad.addColorStop(1, "#f1e4cf");
+        ctx.fillStyle = milkGrad;
+        ctx.fillRect(center.x - rx - 4, center.y - ry - 4, rx * 2 + 8, ry * 2 + 8);
+      } else if (tint === "mixed") {
+        ctx.fillStyle = "rgba(206, 230, 238, 0.80)";
+        ctx.fillRect(center.x - rx - 4, center.y - ry - 4, rx * 2 + 8, ry * 2 + 8);
+      }
       for (let k = 0; k < 2; k += 1) {
         const wv = (world.time * 0.6 + k * 0.5) % 1;
-        ctx.strokeStyle = `rgba(255, 255, 255, ${(0.68 * (1 - wv)).toFixed(2)})`;
+        const ringRgb = tint === "milk" ? (k === 0 ? "176, 142, 108" : "255, 255, 255") : "255, 255, 255";
+        ctx.strokeStyle = `rgba(${ringRgb}, ${(0.68 * (1 - wv)).toFixed(2)})`;
         ctx.lineWidth = 1.8;
         ctx.beginPath();
         ctx.ellipse(center.x, center.y, rx * wv, ry * wv, 0, 0, Math.PI * 2);
@@ -1353,11 +1585,12 @@
     }
     ctx.restore();
 
-    // 2/2：井外柔和晴蓝光晕与升腾星尘
+    // 2/2：井外柔和光晕与升腾星尘
     if (world.waterCount >= MAX_WATER) {
+      const auraRgb = tint === "milk" ? "255, 232, 196" : (tint === "mixed" ? "196, 232, 240" : "118, 240, 232");
       const aura = ctx.createRadialGradient(center.x, center.y, rx * 0.5, center.x, center.y, rx * 2.2);
-      aura.addColorStop(0, `rgba(118, 240, 232, ${(0.3 + 0.12 * pulse).toFixed(2)})`);
-      aura.addColorStop(1, "rgba(118, 240, 232, 0)");
+      aura.addColorStop(0, `rgba(${auraRgb}, ${(0.3 + 0.12 * pulse).toFixed(2)})`);
+      aura.addColorStop(1, `rgba(${auraRgb}, 0)`);
       ctx.fillStyle = aura;
       ctx.beginPath();
       ctx.ellipse(center.x, center.y, rx * 2.2, ry * 2.6, 0, 0, Math.PI * 2);
@@ -1390,7 +1623,7 @@
     });
   }
 
-  function drawHandcraftedBucket(x, y, full, scale, tiltRad) {
+  function drawHandcraftedBucket(x, y, liquid, scale, tiltRad) {
     ctx.save();
     ctx.translate(x, y);
     if (tiltRad) ctx.rotate(tiltRad);
@@ -1439,8 +1672,9 @@
     ctx.lineTo(8.0, 6.5);
     ctx.stroke();
 
-    // 桶口椭圆水面
-    ctx.fillStyle = full ? "#6ae3eb" : "#563b29";
+    // 桶口椭圆液面
+    const pal = liquid ? (LIQUIDS[liquid] || LIQUIDS.water) : null;
+    ctx.fillStyle = pal ? pal.bucket : "#563b29";
     ctx.strokeStyle = "#4f3422";
     ctx.lineWidth = 1.4;
     ctx.beginPath();
@@ -1448,8 +1682,8 @@
     ctx.fill();
     ctx.stroke();
 
-    if (full) {
-      ctx.fillStyle = "rgba(232, 254, 255, 0.78)";
+    if (pal) {
+      ctx.fillStyle = pal.bucketHi;
       ctx.beginPath();
       ctx.ellipse(-2, -6.2, 4.2, 1.2, 0, 0, Math.PI * 2);
       ctx.fill();
@@ -1464,8 +1698,9 @@
     const p = Math.min(1, anim.elapsed / anim.duration);
     if (p < 0.12 || p > 0.92) return;
 
+    const pal = LIQUIDS[anim.liquid || "water"] || LIQUIDS.water;
     ctx.save();
-    ctx.strokeStyle = "rgba(104, 224, 238, 0.88)";
+    ctx.strokeStyle = pal.stream;
     ctx.lineWidth = 6 * Math.sin(((p - 0.12) / 0.8) * Math.PI);
     ctx.lineCap = "round";
     ctx.beginPath();
@@ -1473,7 +1708,7 @@
     ctx.quadraticCurveTo((bucketX + wellPos.x) * 0.5, Math.min(bucketY, wellPos.y) - 18, wellPos.x, wellPos.y);
     ctx.stroke();
 
-    ctx.strokeStyle = "rgba(236, 254, 255, 0.85)";
+    ctx.strokeStyle = pal.streamHi;
     ctx.lineWidth = 2.2;
     ctx.stroke();
     ctx.restore();
@@ -1488,6 +1723,8 @@
     const baseScale = Math.max(0.76, Math.min(1.18, world.cam.drawH / 860));
     const bucketY = bScreen.y - (20 + b.liftPx) * baseScale;
     const pulse = 0.5 + 0.5 * Math.sin(world.time * 4.2);
+    const activeLiquid = p.pourAnim ? p.pourAnim.liquid : (world.carrying ? world.carryLiquid : null);
+    const pal = LIQUIDS[activeLiquid || "water"] || LIQUIDS.water;
 
     // 独立石板地影与悬浮水灵波纹光环（防与人物发梢/裙摆穿模）
     ctx.save();
@@ -1496,20 +1733,20 @@
     ctx.ellipse(bScreen.x, bScreen.y + 4 * baseScale, 12.5 * baseScale, 4.4 * baseScale, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.strokeStyle = world.carrying
-      ? `rgba(82, 220, 236, ${(0.44 + 0.24 * pulse).toFixed(2)})`
-      : `rgba(116, 214, 232, ${(0.24 + 0.14 * pulse).toFixed(2)})`;
-    ctx.lineWidth = (world.carrying ? 1.8 : 1.3) * baseScale;
+    ctx.strokeStyle = activeLiquid
+      ? `rgba(${pal.particle}, ${(0.48 + 0.24 * pulse).toFixed(2)})`
+      : `rgba(${LIQUIDS.water.particle}, ${(0.24 + 0.14 * pulse).toFixed(2)})`;
+    ctx.lineWidth = (activeLiquid ? 1.8 : 1.3) * baseScale;
     ctx.beginPath();
     ctx.ellipse(bScreen.x, bucketY + 13.5 * baseScale, (11 + pulse * 1.4) * baseScale, 3.6 * baseScale, 0, 0, Math.PI * 2);
     ctx.stroke();
 
-    if (world.carrying) {
+    if (activeLiquid) {
       for (let i = 0; i < 2; i += 1) {
         const ang = world.time * 3.4 + i * Math.PI;
         const sx = bScreen.x + Math.cos(ang) * 14 * baseScale;
         const sy = bucketY + 8 * baseScale + Math.sin(ang) * 4 * baseScale;
-        ctx.fillStyle = "rgba(218, 252, 255, 0.85)";
+        ctx.fillStyle = pal.bucketHi;
         ctx.beginPath();
         ctx.arc(sx, sy, 1.9 * baseScale, 0, Math.PI * 2);
         ctx.fill();
@@ -1517,7 +1754,7 @@
     }
     ctx.restore();
 
-    drawHandcraftedBucket(bScreen.x, bucketY, world.carrying, baseScale * 0.96, b.tilt);
+    drawHandcraftedBucket(bScreen.x, bucketY, activeLiquid, baseScale * 0.96, b.tilt);
     if (p.pourAnim) {
       drawPourStream(bScreen.x, bucketY);
     }
@@ -1709,6 +1946,8 @@
       const alpha = 1 - pt.life / pt.maxLife;
       if (pt.tone === "glow") {
         ctx.fillStyle = `rgba(56, 196, 198, ${(alpha * 0.9).toFixed(2)})`;
+      } else if (pt.tone === "milk") {
+        ctx.fillStyle = `rgba(${LIQUIDS.milk.particle}, ${(alpha * 0.94).toFixed(2)})`;
       } else if (pt.tone === "mist") {
         ctx.fillStyle = `rgba(196, 182, 158, ${(alpha * 0.72).toFixed(2)})`;
       } else {
@@ -1717,6 +1956,11 @@
       ctx.beginPath();
       ctx.arc(pos.x, pos.y, pt.r, 0, Math.PI * 2);
       ctx.fill();
+      if (pt.tone === "milk") {
+        ctx.strokeStyle = `rgba(196, 166, 130, ${(alpha * 0.55).toFixed(2)})`;
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
     });
   }
 
@@ -1856,13 +2100,14 @@
     const cx = w * 0.5;
     const cy = h * 0.46;
     const maxRadius = Math.hypot(w, h) * 0.7;
+    const theme = TUNNEL_THEMES[world.route] || TUNNEL_THEMES.water;
 
-    // 阳光海底石拱秘密暗道（清透海蓝渐变，柔和明亮）
+    // 秘密暗道辐射渐变（清水海蓝 / 牛奶奶白）
     const seaGrad = ctx.createRadialGradient(cx, cy, 12, cx, cy, maxRadius);
-    seaGrad.addColorStop(0, "#f2fdff");
-    seaGrad.addColorStop(0.24, "#8be4ec");
-    seaGrad.addColorStop(0.58, "#2b7fa4");
-    seaGrad.addColorStop(1, "#123d5a");
+    seaGrad.addColorStop(0, theme.stops[0]);
+    seaGrad.addColorStop(0.24, theme.stops[1]);
+    seaGrad.addColorStop(0.58, theme.stops[2]);
+    seaGrad.addColorStop(1, theme.stops[3]);
     ctx.fillStyle = seaGrad;
     ctx.fillRect(0, 0, w, h);
 
@@ -1883,13 +2128,13 @@
     }
     ctx.restore();
 
-    // 透视海底石拱环高速飞掠
+    // 透视石拱环高速飞掠
     const sortedArches = [...world.tunnelArches].sort((a, b) => b.z - a.z);
     sortedArches.forEach((arch) => {
       const perspective = 1 / Math.max(0.09, arch.z * 3.5);
       const rad = Math.min(maxRadius * 1.2, 30 * perspective);
       const alpha = Math.min(0.7, (1 - arch.z) * 0.78);
-      ctx.strokeStyle = `rgba(218, 248, 255, ${(alpha * 0.68).toFixed(2)})`;
+      ctx.strokeStyle = `rgba(${theme.arch}, ${(alpha * 0.68).toFixed(2)})`;
       ctx.lineWidth = Math.max(2, 6.5 * (1 - arch.z));
       ctx.beginPath();
       ctx.ellipse(cx, cy, rad * 1.12, rad * 0.92, 0, 0, Math.PI * 2);
@@ -1903,8 +2148,8 @@
       const bx = cx + Math.cos(b.angle) * radial;
       const by = cy + Math.sin(b.angle) * radial;
       const br = b.r * Math.min(2.2, 0.45 * perspective);
-      ctx.fillStyle = "rgba(244, 254, 255, 0.72)";
-      ctx.strokeStyle = "rgba(116, 214, 232, 0.55)";
+      ctx.fillStyle = theme.bubbleFill;
+      ctx.strokeStyle = theme.bubbleStroke;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.arc(bx, by, br, 0, Math.PI * 2);
@@ -1916,7 +2161,7 @@
     const portalR = 28 + Math.pow(progress, 2.0) * maxRadius * 1.08;
     const portalGrad = ctx.createRadialGradient(cx, cy, 4, cx, cy, portalR);
     portalGrad.addColorStop(0, "rgba(255, 253, 246, 0.96)");
-    portalGrad.addColorStop(0.5, "rgba(176, 244, 242, 0.52)");
+    portalGrad.addColorStop(0.5, theme.portalMid);
     portalGrad.addColorStop(1, "rgba(46, 111, 179, 0)");
     ctx.fillStyle = portalGrad;
     ctx.beginPath();
@@ -1932,7 +2177,7 @@
 
     if (progress > 0.72) {
       const fade = (progress - 0.72) / 0.28;
-      ctx.fillStyle = `rgba(246, 250, 253, ${(fade * 0.95).toFixed(2)})`;
+      ctx.fillStyle = `rgba(${theme.fadeRgb}, ${(fade * 0.95).toFixed(2)})`;
       ctx.fillRect(0, 0, w, h);
     }
   }
@@ -1970,7 +2215,12 @@
     window.addEventListener("resize", resizeStage);
     canvas.addEventListener("pointerdown", handleCanvasPointerDown);
 
-    if (quickLoginBtn) quickLoginBtn.addEventListener("click", openAuthModal);
+    if (quickLoginBtn) {
+      quickLoginBtn.addEventListener("click", () => {
+        portalSound.unlock();
+        openAuthModal();
+      });
+    }
     if (modalCloseBtn) modalCloseBtn.addEventListener("click", closeAuthModal);
     if (authModal) {
       authModal.addEventListener("click", (ev) => {
@@ -1979,6 +2229,7 @@
     }
     if (actionBtn) {
       actionBtn.addEventListener("click", () => {
+        portalSound.unlock();
         const act = actionBtn.dataset.action || "";
         if (act === "open-modal") openAuthModal();
         else if (act === "pour") beginPourSequence();
@@ -1998,6 +2249,7 @@
     if (loginForm) loginForm.addEventListener("submit", handleFormSubmit);
 
     window.addEventListener("keydown", (ev) => {
+      portalSound.unlock();
       if (world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL) {
         if (ev.code === "Space" || ev.code === "Enter" || ev.code === "Escape") {
           ev.preventDefault();

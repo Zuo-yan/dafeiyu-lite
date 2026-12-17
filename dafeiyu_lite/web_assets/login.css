@@ -173,6 +173,12 @@ body {
   transform: scale(1.14);
 }
 
+.water-drop.filled[data-liquid="milk"] {
+  background: linear-gradient(135deg, #fffdf8, #f3cfb0);
+  border-color: #c88d58;
+  box-shadow: 0 0 10px rgba(232, 164, 112, 0.62);
+}
+
 .water-count {
   font-variant-numeric: tabular-nums;
   color: var(--accent);

@@ -106,6 +106,7 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
             "sprite_run.webp": "image/webp",
             "sprite_idle.webp": "image/webp",
             "sprite_float.webp": "image/webp",
+            "portal_whoosh.mp3": "audio/mpeg",
         }
         etags: dict[str, str] = {}
         for name, mime_prefix in expected_assets.items():
@@ -142,6 +143,15 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r_200.status, 200)
         self.assertGreater(len(await r_200.read()), 0)
+
+        mp3_etag = etags["portal_whoosh.mp3"]
+        r_mp3_304 = await self.client.get(
+            f"/_login/assets/portal_whoosh.mp3?v={__version__}",
+            headers={**self._pub_headers(), "If-None-Match": mp3_etag},
+        )
+        self.assertEqual(r_mp3_304.status, 304)
+        self.assertEqual(r_mp3_304.headers.get("ETag"), mp3_etag)
+        self.assertEqual(await r_mp3_304.read(), b"")
 
     async def test_unauthenticated_access_and_path_traversal_blocked(self) -> None:
         for bad_path in (
@@ -226,7 +236,7 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r_ok.status, 200)
         d_ok = await r_ok.json()
-        self.assertEqual(d_ok, {"ok": True, "redirect": "/"})
+        self.assertEqual(d_ok, {"ok": True, "redirect": "/", "route": "water"})
 
         set_cookie_hdr = r_ok.headers.get("Set-Cookie", "")
         self.assertIn(f"{COOKIE}=", set_cookie_hdr)
@@ -271,6 +281,27 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_ok.status, 303)
         self.assertEqual(r_ok.headers.get("Location"), "/")
         self.assertIn(COOKIE, r_ok.cookies)
+
+    async def test_login_route_whitelist(self) -> None:
+        cases = [
+            ("198.51.100.10", "milk", "milk", "/"),
+            ("198.51.100.11", "https://evil.example", "water", "/"),
+            ("198.51.100.12", "../x", "water", "/"),
+        ]
+        for ip_addr, sent_route, expected_route, expected_redirect in cases:
+            self.client.session.cookie_jar.clear()
+            resp = await self.client.post(
+                "/_login",
+                headers=self._pub_headers(ip_addr, json_mode=True),
+                data={"password": TEST_PASSWORD, "route": sent_route},
+            )
+            self.assertEqual(resp.status, 200, msg=sent_route)
+            payload = await resp.json()
+            self.assertEqual(
+                payload,
+                {"ok": True, "redirect": expected_redirect, "route": expected_route},
+                msg=sent_route,
+            )
 
 
 if __name__ == "__main__":

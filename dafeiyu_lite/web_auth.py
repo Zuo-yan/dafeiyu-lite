@@ -29,7 +29,13 @@ LOGIN_ASSET_FILES: dict[str, tuple[str, str, str]] = {
     "sprite_run.webp": ("sprite_run.webp", "image/webp", "public, max-age=86400"),
     "sprite_idle.webp": ("sprite_idle.webp", "image/webp", "public, max-age=86400"),
     "sprite_float.webp": ("sprite_float.webp", "image/webp", "public, max-age=86400"),
+    "portal_whoosh.mp3": ("portal_whoosh.mp3", "audio/mpeg", "public, max-age=86400"),
 }
+LOGIN_ROUTES: dict[str, str] = {
+    "water": "/",
+    "milk": "/",  # 牛奶路线：目的地待定，确定后只需修改这一行
+}
+DEFAULT_LOGIN_ROUTE = "water"
 COOKIE = "__Host-dafeiyu-session"
 SESSION_SECONDS = 12 * 60 * 60
 WINDOW_SECONDS = 300
@@ -260,7 +266,8 @@ class ConsoleAuth:
             raise web.HTTPUnsupportedMediaType()
         if request.content_length is None or request.content_length > 2048:
             raise web.HTTPRequestEntityTooLarge(max_size=2048, actual_size=request.content_length or 0)
-        password = (await request.post()).get("password", "")
+        form = await request.post()
+        password = form.get("password", "")
         if not isinstance(password, str) or not 0 < len(password) <= 256:
             return self._login_error(request, "请输入访问密码。", status=400)
         try:
@@ -280,10 +287,16 @@ class ConsoleAuth:
                 return self._login_error(request, "密码错误。", status=401)
             self.attempts = deque(item for item in self.attempts if item[1] != address)
 
+        raw_route = form.get("route", DEFAULT_LOGIN_ROUTE)
+        route = raw_route if isinstance(raw_route, str) and raw_route in LOGIN_ROUTES else DEFAULT_LOGIN_ROUTE
+        target_redirect = LOGIN_ROUTES[route]
+
         if self._wants_json(request):
-            result: web.StreamResponse = web.json_response({"ok": True, "redirect": "/"})
+            result: web.StreamResponse = web.json_response(
+                {"ok": True, "redirect": target_redirect, "route": route}
+            )
         else:
-            result = web.HTTPSeeOther("/")
+            result = web.HTTPSeeOther(target_redirect)
         self._issue_session_cookie(result, session_key)
         return result
 
