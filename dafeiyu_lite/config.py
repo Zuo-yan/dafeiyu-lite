@@ -34,6 +34,10 @@ PERSISTED_FIELDS = (
     "bot_timezone",
     "user_location_label",
     "user_timezone",
+    "post_review_mode",
+    "post_review_model",
+    "post_review_fallback_model",
+    "post_review_timeout_sec",
 )
 
 
@@ -138,6 +142,14 @@ class AppConfig:
     fallback_model_2: str = field(default_factory=lambda: os.environ.get("DAFEIYU_FALLBACK_MODEL_2", "gemini-4-hydrogen-low"))
     model_cooldown_sec: int = 120
 
+    # 后置记忆复核微调网关配置（off | smart | always）
+    post_review_mode: str = field(default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_MODE", "smart"))
+    post_review_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_MODEL", "claude-sonnet-5-5-low"))
+    post_review_fallback_model: str = field(
+        default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_FALLBACK_MODEL", "gemini-4-hydrogen-low")
+    )
+    post_review_timeout_sec: float = 18.0
+
     # 表情包库筛选与防刷屏频率控制参数
     max_sticker_candidates: int = 12
     sticker_cooldown_turns: int = 3
@@ -192,6 +204,8 @@ class AppConfig:
         # 兼容清理已下线的历史后端配置（如 gemini_cli_acp），安全回退默认主后端
         if self.backend not in ("agy_acp", "codex_app_server"):
             self.backend = "agy_acp"
+        if self.post_review_mode not in ("off", "smart", "always"):
+            self.post_review_mode = "smart"
 
     def save_persisted_settings(self) -> None:
         """将非敏感配置持久化写入 runtime/settings.json。"""

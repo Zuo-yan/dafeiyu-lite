@@ -17,6 +17,7 @@ from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_ke
 from .config import AppConfig
 from .guardrails import QuotaSnapshot, RateLimiter
 from .persona import build_turn_prompt, load_persona_text, load_reply_schema
+from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone
 from .sticker_seed import seed_stickers_from_manifest
 from .stickers import STICKERS
@@ -42,6 +43,7 @@ class TurnMetric:
     ok: bool
     note: str = ""
     memory_op: str = ""
+    review_status: str = ""
 
 
 class RuntimeHub:
@@ -64,8 +66,10 @@ class RuntimeHub:
         self.limiter = RateLimiter(max_per_hour=self.config.max_requests_per_hour)
         self.schema = load_reply_schema(self.config.schema_path)
         self.backend: LLMBackend = self._build_backend(self.config.backend)
+        self.post_reviewer = PostReviewGateway()
         self.agy_model_catalog: dict[str, str] = {}
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
+        self._review_cooldowns: dict[str, tuple[float, str]] = {}
         self.qq_ready: bool = False
         self.last_quota: QuotaSnapshot | None = None
         self.metrics: deque[TurnMetric] = deque(maxlen=30)
@@ -208,6 +212,7 @@ class RuntimeHub:
             self.backend = new_backend
             self.last_quota = snap
             self._model_cooldowns.clear()
+            self._review_cooldowns.clear()
             await old_backend.close()
             return self.get_status_snapshot()
 
@@ -221,6 +226,7 @@ class RuntimeHub:
         async with self.limiter.lock:
             if scope_key:
                 await self.backend.reset_scope(scope_key)
+                await self.backend.reset_scope(f"review:{scope_key}")
             else:
                 await self.backend.close()
                 await self.backend.start()
@@ -337,6 +343,25 @@ class RuntimeHub:
             self.config.user_location_label = val[:80]
         if "user_timezone" in payload:
             self.config.user_timezone = validate_timezone(str(payload.get("user_timezone") or ""))
+        if "post_review_mode" in payload:
+            mode = str(payload.get("post_review_mode") or "").strip().lower()
+            if mode not in VALID_REVIEW_MODES:
+                raise ValueError(f"无效的后置复核模式: {mode}")
+            self.config.post_review_mode = mode
+        for field_name, key in (
+            ("post_review_model", "post_review_model"),
+            ("post_review_fallback_model", "post_review_fallback_model"),
+        ):
+            if key not in payload:
+                continue
+            val = str(payload.get(key) or "").strip()
+            if val and is_excluded_model(val):
+                raise ValueError(f"不能将 Orchestrator 模型 {val} 设为复核模型")
+            if val and self.agy_model_catalog and val not in self.agy_model_catalog:
+                raise ValueError(f"当前账号未提供复核模型 {val}")
+            setattr(self.config, field_name, val)
+        if "post_review_timeout_sec" in payload:
+            self.config.post_review_timeout_sec = max(5.0, min(45.0, float(payload["post_review_timeout_sec"])))
         self.config.save_persisted_settings()
         return self.get_guardrails()
 
@@ -367,6 +392,10 @@ class RuntimeHub:
             "bot_timezone": self.config.bot_timezone,
             "user_location_label": self.config.user_location_label,
             "user_timezone": self.config.user_timezone,
+            "post_review_mode": self.config.post_review_mode,
+            "post_review_model": self.config.post_review_model,
+            "post_review_fallback_model": self.config.post_review_fallback_model,
+            "post_review_timeout_sec": self.config.post_review_timeout_sec,
         }
 
     # ---------- 三级容灾路由与短熔断管理 ----------
@@ -425,11 +454,13 @@ class RuntimeHub:
         if "cooldown_sec" in payload:
             self.config.model_cooldown_sec = max(0, min(600, int(payload["cooldown_sec"])))
         self._model_cooldowns.clear()
+        self._review_cooldowns.clear()
         self.config.save_persisted_settings()
         return self.get_routing_config()
 
     def clear_routing_cooldowns(self) -> dict:
         self._model_cooldowns.clear()
+        self._review_cooldowns.clear()
         return self.get_routing_config()
 
     def _build_candidate_models(self, quota_snap: QuotaSnapshot, *, now: float | None = None) -> tuple[list[str], dict[str, str]]:
@@ -602,7 +633,14 @@ class RuntimeHub:
                     quoted_ref = self.store.lookup_ref(scope_key, ref_msg_id) if ref_msg_id else None
                     recent_turns = self.store.recent_turns(scope_key, limit=self.config.max_turns)
                     search_query = text + (" " + quoted_ref.content if quoted_ref else "")
-                    recalled = self.store.search_memories(scope_key, search_query, limit=self.config.top_k_memories)
+                    pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
+                    pinned_ids = {m.id for m in pinned_memories}
+                    recalled = self.store.search_memories(
+                        scope_key,
+                        search_query,
+                        limit=self.config.top_k_memories,
+                        exclude_ids=pinned_ids,
+                    )
 
                     # 表情包智能三态节奏控制：
                     # 1) 连续 2 轮已发表情包且开启了间隔限制 -> 第 3 轮硬休息（blocked），防连续刷屏
@@ -657,6 +695,7 @@ class RuntimeHub:
                             current_text=text,
                             recent_turns=recent_turns,
                             recalled_memories=recalled,
+                            pinned_memories=pinned_memories,
                             quoted_ref=quoted_ref,
                             quoted_raw_text=ref_raw_text,
                             image_status=image_status,
@@ -705,6 +744,37 @@ class RuntimeHub:
                     _record_failure(err)
                     raise
 
+                # 后置记忆复核微调：用草稿文本反查漏网记忆，按配置决定是否交跨池低思考模型做最小外科修正
+                seen_ids = pinned_ids | {m.id for m in recalled}
+                draft_missed = (
+                    self.store.search_memories_for_draft(scope_key, res.reply, exclude_ids=seen_ids, limit=6)
+                    if res.reply
+                    else []
+                )
+                review_res = await self.post_reviewer.review(
+                    config=self.config,
+                    backend=self.backend,
+                    store=self.store,
+                    quota_snap=snap,
+                    model_catalog=self.agy_model_catalog,
+                    model_cooldowns=self._review_cooldowns,
+                    scope_key=scope_key,
+                    scope_type=scope_type,
+                    sender_label=sender_label,
+                    user_text=text,
+                    draft_reply=res.reply,
+                    spacetime_note=spacetime_note,
+                    pinned_memories=pinned_memories,
+                    recalled_memories=recalled,
+                    draft_missed_memories=draft_missed,
+                    persona_text=persona_text,
+                    recent_turns=recent_turns[-4:],
+                    routed_from=primary_model if routed_reason else "",
+                )
+                final_reply = review_res.final_reply
+                review_badge = review_res.metric_badge()
+                total_latency_ms = round(res.latency_ms + review_res.latency_ms, 1)
+
                 # 解析选中的表情包（冷却轮强制为空；正常轮支持别名精准匹配 + FTS5 语义兜底）
                 chosen_sticker: StickerRecord | None = None
                 chosen_alias = ""
@@ -737,7 +807,7 @@ class RuntimeHub:
                         role="assistant",
                         sender_id="dafeiyu",
                         sender_label="大肥鱼",
-                        content=res.reply or f"[表情包:{chosen_alias}]",
+                        content=final_reply or f"[表情包:{chosen_alias}]",
                         sticker=chosen_alias,
                     )
                     memory_op_label = ""
@@ -760,27 +830,29 @@ class RuntimeHub:
                         scope_key=scope_key,
                         backend=res.backend_name,
                         model=res.model_name,
-                        latency_ms=round(res.latency_ms, 1),
+                        latency_ms=total_latency_ms,
                         sticker=chosen_alias,
                         ok=True,
                         note=metric_note,
                         memory_op=memory_op_label,
+                        review_status=review_badge,
                     )
                 )
                 return {
-                    "reply": res.reply,
+                    "reply": final_reply,
                     "sticker": chosen_alias,
                     "sticker_file": chosen_file,
                     "memory_op": res.memory_op,
                     "memory_saved": memory_saved,
-                    "latency_ms": round(res.latency_ms, 1),
+                    "latency_ms": total_latency_ms,
                     "backend": res.backend_name,
                     "model": res.model_name,
                     "routed_from": primary_model if routed_reason else "",
                     "routed_reason": routed_reason,
                     "usage": res.usage,
-                    "recalled_memories": len(recalled),
+                    "recalled_memories": len(pinned_memories) + len(recalled),
                     "candidate_stickers": len(candidates),
+                    "review": review_res.to_dict(),
                 }
         finally:
             if isinstance(self.backend, AgyAcpBackend):
@@ -812,6 +884,16 @@ class RuntimeHub:
             "model_display": cur_model_display,
             "available_backends": backends,
             "routing": self.get_routing_config(),
+            "post_review": {
+                "mode": self.config.post_review_mode,
+                "model": self.config.post_review_model,
+                "model_label": self._model_display_name(self.config.post_review_model),
+                "model_pool": pool_key_for_model(self.config.post_review_model),
+                "fallback_model": self.config.post_review_fallback_model,
+                "fallback_label": self._model_display_name(self.config.post_review_fallback_model),
+                "fallback_pool": pool_key_for_model(self.config.post_review_fallback_model),
+                "timeout_sec": self.config.post_review_timeout_sec,
+            },
             "spacetime": self.get_spacetime_snapshot(),
             "strict_tos_mode": self.config.strict_tos_mode,
             "quota": quota_dict,
@@ -831,6 +913,7 @@ class RuntimeHub:
                     "ok": m.ok,
                     "note": m.note,
                     "memory_op": m.memory_op,
+                    "review_status": m.review_status,
                 }
                 for m in reversed(self.metrics)
             ],

@@ -62,3 +62,16 @@ class LLMBackend(ABC):
     @abstractmethod
     async def generate(self, req: ReplyRequest) -> ReplyResult:
         """执行单轮推理并返回清洗后的结构化回复。"""
+
+    async def complete_text(
+        self,
+        *,
+        scope_key: str,
+        prompt_text: str,
+        schema: dict | None = None,
+        model_override: str = "",
+        timeout_sec: float | None = None,
+        reset_scope: bool = False,
+    ) -> tuple[str, str, float, dict]:
+        """执行独立轻量文本补全（供后置复核等旁路任务复用常驻后端，默认未实现）。"""
+        raise NotImplementedError(f"{type(self).__name__} 未实现 complete_text")

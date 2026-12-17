@@ -262,3 +262,29 @@ class CodexAppServerBackend(LLMBackend):
                         continue
                     raise
             raise RuntimeError(f"codex app-server 生成失败: {last_err}")
+
+    async def complete_text(
+        self,
+        *,
+        scope_key: str,
+        prompt_text: str,
+        schema: dict | None = None,
+        model_override: str = "",
+        timeout_sec: float | None = None,
+        reset_scope: bool = False,
+    ) -> tuple[str, str, float, dict]:
+        """使用独立 ephemeral thread 执行轻量文本补全，不污染主聊天线程。"""
+        async with self._io_lock:
+            t0 = time.perf_counter()
+            eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else float(self.config.post_review_timeout_sec)
+            await self._ensure_started()
+            tid = await self._get_or_create_thread(scope_key, force_new=reset_scope)
+            input_items: list[dict] = [{"type": "text", "text": prompt_text}]
+            raw_text, usage = await self._run_turn(
+                tid,
+                input_items,
+                schema or {"type": "object"},
+                eff_timeout,
+            )
+            self._thread_turns[scope_key] = self._thread_turns.get(scope_key, 0) + 1
+            return raw_text, f"codex({self.effort})", (time.perf_counter() - t0) * 1000.0, usage

@@ -50,6 +50,7 @@ def build_turn_prompt(
     runtime_context_note: str = "",
     spacetime_note: str = "",
     topic_gap_sec: int = 900,
+    pinned_memories: Iterable[MemoryRecord] = (),
 ) -> PromptBundle:
     """将人设、隔离边界、记忆、短期上下文、引用和图片状态组装为高可读 Prompt。"""
     sections: list[str] = [persona_text]
@@ -75,10 +76,20 @@ def build_turn_prompt(
         scope_line = f"{scope_line}\n{runtime_context_note}"
     sections.append("## 当前会话上下文\n" + scope_line)
 
-    # 2. 召回记忆（带 #id 供 update 纠错定位）
-    if recalled_memories:
+    # 2. 常驻置顶记忆与按需召回记忆（带 #id 供 update 纠错定位，并自动去重）
+    pinned_list = list(pinned_memories)
+    pinned_ids = {m.id for m in pinned_list}
+    if pinned_list:
+        pin_lines = [f"- [#{m.id}] {m.content}" for m in pinned_list]
+        sections.append(
+            "## 核心常驻记忆（高优先级·必须严格遵守，优先于常规常识推断）\n"
+            + "\n".join(pin_lines)
+        )
+
+    dedup_recalled = [m for m in recalled_memories if m.id not in pinned_ids]
+    if dedup_recalled:
         mem_lines = [
-            f"- [#{m.id} | {m.source}] {m.content}" for m in recalled_memories
+            f"- [#{m.id} | {m.source}] {m.content}" for m in dedup_recalled
         ]
         sections.append("## 相关持久化记忆（仅相关时自然参考，勿背清单）\n" + "\n".join(mem_lines))
     else:

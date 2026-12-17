@@ -574,6 +574,10 @@
             </div>
             <div class="row">
               <input id="mem-new-content" class="input" type="text" placeholder="快速新增一条持久化记忆（回车保存）..." style="flex:1;" />
+              <label class="mem-pin-check" title="置顶后将作为核心画像每轮注入主提示词">
+                <input id="mem-new-pinned" type="checkbox" />
+                <span>常驻置顶</span>
+              </label>
               <button id="btn-mem-add" class="btn btn-primary" type="button">新增记忆</button>
             </div>
           </div>
@@ -590,6 +594,7 @@
             </div>
             <div id="mem-source-pills" class="filter-pills mem-source-pills">
               <button class="filter-pill active" data-mem-source="all" type="button">全部 <span id="mem-src-cnt-all" class="tabular">0</span></button>
+              <button class="filter-pill" data-mem-source="pinned" type="button">常驻置顶 <span id="mem-src-cnt-pinned" class="tabular">0</span></button>
               <button class="filter-pill" data-mem-source="learned" type="button">自主学习 <span id="mem-src-cnt-learned" class="tabular">0</span></button>
               <button class="filter-pill" data-mem-source="manual" type="button">手动添加 <span id="mem-src-cnt-manual" class="tabular">0</span></button>
               <button class="filter-pill" data-mem-source="legacy" type="button">历史导入 <span id="mem-src-cnt-legacy" class="tabular">0</span></button>
@@ -722,6 +727,35 @@
             <div class="spacetime-preview-box">
               <div class="field-label" style="margin-bottom:4px;">当前注入给大肥鱼的时空上下文预览</div>
               <div id="gr-spacetime-preview" class="spacetime-preview-text">等待同步…</div>
+            </div>
+          </div>
+
+          <div id="post-review-settings-card" class="guardrail-group review-group">
+            <div class="row-between">
+              <h3>后置通用审校与记忆一致网关（跨池低思考质量提升）</h3>
+              <span class="muted" style="font-size:12px;">独立会话运行，异常或超时自动 Fail-Open 放行原文</span>
+            </div>
+            <div class="spacetime-form-grid">
+              <div>
+                <label class="field-label" for="gr-review-mode">审校触发策略</label>
+                <select id="gr-review-mode" class="select">
+                  <option value="smart">智能通用审校（推荐：跳过极简应声，对实质回复做全量记忆核查与表达提升）</option>
+                  <option value="always">每轮全量审校（包含极短回复，全部经审校网关把关）</option>
+                  <option value="off">关闭后置审校（仅保留置顶核心记忆与时空防线）</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="gr-review-model">审校首选模型（推荐跨池低思考）</label>
+                <select id="gr-review-model" class="select"></select>
+              </div>
+              <div>
+                <label class="field-label" for="gr-review-fallback">额度耗尽/故障兜底模型</label>
+                <select id="gr-review-fallback" class="select"></select>
+              </div>
+              <div>
+                <label class="field-label" for="gr-review-timeout">审校超时上限（秒，5 ~ 45）</label>
+                <input id="gr-review-timeout" class="input tabular" type="number" min="5" max="45" step="1" />
+              </div>
             </div>
           </div>
         </div>

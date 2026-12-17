@@ -92,7 +92,7 @@ def get_spacetime_snapshot(
         f"时空自知：你（大肥鱼）运行在{bot_location}，当地时间 {bot_clock}（{bot_offset_str}）；"
         f"群友/主人都在{user_location}，当前{user_time_label} {user_clock}（{user_offset_str}）。"
         f"两地相差 {diff_str} 小时。群友说的“今天/明天/早上/晚上/几点”一律按{user_time_label}理解，"
-        f"问候、作息和时间相关回答也以{user_time_label}为准；"
+        f"问候和时间相关回答也以{user_time_label}为准，但绝不覆盖长期记忆或核心画像中记录的对方个人习惯与安排；"
         "只有被问到你在哪、你那边几点时才提自己的当地时间，平时不要主动报时报地点。"
     )
     return {

@@ -613,3 +613,63 @@ class AgyAcpBackend(LLMBackend):
                         continue
                     raise
             raise RuntimeError(f"agy acp 生成失败: {last_err}")
+
+    async def complete_text(
+        self,
+        *,
+        scope_key: str,
+        prompt_text: str,
+        schema: dict | None = None,
+        model_override: str = "",
+        timeout_sec: float | None = None,
+        reset_scope: bool = False,
+    ) -> tuple[str, str, float, dict]:
+        """使用独立作用域会话执行轻量文本补全，绝不污染主聊天会话。"""
+        async with self._io_lock:
+            t0 = time.perf_counter()
+            chosen_model = (model_override or self.model_id).strip()
+            eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else float(self.config.post_review_timeout_sec)
+            last_err: Exception | None = None
+            for attempt in range(2):
+                sid: str | None = None
+                try:
+                    await self._ensure_started()
+                    over_review_budget = self._session_tokens.get(scope_key, 0) >= 12000
+                    sid = await self._get_or_create_session(
+                        scope_key,
+                        target_model=chosen_model,
+                        force_new=(reset_scope or over_review_budget or attempt > 0),
+                    )
+                    prompt_blocks: list[dict] = [{"type": "text", "text": prompt_text}]
+                    result, raw_text = await self._rpc_call(
+                        "session/prompt",
+                        {"sessionId": sid, "prompt": prompt_blocks},
+                        timeout=eff_timeout,
+                        expected_session_id=sid,
+                    )
+                    usage = result.get("usage") or {}
+                    if isinstance(usage.get("totalTokens"), int):
+                        self._session_tokens[scope_key] = int(usage["totalTokens"])
+                    return raw_text, chosen_model, (time.perf_counter() - t0) * 1000.0, usage
+                except TimeoutError as err:
+                    self._sessions.pop(scope_key, None)
+                    self._session_models.pop(scope_key, None)
+                    method = err.method if isinstance(err, _RpcTimeoutError) else "session/prompt"
+                    t_sec = err.timeout_sec if isinstance(err, _RpcTimeoutError) else eff_timeout
+                    if method in ("initialize", "session/new", "session/set_model"):
+                        await self._terminate_proc()
+                        if attempt == 0:
+                            last_err = err
+                            continue
+                        raise TimeoutError(f"复核模型 {chosen_model} 在 {method} 阶段超时（>{t_sec:g}s）") from err
+                    if sid:
+                        await self._try_cancel_session(sid)
+                    raise TimeoutError(f"复核模型 {chosen_model} 推理超时（>{eff_timeout:g}s）") from err
+                except Exception as err:
+                    last_err = err
+                    if self._proc is None or self._proc.returncode is not None:
+                        await self._terminate_proc()
+                        if attempt == 0:
+                            continue
+                    raise
+            raise RuntimeError(f"agy acp 轻量补全失败: {last_err}")

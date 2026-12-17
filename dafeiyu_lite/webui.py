@@ -47,6 +47,8 @@ def _memory_to_dict(m: MemoryRecord) -> dict:
         "content": m.content,
         "status": m.status,
         "supersedes_id": m.supersedes_id,
+        "pinned": m.pinned,
+        "trigger_tags": m.trigger_tags,
         "created_at": m.created_at,
         "updated_at": m.updated_at,
     }
@@ -323,22 +325,31 @@ class WebUIServer:
         scope_key = request.query.get("scope", "").strip()
         q = request.query.get("q", "").strip()
         raw_source = request.query.get("source", "").strip()
-        source = raw_source if raw_source in {"learned", "manual", "legacy"} else ""
+        source = raw_source if raw_source in {"learned", "manual", "legacy", "pinned"} else ""
         if not scope_key:
             scopes = self.hub.store.list_scopes()
             scope_key = scopes[0]["scope_key"] if scopes else "group:guowang_fuxian"
         if q:
             items = self.hub.store.search_memories(scope_key, q, limit=50)
-            if source:
+            if source == "pinned":
+                items = [m for m in items if m.pinned]
+            elif source:
                 items = [m for m in items if m.source == source]
         else:
-            items = self.hub.store.list_memories(scope_key, status="active", source=source)
+            items = self.hub.store.list_memories(
+                scope_key,
+                status="active",
+                source="" if source == "pinned" else source,
+                only_pinned=(source == "pinned"),
+            )
         counts = self.hub.store.count_memories_by_source(scope_key, status="active")
+        pinned_count = self.hub.store.count_pinned_memories(scope_key, status="active")
         return web.json_response(
             {
                 "scope_key": scope_key,
                 "items": [_memory_to_dict(m) for m in items],
                 "counts": counts,
+                "pinned_count": pinned_count,
             }
         )
 
@@ -346,19 +357,46 @@ class WebUIServer:
         body = await request.json()
         scope_key = str(body.get("scope_key") or "").strip()
         content = str(body.get("content") or "").strip()
+        pinned = bool(body.get("pinned", False))
+        trigger_tags = str(body.get("trigger_tags") or "").strip()
         if not scope_key or not content:
             return web.json_response({"ok": False, "error": "scope_key 和 content 不能为空"}, status=400)
-        mid = self.hub.store.add_memory(scope_key, content, source="manual", category="webui_note")
+        mid = self.hub.store.add_memory(
+            scope_key,
+            content,
+            source="manual",
+            category="webui_note",
+            pinned=pinned,
+            trigger_tags=trigger_tags,
+        )
         return web.json_response({"ok": True, "id": mid})
 
     async def _handle_update_memory(self, request: web.Request) -> web.Response:
         mid = int(request.match_info["mid"])
         body = await request.json()
         scope_key = str(body.get("scope_key") or "").strip()
+        has_content = "content" in body and str(body.get("content") or "").strip() != ""
+        has_pinned = "pinned" in body
+        has_tags = "trigger_tags" in body
+        if not scope_key or (not has_content and not has_pinned and not has_tags):
+            return web.json_response({"ok": False, "error": "scope_key 和更新字段不能为空"}, status=400)
+
+        pinned_arg = bool(body["pinned"]) if has_pinned else None
+        tags_arg = str(body["trigger_tags"] or "").strip() if has_tags else None
+        if not has_content:
+            rec = self.hub.store.set_memory_pin(scope_key, mid, pinned=pinned_arg, trigger_tags=tags_arg)
+            return web.json_response(
+                {"ok": rec is not None, "id": rec.id if rec else None, "pinned": rec.pinned if rec else False}
+            )
         content = str(body.get("content") or "").strip()
-        if not scope_key or not content:
-            return web.json_response({"ok": False, "error": "scope_key 和 content 不能为空"}, status=400)
-        new_id = self.hub.store.update_memory(scope_key, mid, content, source="manual")
+        new_id = self.hub.store.update_memory(
+            scope_key,
+            mid,
+            content,
+            source="manual",
+            pinned=pinned_arg,
+            trigger_tags=tags_arg,
+        )
         return web.json_response({"ok": new_id is not None, "id": new_id})
 
     async def _handle_delete_memory(self, request: web.Request) -> web.Response:

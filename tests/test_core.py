@@ -1213,6 +1213,400 @@ class CoreTests(unittest.TestCase):
 
             asyncio.run(_run())
 
+    def test_pinned_memories_draft_recall_and_prompt_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LiteStore(Path(tmp) / "pinned.sqlite3")
+            # 1) 置顶记忆支持排序、原地更新与作用域物理隔离
+            m_norm = store.add_memory("group:g1", "普通记录：群友讨论周末聚餐地点", source="learned", now=100.0)
+            m_pin = store.add_memory(
+                "group:g1",
+                "核心约定：群友A对海鲜严重过敏，推荐餐厅时要避开海鲜",
+                source="manual",
+                pinned=True,
+                trigger_tags="聚餐,点菜,美食",
+                now=90.0,
+            )
+            m_priv = store.add_memory("private:owner", "私聊置顶：主机密码提示与私人日程", source="manual", pinned=True, now=200.0)
+            self.assertIsNotNone(m_norm)
+            self.assertIsNotNone(m_pin)
+            self.assertIsNotNone(m_priv)
+
+            listed = store.list_memories("group:g1")
+            self.assertEqual(listed[0].id, m_pin)
+            self.assertTrue(listed[0].pinned)
+            self.assertEqual(listed[0].trigger_tags, "聚餐,点菜,美食")
+            self.assertEqual(store.count_pinned_memories("group:g1"), 1)
+            # count_memories_by_source 保持严格 4 键结构
+            self.assertEqual(store.count_memories_by_source("group:g1"), {"all": 2, "learned": 1, "manual": 1, "legacy": 0})
+
+            # 原地切换置顶与更新内容继承置顶状态
+            pinned_only = store.list_pinned_memories("group:g1")
+            self.assertEqual([m.id for m in pinned_only], [m_pin])
+            self.assertFalse(any(m.id == m_priv for m in pinned_only))
+
+            upd_pin = store.set_memory_pin("group:g1", m_norm, pinned=True, trigger_tags="周末")
+            self.assertIsNotNone(upd_pin)
+            self.assertTrue(upd_pin.pinned)
+            new_id = store.update_memory("group:g1", m_norm, "更新记录：群友周末改去爬山", source="manual")
+            self.assertIsNotNone(new_id)
+            refetched = store.list_pinned_memories("group:g1")
+            self.assertTrue(any(m.id == new_id and m.pinned for m in refetched))
+
+            # 2) 通用草稿反查：不保底、仅凭草稿中出现的新线索/触发词捞出主轮未召回的记忆
+            for idx in range(5):
+                store.add_memory("group:g1", f"近期无关杂记第{idx}条关于游戏更新补丁", source="learned", now=300.0 + idx)
+            m_hidden = store.add_memory(
+                "group:g1",
+                "佐言其实不喝含糖碳酸饮料，只喜欢无糖乌龙茶",
+                source="manual",
+                pinned=False,
+                trigger_tags="口渴,点外卖,买水",
+                now=150.0,
+            )
+            self.assertIsNotNone(m_hidden)
+            # 用户未提“饮料/点外卖”，但草稿回复提到了相关词汇时，草稿反查精准捞出（排除已召回 ID）
+            missed = store.search_memories_for_draft("group:g1", "天气这么热，不如点外卖带瓶可乐解解渴？", exclude_ids={m_pin, new_id})
+            self.assertTrue(any(m.id == m_hidden for m in missed))
+            self.assertFalse(any(m.id == m_priv for m in missed))
+
+            # 3) 核心常驻记忆区块在主 Prompt 中优先出现且自动去重
+            cfg = AppConfig()
+            bundle = build_turn_prompt(
+                persona_text=load_persona_text(cfg.persona_path),
+                schema=load_reply_schema(cfg.schema_path),
+                scope_type="group",
+                scope_name="测试群",
+                sender_label="佐言",
+                is_owner=True,
+                current_text="晚上吃啥",
+                recent_turns=[],
+                recalled_memories=pinned_only,
+                pinned_memories=pinned_only,
+                quoted_ref=None,
+                quoted_raw_text="",
+                image_status="none",
+                available_stickers=(),
+                allow_memory_write=True,
+            )
+            self.assertIn("核心常驻记忆", bundle.prompt_text)
+            self.assertIn("（无命中相关记忆）", bundle.prompt_text)
+            sp_note = build_spacetime_note(
+                bot_location="美国",
+                bot_tz="America/Los_Angeles",
+                user_location="中国",
+                user_tz="Asia/Shanghai",
+            )
+            self.assertIn("绝不覆盖长期记忆", sp_note)
+
+    def test_post_review_gateway_universal_quality_routing_and_fail_open(self) -> None:
+        from dafeiyu_lite.backends.base import LLMBackend
+
+        class _UniversalReviewFakeBackend(LLMBackend):
+            backend_name = "agy_acp"
+
+            def __init__(self, *, quota_snap: QuotaSnapshot, mode: str = "ok") -> None:
+                self.quota_guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=10.0)
+                self.snap = quota_snap
+                self.mode = mode
+                self.model_catalog = {
+                    "gemini-4-neon-low": "Gemini 4 Neon (Low)",
+                    "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
+                    "gemini-4-hydrogen-low": "Gemini 4 Hydrogen (Low)",
+                }
+                self.complete_calls: list[dict] = []
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def check_quota(self, *, force: bool = False) -> tuple[bool, QuotaSnapshot]:
+                return True, self.snap
+
+            async def reset_scope(self, scope_key: str) -> None:
+                return None
+
+            async def generate(self, req: ReplyRequest) -> ReplyResult:
+                if "推荐点啥" in req.prompt_text or "语音" in req.prompt_text:
+                    draft = "作为一个AI助手，很高兴为您提供建议，推荐点一份冰镇可乐和麻辣海鲜锅（微笑）。"
+                else:
+                    draft = "在呢！"
+                return ReplyResult(
+                    reply=draft,
+                    sticker="",
+                    memory_op={"action": "none", "target_id": None, "content": ""},
+                    latency_ms=120.0,
+                    backend_name="agy_acp",
+                    model_name="gemini-4-neon-low",
+                    raw_text="{}",
+                )
+
+            async def complete_text(
+                self,
+                *,
+                scope_key: str,
+                prompt_text: str,
+                schema: dict | None = None,
+                model_override: str = "",
+                timeout_sec: float | None = None,
+                reset_scope: bool = False,
+            ) -> tuple[str, str, float, dict]:
+                self.complete_calls.append(
+                    {
+                        "scope_key": scope_key,
+                        "model": model_override,
+                        "prompt_text": prompt_text,
+                        "timeout_sec": timeout_sec,
+                    }
+                )
+                if self.mode == "timeout":
+                    raise TimeoutError("模拟审校超时")
+                if self.mode == "primary_fail_then_ok" and model_override == "claude-sonnet-5-5-low":
+                    raise RuntimeError("模拟 Claude 瞬时错误")
+                return (
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "reply": "海鲜我记得你不能碰的呀，喝杯无糖乌龙茶配个清淡点的热菜好不好？",
+                            "reason": "消除AI腔并对齐忌口记忆",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model_override,
+                    45.0,
+                    {},
+                )
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                healthy_snap = QuotaSnapshot(
+                    five_hour_remaining_pct=90.0,
+                    weekly_remaining_pct=90.0,
+                    checked_at=0.0,
+                    active_pool="gemini",
+                    pools=(
+                        QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),
+                        QuotaPool("claude", "Claude & GPT 模型池", 85.0, 85.0),
+                    ),
+                )
+                cfg = AppConfig(
+                    runtime_dir=root / "runtime",
+                    db_path=root / "runtime" / "rev.sqlite3",
+                    persona_path=root / "persona.md",
+                    persona_backup_dir=root / "runtime" / "backups",
+                    settings_path=root / "runtime" / "settings.json",
+                    stickers_dir=root / "stickers",
+                    agy_sandbox_dir=root / "runtime" / "agy",
+                    codex_sandbox_dir=root / "runtime" / "codex",
+                    post_review_mode="smart",
+                )
+                shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+
+                # 场景 1：smart 模式跳过 <=10 字极简寒暄，实质对话自动触发并携人设+上文+全量记忆正向微调
+                hub = RuntimeHub(cfg, load_persisted=False)
+                fake = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="ok")
+                hub.backend = fake
+                hub.agy_model_catalog = dict(fake.model_catalog)
+                hub.store.add_memory("group:g1", "群友B海鲜过敏不能吃海鲜", source="manual", pinned=True, now=10.0)
+                hub.store.add_memory("private:owner", "绝密私聊秘密XYZ", source="manual", pinned=True, now=10.0)
+
+                r_short = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="群友B",
+                    is_owner=False,
+                    text="在吗",
+                    allow_memory=False,
+                    persist_turns=True,
+                )
+                self.assertEqual(r_short["reply"], "在呢！")
+                self.assertFalse(r_short["review"]["triggered"])
+                self.assertEqual(len(fake.complete_calls), 0)
+
+                r_sub = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="群友B",
+                    is_owner=False,
+                    text="刚下班好累，今天推荐点啥吃呀",
+                    allow_memory=False,
+                    persist_turns=True,
+                )
+                self.assertEqual(len(fake.complete_calls), 1)
+                call = fake.complete_calls[0]
+                self.assertEqual(call["scope_key"], "review:group:g1")
+                self.assertEqual(call["model"], "claude-sonnet-5-5-low")
+                # 验证审校 Prompt 融入了人设、近期对话与本作用域记忆且严格隔离私聊
+                self.assertIn("大肥鱼", call["prompt_text"])
+                self.assertIn("在吗", call["prompt_text"])
+                self.assertIn("海鲜过敏", call["prompt_text"])
+                self.assertNotIn("绝密私聊秘密XYZ", call["prompt_text"])
+                self.assertTrue(r_sub["review"]["triggered"])
+                self.assertTrue(r_sub["review"]["revised"])
+                self.assertIn("无糖乌龙茶", r_sub["reply"])
+                self.assertTrue(hub.metrics[-1].review_status.startswith("微调(Sonnet)"))
+
+                # 场景 2：Claude 池低于熔断线时跳过 Sonnet，直接走 Gemini 兜底模型
+                claude_low_snap = QuotaSnapshot(
+                    five_hour_remaining_pct=90.0,
+                    weekly_remaining_pct=90.0,
+                    checked_at=0.0,
+                    active_pool="gemini",
+                    pools=(
+                        QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),
+                        QuotaPool("claude", "Claude & GPT 模型池", 2.0, 85.0),
+                    ),
+                )
+                fake2 = _UniversalReviewFakeBackend(quota_snap=claude_low_snap, mode="ok")
+                hub.backend = fake2
+                r_fb = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="群友B",
+                    is_owner=False,
+                    text="今天推荐点啥喝的呢",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(fake2.complete_calls[0]["model"], "gemini-4-hydrogen-low")
+                self.assertTrue(r_fb["review"]["fallback_used"])
+
+                # 场景 3：审校超时 Fail-Open 自动放行原稿，绝不中断正常聊天
+                fake3 = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="timeout")
+                hub.backend = fake3
+                r_to = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="群友B",
+                    is_owner=False,
+                    text="今天推荐点啥呢",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertTrue(r_to["review"]["triggered"])
+                self.assertFalse(r_to["review"]["revised"])
+                self.assertIn("作为一个AI助手", r_to["reply"])
+                self.assertTrue(hub.metrics[-1].review_status.startswith("放行("))
+
+                # 场景 4：always 模式对极短寒暄也审校，off 模式不审校
+                cfg.post_review_mode = "always"
+                fake4 = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="ok")
+                hub.backend = fake4
+                await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="群友B",
+                    is_owner=False,
+                    text="hi",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(len(fake4.complete_calls), 1)
+
+                cfg.post_review_mode = "off"
+                fake5 = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="ok")
+                hub.backend = fake5
+                await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="群友B",
+                    is_owner=False,
+                    text="今天推荐点啥呢",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(len(fake5.complete_calls), 0)
+
+        asyncio.run(_run())
+
+    def test_webui_memory_pin_and_post_review_guardrails_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                runtime_dir=root / "runtime",
+                db_path=root / "runtime" / "api_v0516.sqlite3",
+                persona_path=root / "persona.md",
+                persona_backup_dir=root / "runtime" / "backups",
+                settings_path=root / "runtime" / "settings.json",
+                stickers_dir=root / "stickers",
+                agy_sandbox_dir=root / "runtime" / "agy",
+                codex_sandbox_dir=root / "runtime" / "codex",
+            )
+            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            hub = RuntimeHub(cfg, load_persisted=False)
+
+            async def _run() -> None:
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    # 1) 新增置顶记忆与触发词、筛选 pinned、原地取消置顶
+                    res_add = await client.post(
+                        "/api/memories",
+                        json={
+                            "scope_key": "group:g_pin",
+                            "content": "佐言偏好无糖黑咖啡",
+                            "pinned": True,
+                            "trigger_tags": "提神,咖啡",
+                        },
+                    )
+                    self.assertEqual(res_add.status, 200)
+                    mid = (await res_add.json())["id"]
+
+                    res_pin_list = await client.get("/api/memories?scope=group:g_pin&source=pinned")
+                    self.assertEqual(res_pin_list.status, 200)
+                    d_pin = await res_pin_list.json()
+                    self.assertEqual(d_pin["pinned_count"], 1)
+                    self.assertEqual(d_pin["items"][0]["id"], mid)
+                    self.assertTrue(d_pin["items"][0]["pinned"])
+
+                    res_unpin = await client.patch(
+                        f"/api/memories/{mid}",
+                        json={"scope_key": "group:g_pin", "pinned": False},
+                    )
+                    self.assertEqual(res_unpin.status, 200)
+                    self.assertFalse((await res_unpin.json())["pinned"])
+
+                    # 2) 保存并持久化后置审校网关配置
+                    res_gr = await client.post(
+                        "/api/guardrails",
+                        json={
+                            "post_review_mode": "always",
+                            "post_review_model": "claude-sonnet-5-5-low",
+                            "post_review_fallback_model": "gemini-4-hydrogen-low",
+                            "post_review_timeout_sec": 22,
+                        },
+                    )
+                    self.assertEqual(res_gr.status, 200)
+                    d_gr = (await res_gr.json())["guardrails"]
+                    self.assertEqual(d_gr["post_review_mode"], "always")
+                    self.assertEqual(d_gr["post_review_timeout_sec"], 22.0)
+
+                    cfg_reloaded = AppConfig(settings_path=cfg.settings_path)
+                    cfg_reloaded.load_persisted_settings()
+                    self.assertEqual(cfg_reloaded.post_review_mode, "always")
+                    self.assertEqual(cfg_reloaded.post_review_timeout_sec, 22.0)
+
+            asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

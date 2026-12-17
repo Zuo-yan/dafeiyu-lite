@@ -39,6 +39,8 @@ class MemoryRecord:
     supersedes_id: int | None
     created_at: float
     updated_at: float
+    pinned: bool = False
+    trigger_tags: str = ""
 
 
 @dataclass(slots=True)
@@ -222,6 +224,15 @@ class LiteStore:
                     tokenize = 'unicode61'
                 );
                 """
+            )
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)").fetchall()}
+            if "pinned" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            if "trigger_tags" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN trigger_tags TEXT NOT NULL DEFAULT ''")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_pinned "
+                "ON memories(scope_key, status, pinned DESC, updated_at DESC, id DESC)"
             )
 
     # ---------- 绑定与简单键值状态 ----------
@@ -489,13 +500,17 @@ class LiteStore:
         category: str = "group_note",
         supersedes_id: int | None = None,
         now: float | None = None,
+        pinned: bool = False,
+        trigger_tags: str = "",
     ) -> int | None:
         text = content.strip()
         if not text:
             return None
+        clean_tags = (trigger_tags or "").strip()[:160]
+        pin_flag = int(bool(pinned))
         ts = time.time() if now is None else float(now)
-        toks = _tokenize_zh(text)
-        tok_set = set(toks.split())
+        toks = _tokenize_zh(f"{text} {clean_tags}".strip())
+        tok_set = set(_tokenize_zh(text).split())
         with closing(self._connect()) as db, db:
             dup = db.execute(
                 "SELECT id FROM memories WHERE scope_key = ? AND status = 'active' AND content = ?",
@@ -517,7 +532,7 @@ class LiteStore:
                         text in existing_text or existing_text in text
                     ):
                         return None
-                    other_toks_str = str(row["tokens"] or "") or _tokenize_zh(existing_text)
+                    other_toks_str = _tokenize_zh(existing_text)
                     other_set = set(other_toks_str.split())
                     if not other_set:
                         continue
@@ -527,10 +542,11 @@ class LiteStore:
             cur = db.execute(
                 """
                 INSERT INTO memories (
-                    scope_key, source, category, content, tokens, status, supersedes_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    scope_key, source, category, content, tokens, status, supersedes_id,
+                    pinned, trigger_tags, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 """,
-                (scope_key, source, category, text, toks, supersedes_id, ts, ts),
+                (scope_key, source, category, text, toks, supersedes_id, pin_flag, clean_tags, ts, ts),
             )
             mem_id = int(cur.lastrowid)
             db.execute(
@@ -547,6 +563,8 @@ class LiteStore:
         *,
         source: str = "learned",
         now: float | None = None,
+        pinned: bool | None = None,
+        trigger_tags: str | None = None,
     ) -> int | None:
         """将旧记忆标记为 superseded 并写入更正后的新记忆，绝不跨作用域修改。"""
         text = new_content.strip()
@@ -555,24 +573,31 @@ class LiteStore:
         ts = time.time() if now is None else float(now)
         with closing(self._connect()) as db, db:
             old = db.execute(
-                "SELECT id, category FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
+                "SELECT id, category, pinned, trigger_tags FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
                 (target_id, scope_key),
             ).fetchone()
             if not old:
                 return None
+            next_pin = int(bool(old["pinned"])) if pinned is None else int(bool(pinned))
+            next_tags = (
+                str(old["trigger_tags"] or "")
+                if trigger_tags is None
+                else trigger_tags.strip()[:160]
+            )
             db.execute(
                 "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?",
                 (ts, target_id),
             )
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (target_id,))
-            toks = _tokenize_zh(text)
+            toks = _tokenize_zh(f"{text} {next_tags}".strip())
             cur = db.execute(
                 """
                 INSERT INTO memories (
-                    scope_key, source, category, content, tokens, status, supersedes_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    scope_key, source, category, content, tokens, status, supersedes_id,
+                    pinned, trigger_tags, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 """,
-                (scope_key, source, old["category"], text, toks, target_id, ts, ts),
+                (scope_key, source, old["category"], text, toks, target_id, next_pin, next_tags, ts, ts),
             )
             mem_id = int(cur.lastrowid)
             db.execute(
@@ -580,6 +605,65 @@ class LiteStore:
                 (mem_id, scope_key, toks),
             )
             return mem_id
+
+    def set_memory_pin(
+        self,
+        scope_key: str,
+        memory_id: int,
+        *,
+        pinned: bool | None = None,
+        trigger_tags: str | None = None,
+    ) -> MemoryRecord | None:
+        """原地更新活跃记忆的置顶状态或触发词，不产生 superseded 历史版本。"""
+        with closing(self._connect()) as db, db:
+            row = db.execute(
+                "SELECT * FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
+                (memory_id, scope_key),
+            ).fetchone()
+            if not row:
+                return None
+            next_pin = int(bool(row["pinned"])) if pinned is None else int(bool(pinned))
+            next_tags = (
+                str(row["trigger_tags"] or "")
+                if trigger_tags is None
+                else trigger_tags.strip()[:160]
+            )
+            toks = _tokenize_zh(f"{row['content']} {next_tags}".strip())
+            ts = time.time()
+            db.execute(
+                "UPDATE memories SET pinned = ?, trigger_tags = ?, tokens = ?, updated_at = ? WHERE id = ?",
+                (next_pin, next_tags, toks, ts, memory_id),
+            )
+            db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
+            db.execute(
+                "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
+                (memory_id, scope_key, toks),
+            )
+            updated = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            return self._row_to_memory(updated) if updated else None
+
+    def list_pinned_memories(self, scope_key: str, *, limit: int = 12) -> list[MemoryRecord]:
+        """列出指定作用域的高优先级常驻置顶记忆。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT * FROM memories
+                WHERE scope_key = ? AND status = 'active' AND pinned = 1
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (scope_key, limit),
+            ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def count_pinned_memories(self, scope_key: str, *, status: str = "active") -> int:
+        """统计指定作用域常驻置顶记忆条数。"""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = ? AND pinned = 1",
+                (scope_key, status),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
 
     def apply_memory_op(self, scope_key: str, op: dict) -> int | None:
         action = (op or {}).get("action", "none")
@@ -602,11 +686,20 @@ class LiteStore:
                 inserted += 1
         return inserted
 
-    def search_memories(self, scope_key: str, query_text: str, *, limit: int = 8) -> list[MemoryRecord]:
-        """严格按 scope_key 检索相关性最高的活跃记忆，并保底带上最新 2 条新学记忆。"""
+    def search_memories(
+        self,
+        scope_key: str,
+        query_text: str,
+        *,
+        limit: int = 8,
+        exclude_ids: Iterable[int] = (),
+    ) -> list[MemoryRecord]:
+        """严格按 scope_key 检索相关性最高的活跃记忆，支持去重与最新记忆保底。"""
+        exclude_set = set(exclude_ids)
         terms = _extract_query_terms(query_text)
         picked_ids: list[int] = []
         records_by_id: dict[int, MemoryRecord] = {}
+        fetch_limit = limit + len(exclude_set)
 
         with closing(self._connect()) as db:
             # 1) FTS5 召回（OR 组合 2-gram 与英文词，按 bm25 排序）
@@ -623,12 +716,15 @@ class LiteStore:
                         ORDER BY bm25(memories_fts), m.id DESC
                         LIMIT ?
                         """,
-                        (scope_key, scope_key, fts_query, limit),
+                        (scope_key, scope_key, fts_query, fetch_limit),
                     ).fetchall()
                     for r in fts_rows:
                         rec = self._row_to_memory(r)
+                        if rec.id in exclude_set:
+                            continue
                         records_by_id[rec.id] = rec
-                        picked_ids.append(rec.id)
+                        if rec.id not in picked_ids:
+                            picked_ids.append(rec.id)
                 except sqlite3.OperationalError:
                     pass
 
@@ -638,15 +734,21 @@ class LiteStore:
                 SELECT * FROM memories
                 WHERE scope_key = ? AND status = 'active' AND source IN ('learned', 'manual')
                 ORDER BY updated_at DESC, id DESC
-                LIMIT 3
+                LIMIT ?
                 """,
-                (scope_key,),
+                (scope_key, 3 + len(exclude_set)),
             ).fetchall()
+            added_learned = 0
             for r in learned_rows:
                 rec = self._row_to_memory(r)
+                if rec.id in exclude_set:
+                    continue
                 records_by_id[rec.id] = rec
                 if rec.id not in picked_ids:
                     picked_ids.append(rec.id)
+                added_learned += 1
+                if added_learned >= 3:
+                    break
 
             # 3) 若仍不足 limit，按最近更新补足最多 min(3, limit) 条（避免空记忆时冷场，同时控制数量）
             if len(picked_ids) < min(3, limit):
@@ -657,30 +759,79 @@ class LiteStore:
                     ORDER BY id DESC
                     LIMIT ?
                     """,
-                    (scope_key, min(3, limit)),
+                    (scope_key, min(3, limit) + len(exclude_set)),
                 ).fetchall()
                 for r in recent_rows:
                     rec = self._row_to_memory(r)
+                    if rec.id in exclude_set:
+                        continue
                     records_by_id[rec.id] = rec
                     if rec.id not in picked_ids:
                         picked_ids.append(rec.id)
 
         return [records_by_id[mid] for mid in picked_ids[:limit]]
 
-    def list_memories(self, scope_key: str, *, status: str = "active", source: str = "") -> list[MemoryRecord]:
-        """按最近更新倒序列出指定作用域的记忆，支持按来源筛选。"""
-        clean_source = source.strip()
+    def search_memories_for_draft(
+        self,
+        scope_key: str,
+        draft_text: str,
+        *,
+        exclude_ids: Iterable[int] = (),
+        limit: int = 6,
+    ) -> list[MemoryRecord]:
+        """仅基于草稿文本做严格 FTS5 匹配（不保底补位），用于精准探测主轮漏召回记忆。"""
+        terms = _extract_query_terms(draft_text)
+        if not terms:
+            return []
+        exclude_set = set(exclude_ids)
+        fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
+        results: list[MemoryRecord] = []
         with closing(self._connect()) as db:
-            if clean_source:
-                rows = db.execute(
-                    "SELECT * FROM memories WHERE scope_key = ? AND status = ? AND source = ? ORDER BY updated_at DESC, id DESC",
-                    (scope_key, status, clean_source),
+            try:
+                fts_rows = db.execute(
+                    """
+                    SELECT m.*
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.memory_id
+                    WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                      AND memories_fts MATCH ?
+                    ORDER BY bm25(memories_fts), m.pinned DESC, m.id DESC
+                    LIMIT ?
+                    """,
+                    (scope_key, scope_key, fts_query, limit + len(exclude_set)),
                 ).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT * FROM memories WHERE scope_key = ? AND status = ? ORDER BY updated_at DESC, id DESC",
-                    (scope_key, status),
-                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            for r in fts_rows:
+                rec = self._row_to_memory(r)
+                if rec.id in exclude_set:
+                    continue
+                results.append(rec)
+                if len(results) >= limit:
+                    break
+        return results
+
+    def list_memories(
+        self,
+        scope_key: str,
+        *,
+        status: str = "active",
+        source: str = "",
+        only_pinned: bool = False,
+    ) -> list[MemoryRecord]:
+        """按置顶优先、最近更新倒序列出指定作用域的记忆，支持按来源或置顶筛选。"""
+        clean_source = source.strip()
+        pin_only = only_pinned or clean_source == "pinned"
+        sql = "SELECT * FROM memories WHERE scope_key = ? AND status = ?"
+        params: list[object] = [scope_key, status]
+        if pin_only:
+            sql += " AND pinned = 1"
+        elif clean_source:
+            sql += " AND source = ?"
+            params.append(clean_source)
+        sql += " ORDER BY pinned DESC, updated_at DESC, id DESC"
+        with closing(self._connect()) as db:
+            rows = db.execute(sql, params).fetchall()
         return [self._row_to_memory(r) for r in rows]
 
     def count_memories_by_source(self, scope_key: str, *, status: str = "active") -> dict[str, int]:
@@ -1027,6 +1178,7 @@ class LiteStore:
 
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> MemoryRecord:
+        keys = row.keys()
         return MemoryRecord(
             id=int(row["id"]),
             scope_key=row["scope_key"],
@@ -1037,4 +1189,6 @@ class LiteStore:
             supersedes_id=row["supersedes_id"],
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
+            pinned=bool(row["pinned"]) if "pinned" in keys else False,
+            trigger_tags=str(row["trigger_tags"] or "") if "trigger_tags" in keys else "",
         )

@@ -872,11 +872,14 @@ function renderMetrics(list) {
   tbody.innerHTML = list.map((m) => {
     const isRouted = m.ok && m.note && m.note.startsWith('已路由');
     const memTag = m.memory_op ? `<span class="badge learned">${esc(m.memory_op)}</span>` : '';
-    let statusHtml = `<div class="row" style="gap:6px;"><span class="badge ok">成功</span>${memTag}</div>`;
+    const revStr = m.review_status || '';
+    const revCls = revStr.startsWith('微调') ? 'warn' : revStr.startsWith('放行') ? 'danger' : 'gemini';
+    const revTag = revStr ? `<span class="badge ${revCls}" title="后置通用审校：${esc(revStr)}">${esc(revStr)}</span>` : '';
+    let statusHtml = `<div class="row" style="gap:6px;"><span class="badge ok">成功</span>${revTag}${memTag}</div>`;
     if (isRouted) {
       statusHtml = `
         <div class="metric-status-cell">
-          <div class="row" style="gap:6px;"><span class="badge warn" title="${esc(m.note)}">成功 · 已路由</span>${memTag}</div>
+          <div class="row" style="gap:6px;"><span class="badge warn" title="${esc(m.note)}">成功 · 已路由</span>${revTag}${memTag}</div>
           <div class="metric-note" title="${esc(m.note)}">${esc(m.note)}</div>
         </div>
       `;
@@ -1264,9 +1267,10 @@ async function loadScopeData() {
   await Promise.all([loadMemories(), loadTurns()]);
 }
 
-function updateMemorySourceCounts(counts) {
+function updateMemorySourceCounts(counts, pinnedCount) {
   if (!counts) return;
   $('mem-src-cnt-all').textContent = counts.all ?? 0;
+  if ($('mem-src-cnt-pinned')) $('mem-src-cnt-pinned').textContent = pinnedCount ?? 0;
   $('mem-src-cnt-learned').textContent = counts.learned ?? 0;
   $('mem-src-cnt-manual').textContent = counts.manual ?? 0;
   $('mem-src-cnt-legacy').textContent = counts.legacy ?? 0;
@@ -1282,7 +1286,7 @@ async function loadMemories() {
     if (state.selectedScope !== scope || q !== $('mem-search').value.trim() || src !== state.memorySource) return;
     const items = d.items || [];
     $('mem-count-badge').textContent = items.length;
-    updateMemorySourceCounts(d.counts);
+    updateMemorySourceCounts(d.counts, d.pinned_count);
     const box = $('memory-list');
     if (!items.length) {
       box.innerHTML = '<div class="empty-state">当前筛选条件下暂无记忆条目</div>';
@@ -1294,21 +1298,27 @@ async function loadMemories() {
       const tsSec = m.updated_at || m.created_at || 0;
       const isFresh = tsSec > 0 && (nowSec - tsSec) < 86400;
       const timeStr = formatEpoch(tsSec);
+      const isPinned = !!m.pinned;
+      const tags = (m.trigger_tags || '').trim();
+      const clsList = ['mem-item', isPinned ? 'pinned-item' : '', isFresh ? 'fresh-item' : ''].filter(Boolean).join(' ');
       return `
-        <div class="mem-item ${isFresh ? 'fresh-item' : ''}" data-mid="${m.id}">
+        <div class="${clsList}" data-mid="${m.id}" data-pinned="${isPinned ? '1' : '0'}" data-tags="${esc(tags)}">
           <div class="row-between">
             <div class="row" style="gap:6px;">
               <span class="badge gemini tabular">#${m.id}</span>
+              ${isPinned ? '<span class="badge pinned">常驻置顶</span>' : ''}
               <span class="badge ${meta.cls}">${esc(meta.label)}</span>
               ${isFresh ? '<span class="badge fresh">新学</span>' : ''}
               ${timeStr ? `<span class="muted mem-time tabular">${esc(timeStr)}</span>` : ''}
             </div>
             <div class="row" style="gap:6px;">
+              <button type="button" class="btn btn-secondary btn-sm" data-mem-action="pin" data-mid="${m.id}">${isPinned ? '取消置顶' : '置顶'}</button>
               <button type="button" class="btn btn-secondary btn-sm" data-mem-action="edit" data-mid="${m.id}">编辑</button>
               <button type="button" class="btn btn-danger btn-sm" data-mem-action="delete" data-mid="${m.id}">归档</button>
             </div>
           </div>
           <div class="mem-text" data-mem-content="${m.id}">${esc(m.content)}</div>
+          ${tags ? `<div class="mem-tags">触发词：${esc(tags)}</div>` : ''}
         </div>
       `;
     }).join('');
@@ -1319,12 +1329,15 @@ async function loadMemories() {
 
 function startInlineMemoryEdit(mid) {
   const contentEl = document.querySelector(`[data-mem-content="${mid}"]`);
+  const card = contentEl?.closest('.mem-item');
   if (!contentEl || contentEl.dataset.editing === '1') return;
   const oldText = contentEl.textContent;
+  const oldTags = card?.dataset.tags || '';
   contentEl.dataset.editing = '1';
   contentEl.innerHTML = `
     <div style="display:flex; flex-direction:column; gap:8px;">
       <input class="input" id="mem-edit-input-${mid}" type="text" value="${esc(oldText)}" />
+      <input class="input" id="mem-edit-tags-${mid}" type="text" placeholder="可选触发词（选填，逗号分隔，提高特定关键词召回率）" value="${esc(oldTags)}" />
       <div class="row" style="justify-content:flex-end;">
         <button type="button" class="btn btn-secondary btn-sm" data-mem-inline="cancel" data-mid="${mid}">取消</button>
         <button type="button" class="btn btn-primary btn-sm" data-mem-inline="save" data-mid="${mid}">保存更新</button>
@@ -1345,17 +1358,24 @@ function startInlineMemoryEdit(mid) {
 
 async function saveInlineMemoryEdit(mid, oldText) {
   const inp = $(`mem-edit-input-${mid}`);
+  const tagsInp = $(`mem-edit-tags-${mid}`);
   if (!inp) return;
   const next = inp.value.trim();
-  if (!next || next === oldText) {
+  const nextTags = tagsInp ? tagsInp.value.trim() : undefined;
+  const card = inp.closest('.mem-item');
+  const oldTags = card?.dataset.tags || '';
+  if (!next || (next === oldText && nextTags === oldTags)) {
     loadMemories();
     return;
   }
   try {
+    const payload = { scope_key: state.selectedScope };
+    if (next !== oldText) payload.content = next;
+    if (nextTags !== undefined) payload.trigger_tags = nextTags;
     await api(`/api/memories/${mid}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope_key: state.selectedScope, content: next }),
+      body: JSON.stringify(payload),
     });
     showToast('记忆已更新并保留历史版本', 'ok');
     await loadMemories();
@@ -1365,17 +1385,40 @@ async function saveInlineMemoryEdit(mid, oldText) {
   }
 }
 
+async function toggleMemoryPin(mid) {
+  const card = document.querySelector(`.mem-item[data-mid="${mid}"]`);
+  const nextPinned = card?.dataset.pinned !== '1';
+  try {
+    await api(`/api/memories/${mid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope_key: state.selectedScope, pinned: nextPinned }),
+    });
+    showToast(nextPinned ? `记忆 #${mid} 已设为常驻置顶` : `已取消记忆 #${mid} 置顶`, 'ok');
+    await loadMemories();
+    petReact('memory_saved', { targetEl: $('memory-list') });
+  } catch (e) {
+    showToast(`置顶操作失败：${e.message}`, 'err');
+  }
+}
+
 async function addMemory() {
   const inp = $('mem-new-content');
+  const pinBox = $('mem-new-pinned');
   const content = inp.value.trim();
   if (!content || !state.selectedScope) return;
   try {
     await api('/api/memories', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope_key: state.selectedScope, content }),
+      body: JSON.stringify({
+        scope_key: state.selectedScope,
+        content,
+        pinned: !!pinBox?.checked,
+      }),
     });
     inp.value = '';
+    if (pinBox) pinBox.checked = false;
     showToast('已添加持久化记忆', 'ok');
     await loadMemories();
     await refreshAll({ silent: true });
@@ -1476,6 +1519,21 @@ function renderTosBanner(enabled) {
   }
 }
 
+function fillReviewModelOptions(selectEl, selectedVal) {
+  if (!selectEl) return;
+  const agyInfo = state.status?.available_backends?.agy_acp || {};
+  const models = (agyInfo.models || []).filter((mid) => {
+    const lbl = agyInfo.model_labels?.[mid] || mid;
+    return !mid.toLowerCase().includes('orchestrator') && !lbl.toLowerCase().includes('orchestrator');
+  });
+  const list = [...models];
+  if (selectedVal && !list.includes(selectedVal)) list.unshift(selectedVal);
+  selectEl.innerHTML = list
+    .map((mid) => `<option value="${esc(mid)}">${esc(agyInfo.model_labels?.[mid] || mid)}</option>`)
+    .join('');
+  if (selectedVal) selectEl.value = selectedVal;
+}
+
 async function loadGuardrails() {
   try {
     const g = await api('/api/guardrails');
@@ -1495,6 +1553,10 @@ async function loadGuardrails() {
     $('gr-bot-tz').value = g.bot_timezone || 'America/Los_Angeles';
     $('gr-user-loc').value = g.user_location_label || '';
     $('gr-user-tz').value = g.user_timezone || 'Asia/Shanghai';
+    if ($('gr-review-mode')) $('gr-review-mode').value = g.post_review_mode || 'smart';
+    fillReviewModelOptions($('gr-review-model'), g.post_review_model || 'claude-sonnet-5-5-low');
+    fillReviewModelOptions($('gr-review-fallback'), g.post_review_fallback_model || 'gemini-4-hydrogen-low');
+    if ($('gr-review-timeout')) $('gr-review-timeout').value = g.post_review_timeout_sec ?? 18;
     if (state.status?.spacetime?.note) {
       $('gr-spacetime-preview').textContent = state.status.spacetime.note;
     }
@@ -1523,9 +1585,13 @@ async function saveGuardrails() {
         bot_timezone: $('gr-bot-tz').value.trim(),
         user_location_label: $('gr-user-loc').value.trim(),
         user_timezone: $('gr-user-tz').value.trim(),
+        post_review_mode: $('gr-review-mode')?.value || 'smart',
+        post_review_model: $('gr-review-model')?.value || '',
+        post_review_fallback_model: $('gr-review-fallback')?.value || '',
+        post_review_timeout_sec: Number($('gr-review-timeout')?.value || 18),
       }),
     });
-    showToast('护栏与时空配置已保存并生效', 'ok');
+    showToast('护栏与审校配置已保存并生效', 'ok');
     await refreshAll({ silent: true });
     await loadGuardrails();
     petReact('guardrail_saved', { targetEl: $('btn-save-guardrails') });
@@ -1615,10 +1681,14 @@ async function sendSandbox() {
         ? ` · 记忆:${res.memory_op.action}`
         : '';
     const routeNote = res.routed_from ? ` · 容灾自 ${res.routed_from}` : '';
+    const rev = res.review;
+    const revNote = rev && rev.triggered
+      ? ` · 审校(${rev.model_used || '放行'}: ${rev.revised ? `已优化-${rev.issue_reason}` : (rev.error ? `放行-${rev.error}` : '无瑕疵放行')})`
+      : '';
     thinking.innerHTML = `
       <div>${esc(res.reply || (res.sticker ? `[发送了表情包：${res.sticker}]` : '（空回复）'))}</div>
       ${stkHtml}
-      <div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(memNote)}</div>
+      <div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(revNote)}${esc(memNote)}</div>
     `;
     box.scrollTop = box.scrollHeight;
     await refreshAll({ silent: true });
@@ -1780,6 +1850,7 @@ function bindEvents() {
     const act = e.target.closest('[data-mem-action]');
     if (act) {
       const mid = Number(act.dataset.mid);
+      if (act.dataset.memAction === 'pin') toggleMemoryPin(mid);
       if (act.dataset.memAction === 'edit') startInlineMemoryEdit(mid);
       if (act.dataset.memAction === 'delete') archiveMemory(mid);
       return;
