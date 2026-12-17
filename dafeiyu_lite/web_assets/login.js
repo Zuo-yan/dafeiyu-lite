@@ -117,44 +117,92 @@
     float: { frames: 12, frameW: 176, frameH: 216, fps: 9.5, nativeFacing: -1 },
   };
 
+  const ASSET_URLS = {
+    bg: "/_login/assets/login_bg_courtyard.webp",
+    front: "/_login/assets/mascot_front.png",
+    back: "/_login/assets/mascot_back.png",
+    side: "/_login/assets/mascot_side.png",
+    spriteRun: "/_login/assets/sprite_run.webp",
+    spriteIdle: "/_login/assets/sprite_idle.webp",
+    spriteFloat: "/_login/assets/sprite_float.webp",
+  };
+
   const assets = {
-    bg: { img: new Image(), ready: false },
-    front: { img: new Image(), ready: false },
-    back: { img: new Image(), ready: false },
-    side: { img: new Image(), ready: false },
-    spriteRun: { img: new Image(), ready: false },
-    spriteIdle: { img: new Image(), ready: false },
-    spriteFloat: { img: new Image(), ready: false },
+    bg: { img: new Image(), ready: false, loading: false, failed: false },
+    front: { img: new Image(), ready: false, loading: false, failed: false },
+    back: { img: new Image(), ready: false, loading: false, failed: false },
+    side: { img: new Image(), ready: false, loading: false, failed: false },
+    spriteRun: { img: new Image(), ready: false, loading: false, failed: false },
+    spriteIdle: { img: new Image(), ready: false, loading: false, failed: false },
+    spriteFloat: { img: new Image(), ready: false, loading: false, failed: false },
   };
 
   function getAssetVersionQuery() {
+    const v = shell && shell.dataset ? (shell.dataset.assetVersion || "").trim() : "";
+    if (v) return `?v=${encodeURIComponent(v)}`;
     const scriptEl = document.querySelector('script[src*="/_login/assets/login.js"]');
     const src = scriptEl ? scriptEl.getAttribute("src") || "" : "";
     const qIdx = src.indexOf("?");
     return qIdx >= 0 ? src.slice(qIdx) : "";
   }
 
+  const assetVersionQuery = getAssetVersionQuery();
+  let p1Scheduled = false;
+
+  function scheduleP1BackAsset() {
+    if (p1Scheduled) return;
+    p1Scheduled = true;
+    const run = () => loadAsset("back");
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(run, { timeout: 600 });
+    } else {
+      window.setTimeout(run, 120);
+    }
+  }
+
+  function preloadTunnelAsset() {
+    loadAsset("spriteFloat");
+  }
+
+  function loadAsset(key) {
+    const entry = assets[key];
+    const url = ASSET_URLS[key];
+    if (!entry || !url || entry.ready || entry.loading) return;
+    entry.loading = true;
+    entry.failed = false;
+
+    entry.img.addEventListener("load", () => {
+      entry.ready = true;
+      entry.loading = false;
+      if (key === "bg") {
+        world.bgFade = prefersReducedMotion() ? 1 : 0;
+        shell.dataset.bgReady = "true";
+      }
+      if ((key === "bg" || key === "spriteIdle") && assets.bg.ready && assets.spriteIdle.ready) {
+        scheduleP1BackAsset();
+      }
+    }, { once: true });
+
+    entry.img.addEventListener("error", () => {
+      entry.ready = false;
+      entry.loading = false;
+      entry.failed = true;
+      if (key === "spriteIdle" || key === "spriteRun") {
+        loadAsset("front");
+        loadAsset("side");
+        loadAsset("back");
+      }
+    }, { once: true });
+
+    entry.img.src = url + assetVersionQuery;
+  }
+
   function preloadAssets() {
-    const vQuery = getAssetVersionQuery();
-    const map = {
-      bg: "/_login/assets/login_bg_courtyard.webp",
-      front: "/_login/assets/mascot_front.png",
-      back: "/_login/assets/mascot_back.png",
-      side: "/_login/assets/mascot_side.png",
-      spriteRun: "/_login/assets/sprite_run.webp",
-      spriteIdle: "/_login/assets/sprite_idle.webp",
-      spriteFloat: "/_login/assets/sprite_float.webp",
-    };
-    Object.keys(map).forEach((key) => {
-      const entry = assets[key];
-      entry.img.addEventListener("load", () => {
-        entry.ready = true;
-      });
-      entry.img.addEventListener("error", () => {
-        entry.ready = false;
-      });
-      entry.img.src = map[key] + vQuery;
-    });
+    // P0：首屏仅立即请求背景图、待机精灵表与跑步精灵表（3 张）
+    loadAsset("bg");
+    loadAsset("spriteIdle");
+    loadAsset("spriteRun");
+    window.setTimeout(scheduleP1BackAsset, 1200);
   }
 
   const world = {
@@ -168,12 +216,21 @@
     submitting: false,
     redirectUrl: "/",
     redirected: false,
+    bgFade: 0,
     cam: {
       drawW: 1600,
       drawH: 900,
       offsetX: 0,
       offsetY: 0,
       initialized: false,
+    },
+    bucket: {
+      nx: 0.500 - 0.040,
+      ny: 0.785 + 0.010,
+      vx: 0,
+      vy: 0,
+      tilt: 0,
+      liftPx: 4,
     },
     player: {
       nx: 0.500,
@@ -417,6 +474,7 @@
 
   function openAuthModal() {
     if (world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL) return;
+    preloadTunnelAsset();
     const sub = document.querySelector(".auth-sub");
     if (sub) {
       sub.textContent = world.waterCount >= MAX_WATER
@@ -557,15 +615,23 @@
     }
     if (world.player.pourAnim) return;
 
-    // 启动 0.48s 倒水倾泻演出
-    world.player.pourAnim = {
+    const p = world.player;
+    const fromBelow = p.ny > SCENE.well.colNy;
+    const wellDir = Math.abs(SCENE.well.nx - p.nx) < 0.01 ? p.facing : (SCENE.well.nx >= p.nx ? 1 : -1);
+    p.facing = wellDir;
+    if (fromBelow) loadAsset("back");
+
+    // 启动 0.48s 倒水倾泻演出（南侧背对镜头向井倒水，北/上侧面向井口与镜头倒水）
+    p.pourAnim = {
       elapsed: 0,
       duration: 0.48,
-      fromNx: world.player.nx,
-      fromNy: world.player.ny,
+      fromNx: p.nx,
+      fromNy: p.ny,
+      fromBelow,
+      wellDir,
       completed: false,
     };
-    world.player.squish = 0.85;
+    p.squish = 0.85;
   }
 
   function completePourSequence() {
@@ -576,9 +642,11 @@
     spawnRippleWorld(SCENE.well.nx, SCENE.well.ny, 0.095, true);
 
     if (world.waterCount === 1) {
+      preloadTunnelAsset();
       say(LINES.pourOne, 3.8);
       syncDomState();
     } else {
+      preloadTunnelAsset();
       say(LINES.pourTwo, 4.2);
       syncDomState();
       window.setTimeout(() => {
@@ -736,6 +804,7 @@
       finishRedirect();
       return;
     }
+    preloadTunnelAsset();
     world.cutsceneElapsed = 0;
     world.jumpStartNx = world.player.nx;
     world.jumpStartNy = world.player.ny;
@@ -851,7 +920,12 @@
       p.velY = 0;
       p.speedRatio = 0;
       p.moving = false;
-      p.pose = "back";
+      p.pose = p.pourAnim.fromBelow ? "back" : "front";
+      if (!p.pourAnim.fromBelow) {
+        p.animFrame = (p.animFrame + dt * SPRITE_META.idle.fps) % SPRITE_META.idle.frames;
+        const flipBlend = 1 - Math.exp(-22 * dt);
+        p.flipScaleX += (p.facing - p.flipScaleX) * flipBlend;
+      }
       if (!p.pourAnim.completed && p.pourAnim.elapsed >= p.pourAnim.duration * 0.7) {
         p.pourAnim.completed = true;
         completePourSequence();
@@ -875,14 +949,15 @@
     let desiredVx = 0;
     let desiredVy = 0;
     let activeMove = false;
+    const moveSpeed = world.carrying ? MOVE_SPEED * 0.92 : MOVE_SPEED;
 
     if (inputX !== 0 || inputY !== 0) {
       p.targetNx = null;
       p.targetNy = null;
       p.pendingAction = null;
       const len = Math.hypot(inputX, inputY);
-      desiredVx = (inputX / len) * MOVE_SPEED;
-      desiredVy = (inputY / len) * MOVE_SPEED;
+      desiredVx = (inputX / len) * moveSpeed;
+      desiredVy = (inputY / len) * moveSpeed;
       activeMove = true;
     } else if (p.targetNx !== null && p.targetNy !== null) {
       const dx = p.targetNx - p.nx;
@@ -927,7 +1002,7 @@
         const ux = dx / dist;
         const uy = dy / dist;
         const approachScale = Math.min(1, dist / 0.045);
-        const targetSpeed = MOVE_SPEED * (0.45 + 0.7 * approachScale);
+        const targetSpeed = moveSpeed * (0.45 + 0.7 * approachScale);
         desiredVx = ux * targetSpeed;
         desiredVy = uy * targetSpeed;
         activeMove = true;
@@ -1001,8 +1076,8 @@
       if (p.dripTimer >= 0.38) {
         p.dripTimer = 0;
         world.particles.push({
-          nx: p.nx + p.facing * 0.015,
-          ny: p.ny - 0.012,
+          nx: world.bucket.nx + (Math.random() - 0.5) * 0.008,
+          ny: world.bucket.ny - 0.014,
           vx: (Math.random() - 0.5) * 0.012,
           vy: 0.018,
           gravity: 0.16,
@@ -1015,6 +1090,57 @@
     }
 
     updateActionHintAndButton();
+  }
+
+  function updateBucket(dt) {
+    const p = world.player;
+    const b = world.bucket;
+    let tx;
+    let ty;
+    let targetLift;
+
+    if (p.pourAnim) {
+      if (p.pourAnim.fromBelow) {
+        tx = SCENE.well.nx - p.pourAnim.wellDir * 0.050;
+        ty = SCENE.well.ny + 0.042;
+        targetLift = 18;
+      } else {
+        const sideSign = p.nx >= SCENE.well.nx ? 1 : -1;
+        tx = SCENE.well.nx + sideSign * 0.036;
+        ty = SCENE.well.ny + 0.016;
+        targetLift = 14;
+      }
+    } else if (p.moving) {
+      tx = p.nx - p.facing * 0.042;
+      ty = p.ny + 0.010;
+      targetLift = 6 + Math.sin(p.walkPhase) * 2.5;
+    } else {
+      tx = p.nx + p.facing * 0.040;
+      ty = p.ny + 0.010;
+      targetLift = 4 + Math.sin(world.time * 3.1) * 3.2;
+    }
+
+    tx = Math.max(0.04, Math.min(0.96, tx));
+    ty = Math.max(0.42, Math.min(0.90, ty));
+
+    const stiffness = p.pourAnim ? 92 : (world.carrying ? 34 : 48);
+    const damping = p.pourAnim ? 14 : (world.carrying ? 8.2 : 9.6);
+    const ax = (tx - b.nx) * stiffness - b.vx * damping;
+    const ay = (ty - b.ny) * stiffness - b.vy * damping;
+    b.vx += ax * dt;
+    b.vy += ay * dt;
+    b.nx += b.vx * dt;
+    b.ny += b.vy * dt;
+    b.liftPx += (targetLift - b.liftPx) * (1 - Math.exp(-12 * dt));
+
+    let targetTilt;
+    if (p.pourAnim) {
+      const pourSign = SCENE.well.nx >= b.nx ? 1 : -1;
+      targetTilt = pourSign * 0.92 * Math.sin((p.pourAnim.elapsed / p.pourAnim.duration) * Math.PI);
+    } else {
+      targetTilt = Math.max(-0.32, Math.min(0.32, -b.vx * 1.45));
+    }
+    b.tilt += (targetTilt - b.tilt) * (1 - Math.exp(-14 * dt));
   }
 
   function updateParticles(dt) {
@@ -1079,12 +1205,16 @@
 
   function step(dt) {
     world.time += dt;
+    if (assets.bg.ready && world.bgFade < 1) {
+      world.bgFade = Math.min(1, world.bgFade + dt / 0.28);
+    }
     if (world.bubble.timer > 0) world.bubble.timer = Math.max(0, world.bubble.timer - dt);
     if (world.player.squish > 0) world.player.squish = Math.max(0, world.player.squish - dt * 3.2);
     if (world.player.dizzyTimer > 0) world.player.dizzyTimer = Math.max(0, world.player.dizzyTimer - dt);
 
     if (world.state === STATES.PLAYING) {
       updatePlaying(dt);
+      updateBucket(dt);
     } else if (world.state === STATES.AUTH_MODAL) {
       const p = world.player;
       if (p.animKey !== "idle") {
@@ -1094,6 +1224,7 @@
       p.animFrame = (p.animFrame + dt * SPRITE_META.idle.fps) % SPRITE_META.idle.frames;
       const flipBlend = 1 - Math.exp(-22 * dt);
       p.flipScaleX += (p.facing - p.flipScaleX) * flipBlend;
+      updateBucket(dt);
     } else if (world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL) {
       updateCutscene(dt);
     }
@@ -1103,15 +1234,22 @@
   /* ==================== Canvas 渲染 ==================== */
   function drawCourtyardBackdrop() {
     const { drawW, drawH, offsetX, offsetY } = world.cam;
+    const grad = ctx.createLinearGradient(0, 0, 0, world.h);
+    grad.addColorStop(0, "#a8dbf5");
+    grad.addColorStop(0.24, "#d8eef9");
+    grad.addColorStop(0.36, "#77c3de");
+    grad.addColorStop(0.48, "#d6e5df");
+    grad.addColorStop(0.68, "#e8e0cf");
+    grad.addColorStop(1, "#dfd4be");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, world.w, world.h);
+
     if (assets.bg.ready) {
+      const alpha = 1 - Math.pow(1 - Math.min(1, world.bgFade), 2);
+      ctx.save();
+      ctx.globalAlpha = alpha;
       ctx.drawImage(assets.bg.img, offsetX, offsetY, drawW, drawH);
-    } else {
-      const grad = ctx.createLinearGradient(0, 0, 0, world.h);
-      grad.addColorStop(0, "#cfeaf9");
-      grad.addColorStop(0.4, "#eef6fb");
-      grad.addColorStop(1, "#e7dfd0");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, world.w, world.h);
+      ctx.restore();
     }
 
     // 远海阳光碎金闪烁
@@ -1331,14 +1469,58 @@
     ctx.lineWidth = 6 * Math.sin(((p - 0.12) / 0.8) * Math.PI);
     ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.moveTo(bucketX, bucketY - 4);
-    ctx.quadraticCurveTo((bucketX + wellPos.x) * 0.5, bucketY - 26, wellPos.x, wellPos.y);
+    ctx.moveTo(bucketX, bucketY - 2);
+    ctx.quadraticCurveTo((bucketX + wellPos.x) * 0.5, Math.min(bucketY, wellPos.y) - 18, wellPos.x, wellPos.y);
     ctx.stroke();
 
     ctx.strokeStyle = "rgba(236, 254, 255, 0.85)";
     ctx.lineWidth = 2.2;
     ctx.stroke();
     ctx.restore();
+  }
+
+  function drawCompanionBucket() {
+    const p = world.player;
+    if (world.state !== STATES.PLAYING || (world.waterCount >= MAX_WATER && !p.pourAnim)) return;
+
+    const b = world.bucket;
+    const bScreen = worldToScreen(b.nx, b.ny);
+    const baseScale = Math.max(0.76, Math.min(1.18, world.cam.drawH / 860));
+    const bucketY = bScreen.y - (20 + b.liftPx) * baseScale;
+    const pulse = 0.5 + 0.5 * Math.sin(world.time * 4.2);
+
+    // 独立石板地影与悬浮水灵波纹光环（防与人物发梢/裙摆穿模）
+    ctx.save();
+    ctx.fillStyle = "rgba(38, 52, 68, 0.20)";
+    ctx.beginPath();
+    ctx.ellipse(bScreen.x, bScreen.y + 4 * baseScale, 12.5 * baseScale, 4.4 * baseScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = world.carrying
+      ? `rgba(82, 220, 236, ${(0.44 + 0.24 * pulse).toFixed(2)})`
+      : `rgba(116, 214, 232, ${(0.24 + 0.14 * pulse).toFixed(2)})`;
+    ctx.lineWidth = (world.carrying ? 1.8 : 1.3) * baseScale;
+    ctx.beginPath();
+    ctx.ellipse(bScreen.x, bucketY + 13.5 * baseScale, (11 + pulse * 1.4) * baseScale, 3.6 * baseScale, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (world.carrying) {
+      for (let i = 0; i < 2; i += 1) {
+        const ang = world.time * 3.4 + i * Math.PI;
+        const sx = bScreen.x + Math.cos(ang) * 14 * baseScale;
+        const sy = bucketY + 8 * baseScale + Math.sin(ang) * 4 * baseScale;
+        ctx.fillStyle = "rgba(218, 252, 255, 0.85)";
+        ctx.beginPath();
+        ctx.arc(sx, sy, 1.9 * baseScale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    drawHandcraftedBucket(bScreen.x, bucketY, world.carrying, baseScale * 0.96, b.tilt);
+    if (p.pourAnim) {
+      drawPourStream(bScreen.x, bucketY);
+    }
   }
 
   function drawFallbackWhale(scale) {
@@ -1367,11 +1549,35 @@
     let spriteEntry = null;
     let spriteMeta = null;
     let spriteFrameIdx = 0;
-    if (world.state === STATES.CUTSCENE_TUNNEL && assets.spriteFloat.ready) {
-      spriteEntry = assets.spriteFloat;
-      spriteMeta = SPRITE_META.float;
-      spriteFrameIdx = Math.floor(world.cutsceneElapsed * spriteMeta.fps) % spriteMeta.frames;
-    } else if (!p.pourAnim && world.state !== STATES.CUTSCENE_JUMP) {
+    if (world.state === STATES.CUTSCENE_TUNNEL) {
+      if (assets.spriteFloat.ready) {
+        spriteEntry = assets.spriteFloat;
+        spriteMeta = SPRITE_META.float;
+        spriteFrameIdx = Math.floor(world.cutsceneElapsed * spriteMeta.fps) % spriteMeta.frames;
+      } else {
+        loadAsset("spriteFloat");
+      }
+    } else if (world.state === STATES.CUTSCENE_JUMP && (assets.spriteFloat.ready || assets.spriteRun.ready)) {
+      if (assets.spriteFloat.ready) {
+        spriteEntry = assets.spriteFloat;
+        spriteMeta = SPRITE_META.float;
+        spriteFrameIdx = Math.floor(world.cutsceneElapsed * spriteMeta.fps) % spriteMeta.frames;
+      } else {
+        spriteEntry = assets.spriteRun;
+        spriteMeta = SPRITE_META.run;
+        spriteFrameIdx = Math.floor(world.cutsceneElapsed * spriteMeta.maxFps) % spriteMeta.frames;
+      }
+    } else if (p.pourAnim) {
+      if (p.pourAnim.fromBelow && assets.back.ready) {
+        // 站在古井下侧倒水：背对镜头面向井口，渲染 mascot_back.png
+        spriteEntry = null;
+      } else if (assets.spriteIdle.ready) {
+        // 站在古井上侧/北侧倒水（或 P1 背面图尚未就绪）：正面朝下看向井口与镜头
+        spriteEntry = assets.spriteIdle;
+        spriteMeta = SPRITE_META.idle;
+        spriteFrameIdx = Math.floor(p.animFrame) % spriteMeta.frames;
+      }
+    } else if (world.state !== STATES.CUTSCENE_JUMP) {
       if (p.moving && assets.spriteRun.ready) {
         spriteEntry = assets.spriteRun;
         spriteMeta = SPRITE_META.run;
@@ -1392,7 +1598,7 @@
       ? (p.moving ? Math.sin(p.walkPhase) * 0.022 * p.speedRatio : 0)
       : (p.moving ? Math.sin(p.walkPhase) * 0.05 : 0);
     const dizzyShake = p.dizzyTimer > 0 ? Math.sin(world.time * 26) * 4 : 0;
-    const pourLean = p.pourAnim ? -0.08 * Math.sin((p.pourAnim.elapsed / p.pourAnim.duration) * Math.PI) : 0;
+    const pourLean = p.pourAnim ? p.pourAnim.wellDir * 0.07 * Math.sin((p.pourAnim.elapsed / p.pourAnim.duration) * Math.PI) : 0;
 
     let sqX = 1;
     let sqY = 1;
@@ -1439,13 +1645,19 @@
       );
       ctx.restore();
     } else {
-      const entry = assets[p.pose] || assets.front;
+      const poseKey = p.pose in assets ? p.pose : "front";
+      const entry = assets[poseKey];
+      const p0Failed = assets.spriteIdle.failed || assets.spriteRun.failed;
+      const needCutsceneFallback = world.state === STATES.CUTSCENE_TUNNEL && assets.spriteFloat.failed;
+      if (!entry.ready && (p0Failed || needCutsceneFallback)) {
+        loadAsset(poseKey);
+      }
       if (entry.ready) {
         const aspect = entry.img.naturalWidth / Math.max(1, entry.img.naturalHeight);
         const drawWidth = drawHeight * aspect;
         ctx.save();
         // mascot_side.png 原图朝左：向左走不翻转，向右走水平翻转
-        if (p.pose === "side" && p.facing > 0) {
+        if (poseKey === "side" && p.facing > 0) {
           ctx.scale(-1, 1);
         }
         ctx.drawImage(entry.img, -drawWidth * 0.5, -drawHeight, drawWidth, drawHeight);
@@ -1478,22 +1690,6 @@
     }
 
     ctx.restore();
-
-    // 手提精致绘本木桶与倒水水流
-    if (!hideBucket && world.state === STATES.PLAYING && (world.waterCount < MAX_WATER || p.pourAnim)) {
-      const wellDir = SCENE.well.nx >= p.nx ? 1 : -1;
-      const sideOffset = p.pourAnim
-        ? wellDir * 24 * scale
-        : (usingSprite ? p.flipScaleX * 26 : (p.pose === "side" ? p.facing * 26 : 26)) * scale;
-      const swing = p.moving ? Math.sin(p.walkPhase) * 0.14 * Math.max(0.4, p.speedRatio) : 0;
-      const pourTilt = p.pourAnim ? wellDir * 0.95 * Math.sin((p.pourAnim.elapsed / p.pourAnim.duration) * Math.PI) : 0;
-      const bx = x + dizzyShake + sideOffset;
-      const by = y - bob - 26 * scale;
-      drawHandcraftedBucket(bx, by, world.carrying, scale, swing + pourTilt);
-      if (p.pourAnim) {
-        drawPourStream(bx, by);
-      }
-    }
   }
 
   function drawPetalsAndParticles() {
@@ -1754,7 +1950,13 @@
       drawPondEffects();
       drawWellStates();
       drawRipples();
-      drawPlayer();
+      if (world.bucket.ny < world.player.ny) {
+        drawCompanionBucket();
+        drawPlayer();
+      } else {
+        drawPlayer();
+        drawCompanionBucket();
+      }
       drawPetalsAndParticles();
       drawMobileEdgeGuides();
       drawSpeechBubble();

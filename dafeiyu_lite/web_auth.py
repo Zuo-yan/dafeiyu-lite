@@ -41,12 +41,13 @@ LOGIN_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#eef6fb">
 <title>登录 · 大肥鱼的深海工坊</title>
+<link rel="preload" as="image" href="/_login/assets/login_bg_courtyard.webp?v=__ASSET_VERSION__">
 <link rel="stylesheet" href="/_login/assets/login.css?v=__ASSET_VERSION__">
 <script defer src="/_login/assets/login.js?v=__ASSET_VERSION__"></script>
 <noscript><style>.auth-modal{opacity:1!important;visibility:visible!important;pointer-events:auto!important;}</style></noscript>
 </head>
 <body>
-<main class="login-shell" id="login-shell" data-state="PLAYING" data-water="0" data-carrying="false">
+<main class="login-shell" id="login-shell" data-state="PLAYING" data-water="0" data-carrying="false" data-asset-version="__ASSET_VERSION__">
   <canvas id="login-stage" aria-label="大肥鱼深海庭院小游戏"></canvas>
 
   <header class="hud-bar">
@@ -194,6 +195,19 @@ class ConsoleAuth:
             return web.json_response({"ok": False, "error": message}, status=status, headers=headers)
         return self.login_page(message, status=status)
 
+    @staticmethod
+    def _etag_matches(if_none_match: str, etag: str) -> bool:
+        if not if_none_match:
+            return False
+        weak_target = etag.removeprefix("W/").strip()
+        for raw_token in if_none_match.split(","):
+            token = raw_token.strip()
+            if not token:
+                continue
+            if token == "*" or token == etag or token.removeprefix("W/").strip() == weak_target:
+                return True
+        return False
+
     async def login_asset(self, request: web.Request) -> web.StreamResponse:
         if request.method not in {"GET", "HEAD"}:
             raise web.HTTPMethodNotAllowed(request.method, ("GET", "HEAD"))
@@ -213,12 +227,23 @@ class ConsoleAuth:
         asset_path = (assets_root / file_name).resolve()
         if asset_path.parent != assets_root or not asset_path.is_file():
             raise web.HTTPNotFound()
+        st = asset_path.stat()
+        etag = f'W/"{st.st_size:x}-{st.st_mtime_ns:x}"'
+        if self._etag_matches(request.headers.get("If-None-Match", ""), etag):
+            return web.Response(
+                status=304,
+                headers={
+                    "Cache-Control": cache_control,
+                    "ETag": etag,
+                },
+            )
         data = asset_path.read_bytes()
         return web.Response(
             body=data,
             headers={
                 "Content-Type": content_type,
                 "Cache-Control": cache_control,
+                "ETag": etag,
             },
         )
 

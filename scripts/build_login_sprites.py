@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -21,11 +22,23 @@ DEFAULT_SPECS = (
 )
 
 
+def _resolve_ffmpeg() -> str:
+    """优先使用系统 PATH 中的 ffmpeg，缺失时回退到 imageio-ffmpeg 内置二进制。"""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError as exc:
+        raise RuntimeError("未找到 ffmpeg，请安装系统 ffmpeg 或 imageio-ffmpeg") from exc
+
+
 def extract_frames_vp9_alpha(src_webm: Path, out_dir: Path) -> list[Path]:
     """显式指定 libvpx-vp9 解码器提取带 Alpha 通道的 RGBA PNG 序列。"""
     pattern = out_dir / "frame_%04d.png"
     cmd = [
-        "ffmpeg",
+        _resolve_ffmpeg(),
         "-y",
         "-v",
         "error",
@@ -68,7 +81,7 @@ def build_sprite_sheet(
     start_ratio: float = 0.0,
     end_ratio: float = 1.0,
     target_height: int = 216,
-    quality: int = 84,
+    quality: int = 78,
 ) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -135,7 +148,7 @@ def main() -> None:
     parser.add_argument("--pet-dir", type=Path, default=Path("dafeiyu_lite/web_assets/pet"))
     parser.add_argument("--out-dir", type=Path, default=Path("dafeiyu_lite/web_assets"))
     parser.add_argument("--height", type=int, default=216)
-    parser.add_argument("--quality", type=int, default=84)
+    parser.add_argument("--quality", type=int, default=78)
     args = parser.parse_args()
 
     results = []

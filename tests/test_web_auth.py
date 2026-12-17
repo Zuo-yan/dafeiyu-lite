@@ -20,6 +20,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
+from dafeiyu_lite import __version__  # noqa: E402
 from dafeiyu_lite.web_auth import COOKIE, ConsoleAuth, password_digest  # noqa: E402
 
 
@@ -84,6 +85,11 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         body = await resp.text()
         self.assertIn("/_login/assets/login.css", body)
         self.assertIn("/_login/assets/login.js", body)
+        self.assertIn(
+            f'<link rel="preload" as="image" href="/_login/assets/login_bg_courtyard.webp?v={__version__}">',
+            body,
+        )
+        self.assertIn(f'data-asset-version="{__version__}"', body)
         self.assertIn('action="/_login"', body)
         self.assertIn('id="login-stage"', body)
         self.assertNotIn("__ASSET_VERSION__", body)
@@ -101,20 +107,41 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
             "sprite_idle.webp": "image/webp",
             "sprite_float.webp": "image/webp",
         }
+        etags: dict[str, str] = {}
         for name, mime_prefix in expected_assets.items():
             r_get = await self.client.get(f"/_login/assets/{name}", headers=self._pub_headers())
             self.assertEqual(r_get.status, 200, msg=name)
             self.assertTrue(r_get.headers.get("Content-Type", "").startswith(mime_prefix), msg=name)
+            etag = r_get.headers.get("ETag", "")
+            self.assertTrue(etag.startswith('W/"'), msg=f"ETag missing on {name}: {etag}")
+            etags[name] = etag
             raw = await r_get.read()
             self.assertGreater(len(raw), 0, msg=name)
 
             r_head = await self.client.head(f"/_login/assets/{name}", headers=self._pub_headers())
             self.assertEqual(r_head.status, 200, msg=f"HEAD {name}")
             self.assertTrue(r_head.headers.get("Content-Type", "").startswith(mime_prefix), msg=f"HEAD {name}")
+            self.assertEqual(r_head.headers.get("ETag"), etag, msg=f"HEAD ETag mismatch on {name}")
 
-        r_ver = await self.client.get("/_login/assets/sprite_run.webp?v=0.5.13", headers=self._pub_headers())
+        r_ver = await self.client.get(f"/_login/assets/sprite_run.webp?v={__version__}", headers=self._pub_headers())
         self.assertEqual(r_ver.status, 200)
         self.assertTrue(r_ver.headers.get("Content-Type", "").startswith("image/webp"))
+
+        bg_etag = etags["login_bg_courtyard.webp"]
+        r_304 = await self.client.get(
+            f"/_login/assets/login_bg_courtyard.webp?v={__version__}",
+            headers={**self._pub_headers(), "If-None-Match": bg_etag},
+        )
+        self.assertEqual(r_304.status, 304)
+        self.assertEqual(r_304.headers.get("ETag"), bg_etag)
+        self.assertEqual(await r_304.read(), b"")
+
+        r_200 = await self.client.get(
+            f"/_login/assets/login_bg_courtyard.webp?v={__version__}",
+            headers={**self._pub_headers(), "If-None-Match": 'W/"mismatch-etag"'},
+        )
+        self.assertEqual(r_200.status, 200)
+        self.assertGreater(len(await r_200.read()), 0)
 
     async def test_unauthenticated_access_and_path_traversal_blocked(self) -> None:
         for bad_path in (
