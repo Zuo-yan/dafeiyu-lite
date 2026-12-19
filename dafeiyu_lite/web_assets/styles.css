@@ -3198,25 +3198,6 @@ tbody tr:hover td {
   gap: 10px;
 }
 
-.provider-planned-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.provider-planned-chip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px dashed var(--border-strong);
-  font-size: 12.5px;
-  color: var(--text-soft);
-}
-
 .badge.manual {
   background: var(--gemini-soft);
   color: var(--accent-hover);
@@ -3807,9 +3788,6 @@ body:has(.backdrop.open) { overflow: hidden; }
   .feature-toggle-grid {
     grid-template-columns: 1fr;
   }
-  .provider-planned-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 @media (max-width: 900px) {
@@ -3917,8 +3895,7 @@ body:has(.backdrop.open) { overflow: hidden; }
   .spacetime-form-grid,
   .duty-grid,
   .routing-health-stats,
-  .provider-inline-grid,
-  .provider-planned-grid {
+  .provider-inline-grid {
     grid-template-columns: 1fr;
   }
   .segmented-tabs {

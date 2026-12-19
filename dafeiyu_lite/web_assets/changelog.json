@@ -1,10 +1,20 @@
 {
-  "current_version": "0.6.3",
+  "current_version": "0.6.4",
   "releases": [
+    {
+      "version": "0.6.4",
+      "date": "2026-12-19",
+      "tag": "最新",
+      "title": "精简 API 凭据页面仅保留 Google 双独立卡片",
+      "highlights": [
+        "移除 Google Gemini 分类标题旁的多余用途标签，界面更专注清晰",
+        "移除未接入的「其他模型渠道」占位区块，目前仅保留 Google AI Studio 与 Google Cloud Vertex AI 两张独立配置卡片"
+      ]
+    },
     {
       "version": "0.6.3",
       "date": "2026-12-19",
-      "tag": "最新",
+      "tag": "优化",
       "title": "API 凭据按服务商独立分类卡片并修复 hidden 样式冲突",
       "highlights": [
         "修复 [hidden] 属性被 flex 样式覆盖导致渠道切换无变化的问题，补充全局基础样式保护",
