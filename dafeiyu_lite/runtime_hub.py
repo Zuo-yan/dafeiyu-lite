@@ -939,6 +939,7 @@ class RuntimeHub:
                         review_res.error = f"重答失败:{type(rw_err).__name__}"
 
                 final_reply = review_res.final_reply
+                final_bubbles = list(res.reply_bubbles) if res.reply_bubbles else ([final_reply] if final_reply else [])
                 review_badge = review_res.metric_badge()
                 total_latency_ms = round(res.latency_ms + extra_latency_ms + review_res.latency_ms + rewrite_latency_ms, 1)
 
@@ -1007,6 +1008,7 @@ class RuntimeHub:
                 )
                 return {
                     "reply": final_reply,
+                    "reply_bubbles": final_bubbles,
                     "sticker": chosen_alias,
                     "sticker_file": chosen_file,
                     "memory_op": res.memory_op,

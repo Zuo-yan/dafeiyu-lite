@@ -1,7 +1,10 @@
 {
   "type": "object",
   "properties": {
-    "reply": { "type": "string" },
+    "reply": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
     "sticker": { "type": "string" },
     "memory_op": {
       "type": "object",

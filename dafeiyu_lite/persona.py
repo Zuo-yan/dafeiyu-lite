@@ -193,12 +193,31 @@ def build_turn_prompt(
         if allow_memory_write
         else "当前会话禁止写入/修改长期记忆：memory_op 必须固定为 {\"action\": \"none\", \"target_id\": null, \"content\": \"\"}。"
     )
+    if scope_type == "private":
+        bubble_rule = (
+            "气泡分段规则（主人私聊）："
+            "(1) 日常闲聊、吐槽、打招呼或情感陪伴时，像真人在 QQ 聊天一样简短口语、不写小作文，"
+            "按自然停顿拆成 1~3 条短气泡放进 reply 数组（例如 [\"哈哈真的假的\", \"本鱼昨晚也差点被这个气死\"]）；"
+            "一句能说完就直接 1 条，绝不硬凑多条；"
+            "(2) 遇到正经提问、技术排查、联网查资料、详细科普或写清单方案时，"
+            "把结构清晰、完整的回答放进 1 条完整长文本（[\"完整的一整段回答...\"]），不要拆碎。"
+        )
+    else:
+        bubble_rule = (
+            "气泡分段规则（群聊）："
+            "(1) 日常闲聊、吐槽或接梗时简短自然，优先 1~2 条短气泡放进 reply 数组（最多不超过 3 条，避免在群里刷屏），"
+            "一句能说完就直接 1 条；"
+            "(2) 遇到正经提问、技术排查、联网查资料或详细解答时，"
+            "把结构清晰、完整的回答放进 1 条完整长文本（[\"完整的一整段回答...\"]），不要拆碎。"
+        )
+
     sections.append(
         "## 本轮用户消息与输出要求\n"
         f"{sticker_section}\n"
+        f"{bubble_rule}\n"
         f"当前用户消息（{sender_label}）：{current_text}\n\n"
         "请只输出一个合法 JSON 对象（不要加额外前后缀说明），严格匹配字段：\n"
-        "{\"reply\": \"给对方的简体中文回复\", \"sticker\": \"\", \"memory_op\": {\"action\": \"none|add|update\", \"target_id\": null, \"content\": \"\"}}\n"
+        "{\"reply\": [\"第一条气泡（正经长答时只放1条完整长文）\"], \"sticker\": \"\", \"memory_op\": {\"action\": \"none|add|update\", \"target_id\": null, \"content\": \"\"}}\n"
         f"记忆规则：{mem_rule}"
     )
 
@@ -263,6 +282,79 @@ def _truncate_at_natural_boundary(text: str, max_chars: int) -> str:
     return text[: max(1, max_chars - 1)].rstrip() + "…"
 
 
+def parse_model_output_bubbles(
+    raw_text: str,
+    *,
+    valid_stickers: Iterable[str],
+    allow_memory: bool,
+    allow_sticker_hint: bool = False,
+    max_reply_chars: int = 3000,
+    max_bubbles: int = 4,
+    max_memory_chars: int = 200,
+) -> tuple[str, tuple[str, ...], str, dict]:
+    """校验并清洗模型输出，同时兼容数组气泡与旧版纯字符串，返回 `(reply, reply_bubbles, sticker, memory_op)`。"""
+    valid_set = set(valid_stickers)
+    data = _extract_json_object(raw_text)
+
+    raw_reply = data.get("reply")
+    items: list[str] = []
+    if isinstance(raw_reply, list):
+        for elem in raw_reply:
+            s = str(elem if elem is not None else "").strip()
+            if s:
+                items.append(s)
+        if len(items) > max_bubbles:
+            items = items[: max_bubbles - 1] + ["\n".join(items[max_bubbles - 1 :])]
+    elif raw_reply is not None:
+        s = str(raw_reply).strip()
+        if s:
+            items.append(s)
+
+    kept_bubbles: list[str] = []
+    total_chars = 0
+    for idx, item in enumerate(items):
+        sep_cost = 1 if kept_bubbles else 0
+        remain = max_reply_chars - total_chars - sep_cost
+        if remain <= 0:
+            break
+        if len(item) > remain:
+            clipped = _truncate_at_natural_boundary(item, remain).strip()
+            if clipped:
+                kept_bubbles.append(clipped)
+            break
+        kept_bubbles.append(item)
+        total_chars += len(item) + sep_cost
+
+    bubbles = tuple(kept_bubbles)
+    reply = "\n".join(bubbles).strip()
+    sticker = str(data.get("sticker") or "").strip()
+    if sticker and not allow_sticker_hint and sticker not in valid_set:
+        sticker = ""
+
+    if not bubbles and not sticker:
+        raise ValueError("Model output missing both reply and valid sticker")
+
+    default_op = {"action": "none", "target_id": None, "content": ""}
+    if not allow_memory:
+        return reply, bubbles, sticker, default_op
+
+    raw_op = data.get("memory_op")
+    if not isinstance(raw_op, dict):
+        return reply, bubbles, sticker, default_op
+
+    action = str(raw_op.get("action") or "none").strip()
+    content = str(raw_op.get("content") or "").strip()
+    target_id = raw_op.get("target_id")
+    if isinstance(target_id, bool) or not isinstance(target_id, int):
+        target_id = None
+
+    if action == "add" and content and len(content) <= max_memory_chars:
+        return reply, bubbles, sticker, {"action": "add", "target_id": None, "content": content}
+    if action == "update" and target_id is not None and content and len(content) <= max_memory_chars:
+        return reply, bubbles, sticker, {"action": "update", "target_id": target_id, "content": content}
+    return reply, bubbles, sticker, default_op
+
+
 def parse_model_output(
     raw_text: str,
     *,
@@ -272,36 +364,13 @@ def parse_model_output(
     max_reply_chars: int = 3000,
     max_memory_chars: int = 200,
 ) -> tuple[str, str, dict]:
-    """校验并清洗模型输出，返回 `(reply, sticker, memory_op)`。"""
-    valid_set = set(valid_stickers)
-    data = _extract_json_object(raw_text)
-
-    reply = str(data.get("reply") or "").strip()
-    sticker = str(data.get("sticker") or "").strip()
-    if sticker and not allow_sticker_hint and sticker not in valid_set:
-        sticker = ""
-
-    if not reply and not sticker:
-        raise ValueError("Model output missing both reply and valid sticker")
-    if len(reply) > max_reply_chars:
-        reply = _truncate_at_natural_boundary(reply, max_reply_chars)
-
-    default_op = {"action": "none", "target_id": None, "content": ""}
-    if not allow_memory:
-        return reply, sticker, default_op
-
-    raw_op = data.get("memory_op")
-    if not isinstance(raw_op, dict):
-        return reply, sticker, default_op
-
-    action = str(raw_op.get("action") or "none").strip()
-    content = str(raw_op.get("content") or "").strip()
-    target_id = raw_op.get("target_id")
-    if isinstance(target_id, bool) or not isinstance(target_id, int):
-        target_id = None
-
-    if action == "add" and content and len(content) <= max_memory_chars:
-        return reply, sticker, {"action": "add", "target_id": None, "content": content}
-    if action == "update" and target_id is not None and content and len(content) <= max_memory_chars:
-        return reply, sticker, {"action": "update", "target_id": target_id, "content": content}
-    return reply, sticker, default_op
+    """兼容旧调用签名，返回 `(reply, sticker, memory_op)`。"""
+    reply, _bubbles, sticker, memory_op = parse_model_output_bubbles(
+        raw_text,
+        valid_stickers=valid_stickers,
+        allow_memory=allow_memory,
+        allow_sticker_hint=allow_sticker_hint,
+        max_reply_chars=max_reply_chars,
+        max_memory_chars=max_memory_chars,
+    )
+    return reply, sticker, memory_op

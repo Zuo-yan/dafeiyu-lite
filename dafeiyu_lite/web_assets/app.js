@@ -2055,11 +2055,27 @@ async function sendSandbox() {
     } else if (res.web_search?.ok) {
       revNote = ` · 原生联网(${res.web_search.queries?.length || 1}次)`;
     }
-    thinking.innerHTML = `
-      <div>${esc(res.reply || (res.sticker ? `[发送了表情包：${res.sticker}]` : '（空回复）'))}</div>
-      ${stkHtml}
-      <div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(revNote)}${esc(memNote)}</div>
-    `;
+    const bubbles = Array.isArray(res.reply_bubbles) && res.reply_bubbles.length
+      ? res.reply_bubbles
+      : (res.reply ? [res.reply] : []);
+    const bubbleNote = bubbles.length > 1 ? ` · ${bubbles.length}条气泡` : '';
+    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(bubbleNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    if (bubbles.length > 1) {
+      thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
+      bubbles.slice(1).forEach((textItem, idx) => {
+        const bMsg = document.createElement('div');
+        bMsg.className = 'chat-msg bot';
+        const isLast = idx === bubbles.length - 2;
+        bMsg.innerHTML = `<div>${esc(textItem)}</div>${isLast ? `${stkHtml}${metaHtml}` : ''}`;
+        box.appendChild(bMsg);
+      });
+    } else {
+      thinking.innerHTML = `
+        <div>${esc(bubbles[0] || (res.sticker ? `[发送了表情包：${res.sticker}]` : '（空回复）'))}</div>
+        ${stkHtml}
+        ${metaHtml}
+      `;
+    }
     box.scrollTop = box.scrollHeight;
     await refreshAll({ silent: true });
     petReact('sandbox_replied', {

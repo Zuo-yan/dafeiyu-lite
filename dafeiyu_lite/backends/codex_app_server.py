@@ -10,7 +10,7 @@ from pathlib import Path
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaSnapshot
-from ..persona import parse_model_output
+from ..persona import parse_model_output_bubbles
 from .base import LLMBackend, ReplyRequest, ReplyResult
 
 
@@ -236,7 +236,7 @@ class CodexAppServerBackend(LLMBackend):
                         self.config.request_timeout_sec,
                     )
                     self._thread_turns[req.scope_key] = self._thread_turns.get(req.scope_key, 0) + 1
-                    reply, sticker, memory_op = parse_model_output(
+                    reply, reply_bubbles, sticker, memory_op = parse_model_output_bubbles(
                         raw_text,
                         valid_stickers=req.valid_stickers,
                         allow_memory=req.allow_memory,
@@ -251,6 +251,7 @@ class CodexAppServerBackend(LLMBackend):
                         model_name=f"codex({self.effort})",
                         raw_text=raw_text,
                         usage=usage,
+                        reply_bubbles=reply_bubbles,
                     )
                 except Exception as err:
                     last_err = err

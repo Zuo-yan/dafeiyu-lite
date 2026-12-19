@@ -276,6 +276,56 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(all(len(p) <= 1000 for p in huge_parts))
         self.assertTrue(huge_parts[-1].endswith("…"))
 
+        # 气泡数组兼容解析：支持多气泡、超过4条合并尾部、以及旧版纯字符串回退
+        from dafeiyu_lite.persona import parse_model_output_bubbles
+        raw_arr = json.dumps(
+            {
+                "reply": ["哈哈真的假的", "本鱼昨晚也差点气死"],
+                "sticker": "",
+                "memory_op": {"action": "none", "target_id": None, "content": ""},
+            },
+            ensure_ascii=False,
+        )
+        arr_joined, arr_bubbles, _, _ = parse_model_output_bubbles(raw_arr, valid_stickers=(), allow_memory=False)
+        self.assertEqual(arr_bubbles, ("哈哈真的假的", "本鱼昨晚也差点气死"))
+        self.assertEqual(arr_joined, "哈哈真的假的\n本鱼昨晚也差点气死")
+
+        raw_five = json.dumps(
+            {
+                "reply": ["一", "二", "三", "四", "五"],
+                "sticker": "",
+                "memory_op": {"action": "none", "target_id": None, "content": ""},
+            },
+            ensure_ascii=False,
+        )
+        _, five_bubbles, _, _ = parse_model_output_bubbles(raw_five, valid_stickers=(), allow_memory=False)
+        self.assertEqual(five_bubbles, ("一", "二", "三", "四\n五"))
+
+        # QQ 多气泡红线控制与拟人停顿区间
+        from dafeiyu_lite.bot import human_bubble_delay_sec, prepare_qq_bubbles
+        self.assertEqual(
+            prepare_qq_bubbles(["一", "二", "三", "四"], scope_type="private", has_sticker=True),
+            ["一", "二", "三\n四"],
+        )
+        self.assertEqual(
+            prepare_qq_bubbles(["一", "二", "三", "四"], scope_type="private", has_sticker=False),
+            ["一", "二", "三", "四"],
+        )
+        self.assertEqual(
+            prepare_qq_bubbles(["一", "二", "三", "四"], scope_type="group", has_sticker=True),
+            ["一", "二", "三", "四"],
+        )
+        self.assertEqual(
+            prepare_qq_bubbles(["一", "二", "三", "四", "五"], scope_type="group", has_sticker=True),
+            ["一", "二", "三", "四\n五"],
+        )
+        two_part_prepared = prepare_qq_bubbles([two_part], scope_type="private", has_sticker=False, max_chunk_chars=1000)
+        self.assertEqual(len(two_part_prepared), 2)
+        for sample in ("嗯", "哈哈真的假的啊", "这是一条稍微长一点点的日常吐槽气泡内容哦"):
+            d = human_bubble_delay_sec(sample)
+            self.assertGreaterEqual(d, 0.8)
+            self.assertLessEqual(d, 1.8)
+
         # GIF 魔数识别与未送达标注
         self.assertEqual(image_extension(b"GIF89a\x01\x00"), ".gif")
         self.assertEqual(image_extension(b"GIF87a\x01\x00"), ".gif")
@@ -1895,6 +1945,7 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(r_pass["review"]["search_stage"], "preflight")
                 self.assertEqual(r_pass["web_search"]["provider"], "agy_native:search_web")
                 self.assertEqual(r_pass["web_search"]["queries"], ["新版本发布"])
+                self.assertEqual(r_pass["reply_bubbles"], [r_pass["reply"]])
                 self.assertEqual(hub.metrics[-1].review_status, "放行(D2+联网)")
 
                 # 场景 2：首轮未搜索 -> 后置 D2 判 needs_revision（含 stale_risk）-> 要求先 search_web 并打回原主力自修 1 次

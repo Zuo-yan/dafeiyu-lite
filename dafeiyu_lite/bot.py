@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Iterable
 
 import botpy
 from botpy.message import C2CMessage, GroupMessage
@@ -70,6 +71,42 @@ def split_qq_reply(text: str, *, max_chunk_chars: int = 1000, max_chunks: int = 
             remaining = remaining[: max(1, max_chunk_chars - 1)].rstrip() + "…"
         chunks.append(remaining)
     return chunks
+
+
+def human_bubble_delay_sec(next_text: str) -> float:
+    """拟人打字停顿：按下一条气泡字数动态落在 0.8 ~ 1.8 秒。"""
+    return round(min(1.8, max(0.8, 0.55 + len((next_text or "").strip()) * 0.035)), 2)
+
+
+def prepare_qq_bubbles(
+    bubbles: Iterable[str],
+    *,
+    scope_type: str,
+    has_sticker: bool = False,
+    max_chunk_chars: int = 1000,
+) -> list[str]:
+    """严守 QQ 被动回复条数上限（单聊 4 / 群聊 5，预留表情包槽位），并自动拆分单条超长气泡。"""
+    total_limit = 4 if scope_type == "private" else 5
+    max_text_msgs = (total_limit - 1) if has_sticker else total_limit
+
+    expanded: list[str] = []
+    for raw in bubbles:
+        text = (raw or "").strip()
+        if not text:
+            continue
+        if len(text) > max_chunk_chars:
+            expanded.extend(split_qq_reply(text, max_chunk_chars=max_chunk_chars, max_chunks=max_text_msgs))
+        else:
+            expanded.append(text)
+
+    if len(expanded) <= max_text_msgs:
+        return expanded
+
+    head = expanded[: max_text_msgs - 1]
+    merged_tail = "\n".join(expanded[max_text_msgs - 1 :]).strip()
+    if len(merged_tail) > max_chunk_chars:
+        merged_tail = merged_tail[: max(1, max_chunk_chars - 1)].rstrip() + "…"
+    return head + [merged_tail]
 
 
 class DafeiyuLiteClient(botpy.Client):
@@ -312,12 +349,14 @@ class DafeiyuLiteClient(botpy.Client):
                 )
                 return
 
-        chunks = split_qq_reply(res["reply"])
+        has_sticker = bool(res["sticker"] and res["sticker_file"])
+        raw_bubbles = res.get("reply_bubbles") or ([res["reply"]] if res["reply"] else [])
+        chunks = prepare_qq_bubbles(raw_bubbles, scope_type=scope_type, has_sticker=has_sticker)
         sent_parts: list[tuple[str, str]] = []
         delivered = True
         for seq_idx, chunk in enumerate(chunks, start=1):
             if seq_idx > 1:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(human_bubble_delay_sec(chunk))
             ok_chunk, chunk_msg_id = await self._reply_text_with_retry(
                 message,
                 chunk,
@@ -351,7 +390,9 @@ class DafeiyuLiteClient(botpy.Client):
                     sender_label="大肥鱼",
                     content=chunk_text,
                 )
-        if res["sticker"] and res["sticker_file"]:
+        if has_sticker:
+            if sent_parts:
+                await asyncio.sleep(0.55)
             await self._try_send_sticker(
                 message,
                 res["sticker"],

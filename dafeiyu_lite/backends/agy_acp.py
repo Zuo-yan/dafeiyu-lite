@@ -14,7 +14,7 @@ from typing import Callable
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot
-from ..persona import parse_model_output
+from ..persona import parse_model_output_bubbles
 from .base import LLMBackend, ReplyRequest, ReplyResult
 
 
@@ -582,7 +582,7 @@ class AgyAcpBackend(LLMBackend):
                     usage = result.get("usage") or {}
                     if isinstance(usage.get("totalTokens"), int):
                         self._session_tokens[req.scope_key] = int(usage["totalTokens"])
-                    reply, sticker, memory_op = parse_model_output(
+                    reply, reply_bubbles, sticker, memory_op = parse_model_output_bubbles(
                         raw_text,
                         valid_stickers=req.valid_stickers,
                         allow_memory=req.allow_memory,
@@ -598,6 +598,7 @@ class AgyAcpBackend(LLMBackend):
                         raw_text=raw_text,
                         usage=usage,
                         web_search_queries=tuple(dict.fromkeys(search_queries))[:6],
+                        reply_bubbles=reply_bubbles,
                     )
                 except TimeoutError as err:
                     self._sessions.pop(req.scope_key, None)
