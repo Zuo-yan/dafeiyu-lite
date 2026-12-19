@@ -21,6 +21,57 @@ from .webui import WebUIServer
 logging.disable(logging.INFO)
 
 
+def split_qq_reply(text: str, *, max_chunk_chars: int = 1000, max_chunks: int = 4) -> list[str]:
+    """将超长 QQ 回复按段落/句末标点智能分段（默认最多 4 段，为表情包预留 msg_seq）。"""
+    clean = (text or "").strip()
+    if not clean:
+        return []
+    if len(clean) <= max_chunk_chars or max_chunks <= 1:
+        if len(clean) <= max_chunk_chars:
+            return [clean]
+        return [clean[: max(1, max_chunk_chars - 1)].rstrip() + "…"]
+
+    chunks: list[str] = []
+    remaining = clean
+    min_cut = max_chunk_chars // 2
+    while remaining and len(chunks) < max_chunks - 1:
+        if len(remaining) <= max_chunk_chars:
+            chunks.append(remaining)
+            remaining = ""
+            break
+        window = remaining[:max_chunk_chars]
+        cut = -1
+        for sep in ("\n\n", "\n"):
+            pos = window.rfind(sep, min_cut)
+            if pos != -1:
+                cut = pos + len(sep)
+                break
+        if cut == -1:
+            best_punct = -1
+            for ch in ("。", "！", "？", "；", "!", "?"):
+                pos = window.rfind(ch, min_cut)
+                if pos > best_punct:
+                    best_punct = pos
+            if best_punct != -1:
+                cut = best_punct + 1
+        if cut == -1:
+            pos = window.rfind(" ", min_cut)
+            if pos != -1:
+                cut = pos + 1
+        if cut == -1:
+            cut = max_chunk_chars
+        part = remaining[:cut].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[cut:].lstrip()
+
+    if remaining:
+        if len(remaining) > max_chunk_chars:
+            remaining = remaining[: max(1, max_chunk_chars - 1)].rstrip() + "…"
+        chunks.append(remaining)
+    return chunks
+
+
 class DafeiyuLiteClient(botpy.Client):
     """大肥鱼轻量单服务 QQ 客户端（内置 WebUI 控制台）。"""
 
@@ -261,15 +312,30 @@ class DafeiyuLiteClient(botpy.Client):
                 )
                 return
 
-        sent_msg_id = ""
+        chunks = split_qq_reply(res["reply"])
+        sent_parts: list[tuple[str, str]] = []
         delivered = True
-        if res["reply"]:
-            delivered, sent_msg_id = await self._reply_text_with_retry(
+        for seq_idx, chunk in enumerate(chunks, start=1):
+            if seq_idx > 1:
+                await asyncio.sleep(0.25)
+            ok_chunk, chunk_msg_id = await self._reply_text_with_retry(
                 message,
-                res["reply"],
+                chunk,
                 scope_type=scope_type,
+                sequence=seq_idx,
                 max_attempts=3,
             )
+            if not ok_chunk:
+                if seq_idx == 1:
+                    delivered = False
+                else:
+                    print(
+                        f"QQ {scope_type} chunk {seq_idx}/{len(chunks)} delivery failed after retries: "
+                        f"{res['backend']}/{res['model']}",
+                        flush=True,
+                    )
+                break
+            sent_parts.append((chunk_msg_id, chunk))
         if not delivered:
             self.hub.store.mark_last_assistant_undelivered(scope_key)
             print(
@@ -277,20 +343,21 @@ class DafeiyuLiteClient(botpy.Client):
                 flush=True,
             )
             return
-        if sent_msg_id:
-            self.hub.store.save_ref(
-                scope_key,
-                msg_id=sent_msg_id,
-                sender_label="大肥鱼",
-                content=res["reply"],
-            )
+        for chunk_msg_id, chunk_text in sent_parts:
+            if chunk_msg_id:
+                self.hub.store.save_ref(
+                    scope_key,
+                    msg_id=chunk_msg_id,
+                    sender_label="大肥鱼",
+                    content=chunk_text,
+                )
         if res["sticker"] and res["sticker_file"]:
             await self._try_send_sticker(
                 message,
                 res["sticker"],
                 file_name=res["sticker_file"],
                 private=private,
-                sequence=2 if res["reply"] else 1,
+                sequence=(len(sent_parts) + 1) if sent_parts else 1,
             )
 
         print(
@@ -305,12 +372,13 @@ class DafeiyuLiteClient(botpy.Client):
         content: str,
         *,
         scope_type: str,
+        sequence: int = 1,
         max_attempts: int = 3,
     ) -> tuple[bool, str]:
         """可靠发送 QQ 文本回复：检测 botpy 静默超时返回 None 的情况并自动重试。"""
         for attempt in range(1, max_attempts + 1):
             try:
-                resp = await message.reply(content=content)
+                resp = await message.reply(content=content, msg_seq=sequence)
                 if isinstance(resp, dict) and (resp.get("id") or resp.get("timestamp")):
                     return True, str(resp.get("id") or "")
                 print(

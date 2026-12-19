@@ -245,6 +245,37 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(r_ex, "这条带尾随文字也能稳稳解析！")
         self.assertEqual(s_ex, "")
 
+        # 长回复（>450 且 <=3000 字）不再被硬截断；超上限时优先按自然边界优雅收尾
+        long_reply = "这是一段完整详细的回答内容。" * 60  # 780 字
+        raw_long = json.dumps({"reply": long_reply, "sticker": "", "memory_op": {"action": "none", "target_id": None, "content": ""}}, ensure_ascii=False)
+        r_long, _, _ = parse_model_output(raw_long, valid_stickers=(), allow_memory=False)
+        self.assertEqual(r_long, long_reply)
+        self.assertFalse(r_long.endswith("…"))
+
+        over_reply = "第一句完整内容。第二句完整内容。第三句补充说明。第四句收尾文字。"
+        raw_over = json.dumps({"reply": over_reply, "sticker": "", "memory_op": {"action": "none", "target_id": None, "content": ""}}, ensure_ascii=False)
+        r_over, _, _ = parse_model_output(raw_over, valid_stickers=(), allow_memory=False, max_reply_chars=20)
+        self.assertLessEqual(len(r_over), 20)
+        self.assertTrue(r_over.endswith("。"))
+
+        # QQ 超长回复自动按段落/句末标点分段，单条<=1000保持不变，极长严格限制<=4段
+        from dafeiyu_lite.bot import split_qq_reply
+        self.assertEqual(split_qq_reply("短回复"), ["短回复"])
+        self.assertEqual(split_qq_reply("   "), [])
+
+        two_part = ("第一部分详细说明内容。" * 60) + "\n\n" + ("第二部分补充细节内容。" * 55)
+        parts = split_qq_reply(two_part, max_chunk_chars=1000, max_chunks=4)
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(all(len(p) <= 1000 for p in parts))
+        self.assertTrue(parts[0].endswith("。"))
+        self.assertEqual("".join(parts), two_part.replace("\n\n", ""))
+
+        huge = "超长科普句子测试。" * 600  # 5400 字
+        huge_parts = split_qq_reply(huge, max_chunk_chars=1000, max_chunks=4)
+        self.assertEqual(len(huge_parts), 4)
+        self.assertTrue(all(len(p) <= 1000 for p in huge_parts))
+        self.assertTrue(huge_parts[-1].endswith("…"))
+
         # GIF 魔数识别与未送达标注
         self.assertEqual(image_extension(b"GIF89a\x01\x00"), ".gif")
         self.assertEqual(image_extension(b"GIF87a\x01\x00"), ".gif")

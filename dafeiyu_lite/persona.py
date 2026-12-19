@@ -246,13 +246,30 @@ def _extract_json_object(raw_text: str) -> dict:
     raise ValueError("Model output does not contain a valid JSON object")
 
 
+def _truncate_at_natural_boundary(text: str, max_chars: int) -> str:
+    """超长文本优先在尾部窗口按段落/句末标点优雅截断，避免拦腰砍断句子。"""
+    if len(text) <= max_chars:
+        return text
+    min_cut = max_chars // 2
+    window = text[:max_chars]
+    for sep in ("\n\n", "\n"):
+        pos = window.rfind(sep, min_cut)
+        if pos != -1:
+            return window[:pos].rstrip()
+    for ch in ("。", "！", "？", "；", "!", "?"):
+        pos = window.rfind(ch, min_cut)
+        if pos != -1:
+            return window[: pos + 1].rstrip()
+    return text[: max(1, max_chars - 1)].rstrip() + "…"
+
+
 def parse_model_output(
     raw_text: str,
     *,
     valid_stickers: Iterable[str],
     allow_memory: bool,
     allow_sticker_hint: bool = False,
-    max_reply_chars: int = 450,
+    max_reply_chars: int = 3000,
     max_memory_chars: int = 200,
 ) -> tuple[str, str, dict]:
     """校验并清洗模型输出，返回 `(reply, sticker, memory_op)`。"""
@@ -267,7 +284,7 @@ def parse_model_output(
     if not reply and not sticker:
         raise ValueError("Model output missing both reply and valid sticker")
     if len(reply) > max_reply_chars:
-        reply = reply[: max_reply_chars - 1].rstrip() + "…"
+        reply = _truncate_at_natural_boundary(reply, max_reply_chars)
 
     default_op = {"action": "none", "target_id": None, "content": ""}
     if not allow_memory:

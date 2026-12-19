@@ -1,10 +1,21 @@
 {
-  "current_version": "0.8.0",
+  "current_version": "0.8.1",
   "releases": [
+    {
+      "version": "0.8.1",
+      "date": "2026-12-19",
+      "tag": "最新",
+      "title": "修复长回复 450 字截断问题，支持 QQ 超长自动分段发送",
+      "highlights": [
+        "将 parse_model_output() 回复长度上限由 450 字放宽至 3000 字，避免长问答和联网查证回复被拦腰砍断并污染上下文",
+        "超限兜底截断升级为优先按段落或句末标点优雅收尾",
+        "QQ 发送端新增 split_qq_reply()：1000 字以内单条直发，超长回复按段落/句末标点自动拆分为最多 4 段并按递增 msg_seq 顺序发送（为表情包预留序号）"
+      ]
+    },
     {
       "version": "0.8.0",
       "date": "2026-12-19",
-      "tag": "最新",
+      "tag": "架构",
       "title": "移除外接联网模型，全面改用主力原生 search_web 并锁死 CLI 权限",
       "highlights": [
         "删除独立的外部联网搜索模块 web_search.py（不再依赖 gemini-3.5-flash-lite 或 Tavily API Key），全面改由主力模型 agy_acp 原生调用内置只读 search_web 工具查证",
