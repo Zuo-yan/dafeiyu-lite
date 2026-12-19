@@ -2248,7 +2248,117 @@
     if (cutsceneSkip) cutsceneSkip.addEventListener("click", finishRedirect);
     if (loginForm) loginForm.addEventListener("submit", handleFormSubmit);
 
+    // 更新记录弹窗（独立轻弹窗，严格纯 DOM 构造零 HTML 注入，不干扰鉴权与游戏状态）
+    const clOpenBtn = document.getElementById("changelog-open-btn");
+    const clModal = document.getElementById("changelog-modal");
+    const clCloseBtn = document.getElementById("changelog-close-btn");
+    const clList = document.getElementById("login-changelog-list");
+    let clLoaded = false;
+
+    const isChangelogOpen = () => Boolean(clModal && !clModal.hidden);
+
+    async function loadLoginChangelog() {
+      if (!clList || clLoaded) return;
+      try {
+        const resp = await fetch(`/_login/assets/changelog.json${assetVersionQuery}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        const releases = Array.isArray(data && data.releases) ? data.releases : [];
+        clList.textContent = "";
+        if (!releases.length) {
+          const empty = document.createElement("p");
+          empty.className = "changelog-loading";
+          empty.textContent = "暂无更新记录";
+          clList.appendChild(empty);
+          return;
+        }
+        releases.forEach((rel, idx) => {
+          const card = document.createElement("article");
+          card.className = idx === 0 ? "changelog-entry is-latest" : "changelog-entry";
+
+          const head = document.createElement("div");
+          head.className = "changelog-entry-head";
+
+          const meta = document.createElement("div");
+          meta.className = "changelog-entry-meta";
+
+          const ver = document.createElement("span");
+          ver.className = "changelog-entry-ver";
+          ver.textContent = `v${String(rel.version || "")}`;
+          meta.appendChild(ver);
+
+          if (rel.tag) {
+            const tag = document.createElement("span");
+            tag.className = "changelog-entry-tag";
+            tag.textContent = String(rel.tag);
+            meta.appendChild(tag);
+          }
+
+          const title = document.createElement("strong");
+          title.className = "changelog-entry-title";
+          title.textContent = String(rel.title || "");
+          meta.appendChild(title);
+
+          const dateEl = document.createElement("time");
+          dateEl.className = "changelog-entry-date";
+          dateEl.textContent = String(rel.date || "");
+
+          head.appendChild(meta);
+          head.appendChild(dateEl);
+          card.appendChild(head);
+
+          const highlights = Array.isArray(rel.highlights) ? rel.highlights : [];
+          if (highlights.length) {
+            const ul = document.createElement("ul");
+            highlights.forEach((line) => {
+              const li = document.createElement("li");
+              li.textContent = String(line || "");
+              ul.appendChild(li);
+            });
+            card.appendChild(ul);
+          }
+          clList.appendChild(card);
+        });
+        clLoaded = true;
+      } catch (err) {
+        clList.textContent = "";
+        const fail = document.createElement("p");
+        fail.className = "changelog-loading";
+        fail.textContent = `更新记录加载失败：${err && err.message ? err.message : "请稍后重试"}`;
+        clList.appendChild(fail);
+      }
+    }
+
+    function openChangelogModal() {
+      if (!clModal) return;
+      clModal.hidden = false;
+      world.keys.clear();
+      loadLoginChangelog();
+      if (clCloseBtn) clCloseBtn.focus();
+    }
+
+    function closeChangelogModal() {
+      if (!clModal || clModal.hidden) return;
+      clModal.hidden = true;
+      if (clOpenBtn) clOpenBtn.focus();
+    }
+
+    if (clOpenBtn) clOpenBtn.addEventListener("click", openChangelogModal);
+    if (clCloseBtn) clCloseBtn.addEventListener("click", closeChangelogModal);
+    if (clModal) {
+      clModal.addEventListener("click", (ev) => {
+        if (ev.target === clModal) closeChangelogModal();
+      });
+    }
+
     window.addEventListener("keydown", (ev) => {
+      if (isChangelogOpen()) {
+        if (ev.code === "Escape") {
+          ev.preventDefault();
+          closeChangelogModal();
+        }
+        return;
+      }
       portalSound.unlock();
       if (world.state === STATES.CUTSCENE_JUMP || world.state === STATES.CUTSCENE_TUNNEL) {
         if (ev.code === "Space" || ev.code === "Enter" || ev.code === "Escape") {

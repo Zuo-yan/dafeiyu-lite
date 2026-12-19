@@ -8,6 +8,8 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .api_secrets import ApiSecretStore, GeminiApiCredentials, VALID_GEMINI_PROVIDERS, mask_secret
+
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
@@ -47,6 +49,7 @@ PERSISTED_FIELDS = (
     "web_search_threshold",
     "web_search_model",
     "web_search_timeout_sec",
+    "gemini_api_provider",
 )
 
 
@@ -121,6 +124,7 @@ class AppConfig:
     persona_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "persona_v2.md")
     persona_backup_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "persona_backups")
     settings_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "settings.json")
+    api_secrets_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "api_secrets.json")
     schema_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "group_reply_schema.json")
     stickers_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "stickers")
     stickers_manifest_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "stickers_manifest.json")
@@ -169,6 +173,9 @@ class AppConfig:
     web_search_threshold: float = 0.68
     web_search_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEB_SEARCH_MODEL", "gemini-3.5-flash-lite"))
     web_search_timeout_sec: float = 8.0
+    gemini_api_provider: str = field(
+        default_factory=lambda: os.environ.get("DAFEIYU_GEMINI_PROVIDER", "ai_studio")
+    )
 
     # 表情包库筛选与防刷屏频率控制参数
     max_sticker_candidates: int = 12
@@ -226,6 +233,8 @@ class AppConfig:
             self.backend = "agy_acp"
         if self.post_review_mode not in ("off", "smart", "always"):
             self.post_review_mode = "smart"
+        if self.gemini_api_provider not in VALID_GEMINI_PROVIDERS:
+            self.gemini_api_provider = "ai_studio"
 
     def save_persisted_settings(self) -> None:
         """将非敏感配置持久化写入 runtime/settings.json。"""
@@ -235,10 +244,68 @@ class AppConfig:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.settings_path)
 
-    @staticmethod
-    def get_gemini_api_key() -> str:
-        """仅从环境变量读取 Gemini API Key（用于 gemini-decision-2 与 Google Search Grounding）。"""
-        return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    def resolve_gemini_credentials(self, *, provider: str | None = None) -> GeminiApiCredentials:
+        """按「WebUI 独立密钥文件 -> 环境变量」优先级解析 AI Studio 或 Vertex AI 凭据。"""
+        target = (provider or self.gemini_api_provider or "ai_studio").strip().lower()
+        if target not in VALID_GEMINI_PROVIDERS:
+            target = "ai_studio"
+        stored = ApiSecretStore(self.api_secrets_path).load()
+
+        if target == "vertex_ai":
+            ui_key = stored.get("vertex_api_key", "")
+            env_key = (os.environ.get("VERTEX_API_KEY") or os.environ.get("GOOGLE_CLOUD_API_KEY") or "").strip()
+            api_key = ui_key or env_key
+            source = "webui" if ui_key else ("env" if env_key else "none")
+            project = (
+                stored.get("vertex_project")
+                or os.environ.get("VERTEX_PROJECT")
+                or os.environ.get("GOOGLE_CLOUD_PROJECT")
+                or ""
+            ).strip()
+            location = (
+                stored.get("vertex_location")
+                or os.environ.get("VERTEX_LOCATION")
+                or "global"
+            ).strip() or "global"
+            return GeminiApiCredentials(
+                provider="vertex_ai",
+                api_key=api_key,
+                source=source,
+                vertex_project=project,
+                vertex_location=location,
+            )
+
+        ui_key = stored.get("ai_studio_api_key", "")
+        env_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        api_key = ui_key or env_key
+        source = "webui" if ui_key else ("env" if env_key else "none")
+        return GeminiApiCredentials(provider="ai_studio", api_key=api_key, source=source)
+
+    def get_gemini_credentials_summary(self) -> dict:
+        """返回双渠道脱敏配置摘要（严禁包含任何明文 API Key）。"""
+        ai_creds = self.resolve_gemini_credentials(provider="ai_studio")
+        vx_creds = self.resolve_gemini_credentials(provider="vertex_ai")
+        active = vx_creds if self.gemini_api_provider == "vertex_ai" else ai_creds
+        return {
+            "active_provider": self.gemini_api_provider,
+            "active_ready": active.configured,
+            "ai_studio": {
+                "configured": ai_creds.configured,
+                "source": ai_creds.source,
+                "masked": mask_secret(ai_creds.api_key),
+            },
+            "vertex_ai": {
+                "configured": vx_creds.configured,
+                "source": vx_creds.source,
+                "masked": mask_secret(vx_creds.api_key),
+                "project": vx_creds.vertex_project,
+                "location": vx_creds.vertex_location,
+            },
+        }
+
+    def get_gemini_api_key(self) -> str:
+        """返回当前激活渠道解析出的 Gemini API Key（仅内存使用）。"""
+        return self.resolve_gemini_credentials().api_key
 
     @staticmethod
     def get_tavily_api_key() -> str:

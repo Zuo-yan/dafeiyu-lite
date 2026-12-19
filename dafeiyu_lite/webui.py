@@ -108,6 +108,11 @@ class WebUIServer:
 
         app.router.add_get("/api/guardrails", self._handle_get_guardrails)
         app.router.add_post("/api/guardrails", self._handle_save_guardrails)
+        app.router.add_get("/api/changelog", self._handle_get_changelog)
+        app.router.add_get("/api/gemini-credentials", self._handle_get_gemini_credentials)
+        app.router.add_post("/api/gemini-credentials", self._handle_save_gemini_credentials)
+        app.router.add_post("/api/gemini-credentials/test", self._handle_test_gemini_credentials)
+        app.router.add_delete("/api/gemini-credentials", self._handle_clear_gemini_credentials)
         app.router.add_post("/api/sandbox/chat", self._handle_sandbox_chat)
         return app
 
@@ -428,6 +433,40 @@ class WebUIServer:
         try:
             updated = self.hub.update_guardrails(body)
             return web.json_response({"ok": True, "guardrails": updated})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_get_changelog(self, _request: web.Request) -> web.StreamResponse:
+        path = ASSETS_DIR / "changelog.json"
+        if not path.is_file():
+            raise web.HTTPNotFound(text="更新记录不存在")
+        return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+    async def _handle_get_gemini_credentials(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.hub.get_gemini_credentials_summary())
+
+    async def _handle_save_gemini_credentials(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            summary = self.hub.update_gemini_credentials(body if isinstance(body, dict) else {})
+            return web.json_response({"ok": True, "credentials": summary})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_test_gemini_credentials(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        provider = str((body or {}).get("provider") or "").strip() or None
+        try:
+            res = await self.hub.test_gemini_credentials(provider)
+            return web.json_response(res)
+        except Exception as err:
+            return web.json_response({"ok": False, "detail": str(err)}, status=400)
+
+    async def _handle_clear_gemini_credentials(self, request: web.Request) -> web.Response:
+        provider = request.query.get("provider", "").strip()
+        try:
+            summary = self.hub.clear_gemini_credentials(provider)
+            return web.json_response({"ok": True, "credentials": summary})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
 

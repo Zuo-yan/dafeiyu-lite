@@ -588,6 +588,196 @@ body {
   .auth-header h1 {
     font-size: 18.5px;
   }
+
+  .changelog-btn {
+    padding: 7px 10px;
+    font-size: 11.5px;
+  }
+
+  .changelog-ver-pill {
+    display: none;
+  }
+
+  .changelog-dialog-card {
+    padding: 20px 16px 16px;
+    max-height: 82dvh;
+  }
+}
+
+/* 右上角更新记录入口与手账弹窗 */
+.changelog-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 999px;
+  padding: 8px 12px 8px 13px;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-soft);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.changelog-btn svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+
+.changelog-btn:active {
+  transform: scale(0.96);
+}
+
+.changelog-ver-pill {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: rgba(46, 111, 179, 0.12);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .changelog-btn:hover {
+    border-color: rgba(46, 111, 179, 0.48);
+    background: rgba(255, 255, 255, 0.96);
+  }
+}
+
+.changelog-btn:focus-visible,
+#changelog-close-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.changelog-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(20, 44, 72, 0.34);
+  backdrop-filter: blur(8px);
+}
+
+.changelog-dialog-card {
+  position: relative;
+  width: min(560px, 100%);
+  max-height: min(76dvh, 660px);
+  display: flex;
+  flex-direction: column;
+  padding: 24px 22px 20px;
+  border-radius: 22px;
+  background: var(--glass-card);
+  border: 1px solid rgba(46, 111, 179, 0.24);
+  box-shadow: var(--shadow-card);
+}
+
+.changelog-modal-head {
+  padding-right: 36px;
+  margin-bottom: 12px;
+}
+
+.changelog-modal-head h2 {
+  margin: 0 0 4px;
+  font-size: 19px;
+  color: var(--ink);
+}
+
+.login-changelog-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+}
+
+.changelog-loading {
+  margin: 12px 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.changelog-entry {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.84);
+  border: 1px solid rgba(46, 111, 179, 0.16);
+}
+
+.changelog-entry.is-latest {
+  background: linear-gradient(135deg, #f2fbf7, #ffffff);
+  border-color: rgba(30, 168, 137, 0.38);
+}
+
+.changelog-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.changelog-entry-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.changelog-entry-ver {
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #107b62;
+  background: rgba(30, 168, 137, 0.14);
+}
+
+.changelog-entry-tag {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: rgba(46, 111, 179, 0.1);
+}
+
+.changelog-entry-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.changelog-entry-date {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.changelog-entry ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--ink-soft);
+}
+
+.changelog-entry li + li {
+  margin-top: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {

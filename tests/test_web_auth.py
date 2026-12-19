@@ -92,6 +92,8 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'data-asset-version="{__version__}"', body)
         self.assertIn('action="/_login"', body)
         self.assertIn('id="login-stage"', body)
+        self.assertIn('id="changelog-open-btn"', body)
+        self.assertIn('id="changelog-modal"', body)
         self.assertNotIn("__ASSET_VERSION__", body)
         self.assertNotIn("__FEEDBACK__", body)
         self.assertIsNone(re.search(r"\son[a-z]+\s*=", body, re.IGNORECASE))
@@ -107,6 +109,7 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
             "sprite_idle.webp": "image/webp",
             "sprite_float.webp": "image/webp",
             "portal_whoosh.mp3": "audio/mpeg",
+            "changelog.json": "application/json",
         }
         etags: dict[str, str] = {}
         for name, mime_prefix in expected_assets.items():

@@ -7,11 +7,29 @@ from dataclasses import dataclass
 
 import aiohttp
 
+from .api_secrets import GeminiApiCredentials
 from .config import AppConfig
 
 GEMINI_GEN_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TAVILY_ENDPOINT = "https://api.tavily.com/search"
 _GEMINI_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3-flash-preview")
+
+
+def _grounding_urls(creds: GeminiApiCredentials, model_id: str) -> list[str]:
+    """根据 AI Studio / Vertex AI（Express Mode 或标准项目模式）构造 generateContent 端点。"""
+    if creds.provider == "vertex_ai":
+        if creds.vertex_project:
+            loc = (creds.vertex_location or "global").strip() or "global"
+            host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
+            return [
+                f"https://{host}/v1/projects/{creds.vertex_project}/locations/{loc}/publishers/google/models/{model_id}:generateContent",
+                f"https://{host}/v1beta1/projects/{creds.vertex_project}/locations/{loc}/publishers/google/models/{model_id}:generateContent",
+            ]
+        return [
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_id}:generateContent",
+            f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{model_id}:generateContent",
+        ]
+    return [f"{GEMINI_GEN_BASE}/{model_id}:generateContent"]
 
 
 @dataclass(slots=True)
@@ -82,10 +100,17 @@ class ReadOnlyWebSearch:
             return SearchResult(ok=False, error="未配置可用的联网搜索 API Key")
         return SearchResult(ok=False, error="; ".join(errors)[:160])
 
-    async def _search_gemini_grounding(self, *, query: str, spacetime_note: str) -> SearchResult:
-        api_key = self.config.get_gemini_api_key()
+    async def _search_gemini_grounding(
+        self,
+        *,
+        query: str,
+        spacetime_note: str,
+        provider: str | None = None,
+    ) -> SearchResult:
+        creds = self.config.resolve_gemini_credentials(provider=provider)
+        api_key = creds.api_key
         if not api_key:
-            return SearchResult(ok=False, error="缺少 GEMINI_API_KEY")
+            return SearchResult(ok=False, error=f"缺少 {creds.provider} API Key")
 
         models: list[str] = []
         for mid in (self.config.web_search_model, *_GEMINI_FALLBACK_MODELS):
@@ -101,7 +126,7 @@ class ReadOnlyWebSearch:
             f"用户问题：{query}"
         )
         payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "tools": [{"google_search": {}}],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 320},
         }
@@ -116,44 +141,44 @@ class ReadOnlyWebSearch:
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 for model_id in models[:2]:
-                    url = f"{GEMINI_GEN_BASE}/{model_id}:generateContent"
-                    async with session.post(url, json=payload, headers=headers) as resp:
-                        if resp.status == 404:
-                            last_err = f"HTTP 404 ({model_id})"
-                            continue
-                        if resp.status != 200:
-                            body = await resp.text()
-                            last_err = f"HTTP {resp.status}: {body[:100].replace(api_key, '***')}"
+                    for url in _grounding_urls(creds, model_id):
+                        async with session.post(url, json=payload, headers=headers) as resp:
+                            if resp.status == 404:
+                                last_err = f"HTTP 404 ({creds.provider}/{model_id})"
+                                continue
+                            if resp.status != 200:
+                                body = await resp.text()
+                                last_err = f"HTTP {resp.status}: {body[:100].replace(api_key, '***')}"
+                                return SearchResult(
+                                    ok=False,
+                                    provider=f"google_search:{creds.provider}:{model_id}",
+                                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                    error=last_err,
+                                )
+                            data = await resp.json()
+                            summary, sources = _extract_gemini_grounding(data)
+                            if not summary:
+                                last_err = "空摘要"
+                                return SearchResult(
+                                    ok=False,
+                                    provider=f"google_search:{creds.provider}:{model_id}",
+                                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                    error=last_err,
+                                )
                             return SearchResult(
-                                ok=False,
-                                provider=f"google_search:{model_id}",
+                                ok=True,
+                                summary=summary,
+                                sources=sources,
+                                provider=f"google_search:{creds.provider}:{model_id}",
                                 latency_ms=(time.perf_counter() - t0) * 1000.0,
-                                error=last_err,
                             )
-                        data = await resp.json()
-                        summary, sources = _extract_gemini_grounding(data)
-                        if not summary:
-                            last_err = "空摘要"
-                            return SearchResult(
-                                ok=False,
-                                provider=f"google_search:{model_id}",
-                                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                                error=last_err,
-                            )
-                        return SearchResult(
-                            ok=True,
-                            summary=summary,
-                            sources=sources,
-                            provider=f"google_search:{model_id}",
-                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        )
         except Exception as err:
             msg = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
             last_err = msg.replace(api_key, "***")[:120]
 
         return SearchResult(
             ok=False,
-            provider="google_search",
+            provider=f"google_search:{creds.provider}",
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             error=last_err or "检索失败",
         )

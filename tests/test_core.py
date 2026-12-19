@@ -1889,6 +1889,129 @@ class CoreTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_dual_gemini_credentials_endpoints_and_changelog_api(self) -> None:
+        import os
+        from unittest.mock import patch
+        from dafeiyu_lite.api_secrets import ApiSecretStore, mask_secret
+        from dafeiyu_lite.decision_client import _decision_endpoints
+        from dafeiyu_lite.web_search import _grounding_urls
+
+        self.assertEqual(mask_secret(""), "")
+        self.assertEqual(mask_secret("short"), "****")
+        self.assertEqual(mask_secret("AIzaSy1234567890ABCD"), "AIza••••ABCD")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                runtime_dir=root / "runtime",
+                db_path=root / "runtime" / "cred.sqlite3",
+                persona_path=root / "persona.md",
+                persona_backup_dir=root / "runtime" / "backups",
+                settings_path=root / "runtime" / "settings.json",
+                api_secrets_path=root / "runtime" / "api_secrets.json",
+                stickers_dir=root / "stickers",
+                agy_sandbox_dir=root / "runtime" / "agy",
+                codex_sandbox_dir=root / "runtime" / "codex",
+            )
+            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            hub = RuntimeHub(cfg, load_persisted=False)
+
+            # 1) 验证 AI Studio / Vertex AI Express / Vertex AI 项目模式端点构造
+            with patch.dict(
+                os.environ,
+                {
+                    "GEMINI_API_KEY": "env-ai-studio-key-1234",
+                    "GOOGLE_API_KEY": "",
+                    "VERTEX_API_KEY": "",
+                    "GOOGLE_CLOUD_API_KEY": "",
+                    "VERTEX_PROJECT": "",
+                    "GOOGLE_CLOUD_PROJECT": "",
+                },
+                clear=False,
+            ):
+                ai_c = cfg.resolve_gemini_credentials(provider="ai_studio")
+                self.assertEqual(ai_c.source, "env")
+                self.assertEqual(
+                    _decision_endpoints(ai_c),
+                    ["https://generativelanguage.googleapis.com/v1beta/decisions"],
+                )
+                self.assertEqual(
+                    _grounding_urls(ai_c, "gemini-3.5-flash-lite"),
+                    ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"],
+                )
+
+                # 2) WebUI API 保存 Vertex AI Express Key，绝不写入 settings.json，也不回显明文
+                async def _run() -> None:
+                    ui = WebUIServer(hub)
+                    async with TestClient(TestServer(ui.app)) as client:
+                        res_cl = await client.get("/api/changelog")
+                        self.assertEqual(res_cl.status, 200)
+                        d_cl = await res_cl.json()
+                        self.assertTrue(len(d_cl.get("releases") or []) >= 5)
+                        self.assertEqual(d_cl["releases"][0]["version"], __version__)
+
+                        res_save_vx = await client.post(
+                            "/api/gemini-credentials",
+                            json={
+                                "provider": "vertex_ai",
+                                "vertex_api_key": "vx-secret-key-9999ZZZZ",
+                                "vertex_project": "",
+                                "vertex_location": "global",
+                            },
+                        )
+                        self.assertEqual(res_save_vx.status, 200)
+                        raw_vx = await res_save_vx.text()
+                        self.assertNotIn("vx-secret-key-9999ZZZZ", raw_vx)
+                        d_vx = json.loads(raw_vx)["credentials"]
+                        self.assertEqual(d_vx["active_provider"], "vertex_ai")
+                        self.assertTrue(d_vx["active_ready"])
+                        self.assertEqual(d_vx["vertex_ai"]["source"], "webui")
+                        self.assertEqual(d_vx["vertex_ai"]["masked"], "vx-s••••ZZZZ")
+
+                        # settings.json 绝不含明文 Key
+                        settings_txt = cfg.settings_path.read_text(encoding="utf-8")
+                        self.assertNotIn("vx-secret-key-9999ZZZZ", settings_txt)
+                        self.assertIn("vertex_ai", settings_txt)
+
+                        # Express Mode 端点检查
+                        vx_exp = cfg.resolve_gemini_credentials(provider="vertex_ai")
+                        self.assertEqual(
+                            _decision_endpoints(vx_exp),
+                            ["https://aiplatform.googleapis.com/v1beta1/decisions"],
+                        )
+                        self.assertEqual(
+                            _grounding_urls(vx_exp, "gemini-3.5-flash-lite")[0],
+                            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent",
+                        )
+
+                        # 标准项目模式端点检查（us-central1）
+                        await client.post(
+                            "/api/gemini-credentials",
+                            json={
+                                "provider": "vertex_ai",
+                                "vertex_project": "demo-proj",
+                                "vertex_location": "us-central1",
+                            },
+                        )
+                        vx_proj = cfg.resolve_gemini_credentials(provider="vertex_ai")
+                        self.assertEqual(
+                            _decision_endpoints(vx_proj)[0],
+                            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/demo-proj/locations/us-central1/decisions",
+                        )
+                        self.assertEqual(
+                            _grounding_urls(vx_proj, "gemini-3.5-flash-lite")[0],
+                            "https://us-central1-aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite:generateContent",
+                        )
+
+                        # 清除 Vertex AI 控制台保存密钥后不再命中 webui 凭据
+                        res_del = await client.delete("/api/gemini-credentials?provider=vertex_ai")
+                        self.assertEqual(res_del.status, 200)
+                        d_after = (await res_del.json())["credentials"]
+                        self.assertFalse(d_after["vertex_ai"]["configured"])
+                        self.assertEqual(ApiSecretStore(cfg.api_secrets_path).load(), {})
+
+                asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ const TAB_TITLES = {
   memories: '记忆与上下文',
   guardrails: '合规与护栏',
   sandbox: '网页试聊沙箱',
+  changelog: '版本更新记录',
 };
 
 const state = {
@@ -34,6 +35,8 @@ const state = {
   personaSaving: false,
   statusRequest: 0,
   confirmResolve: null,
+  credProvider: 'ai_studio',
+  changelogLoaded: false,
 };
 
 const SANDBOX_IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
@@ -224,6 +227,7 @@ function switchTab(tabName, { updateHash = true } = {}) {
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
   if (tabName === 'guardrails') loadGuardrails();
+  if (tabName === 'changelog') loadChangelog();
 }
 
 /* ==================== 配额时间格式化与双池渲染 ==================== */
@@ -562,6 +566,7 @@ async function refreshAll({ silent = false } = {}) {
     }
 
     $('hdr-version').textContent = `v${s.version}`;
+    if ($('nav-changelog-ver')) $('nav-changelog-ver').textContent = `v${s.version}`;
     const qqEl = $('hdr-qq');
     qqEl.innerHTML = `<span class="dot ${s.qq_ready ? 'ok' : 'warn'}"></span>${s.qq_ready ? 'QQ 网关在线' : '仅 WebUI 模式'}`;
     qqEl.className = `badge ${s.qq_ready ? 'ok' : 'warn'}`;
@@ -1572,21 +1577,191 @@ async function loadGuardrails() {
     if ($('gr-search-threshold')) $('gr-search-threshold').value = g.web_search_threshold ?? 0.68;
     if ($('gr-patch-threshold')) $('gr-patch-threshold').value = g.decision_patch_threshold ?? 0.65;
     if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? 0.78;
-    const keyBadge = $('gr-decision-key-badge');
-    if (keyBadge) {
-      if (g.gemini_api_key_configured) {
-        keyBadge.className = 'badge ok';
-        keyBadge.textContent = 'Decision 2 已就绪';
-      } else {
-        keyBadge.className = 'badge warn';
-        keyBadge.textContent = '未配置 GEMINI_API_KEY · 订阅内降级';
-      }
-    }
     if (state.status?.spacetime?.note) {
       $('gr-spacetime-preview').textContent = state.status.spacetime.note;
     }
+    await loadGeminiCredentials();
   } catch (e) {
     showToast(`护栏配置加载失败：${e.message}`, 'err');
+  }
+}
+
+/* ==================== 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI） ==================== */
+function renderCredProviderTabs(provider) {
+  state.credProvider = provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
+  document.querySelectorAll('#cred-provider-pills .filter-pill').forEach((p) => {
+    p.classList.toggle('active', p.dataset.credProvider === state.credProvider);
+  });
+  if ($('cred-panel-ai-studio')) $('cred-panel-ai-studio').hidden = state.credProvider !== 'ai_studio';
+  if ($('cred-panel-vertex-ai')) $('cred-panel-vertex-ai').hidden = state.credProvider !== 'vertex_ai';
+}
+
+function renderGeminiCredentialsSummary(data) {
+  if (!data) return;
+  const activeProv = data.active_provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
+  renderCredProviderTabs(activeProv);
+
+  const srcText = (src) => (src === 'webui' ? '控制台密钥文件' : src === 'env' ? '环境变量' : '未配置');
+  const ai = data.ai_studio || {};
+  const vx = data.vertex_ai || {};
+  if ($('cred-ai-studio-status')) {
+    $('cred-ai-studio-status').textContent = ai.configured
+      ? `状态：已配置（${srcText(ai.source)} · ${ai.masked}）${activeProv === 'ai_studio' ? ' · 当前启用' : ''}`
+      : '状态：未配置（可在此录入或通过 GEMINI_API_KEY 环境变量提供）';
+  }
+  if ($('cred-vertex-status')) {
+    const modeLabel = vx.project ? `项目模式 ${vx.project} / ${vx.location || 'global'}` : 'Express Mode 全局端点';
+    $('cred-vertex-status').textContent = vx.configured
+      ? `状态：已配置（${srcText(vx.source)} · ${vx.masked} · ${modeLabel}）${activeProv === 'vertex_ai' ? ' · 当前启用' : ''}`
+      : '状态：未配置（可填写 Express Mode Key，或再补 Project ID / Location）';
+  }
+  if ($('cred-vertex-project')) $('cred-vertex-project').value = vx.project || '';
+  if ($('cred-vertex-location')) $('cred-vertex-location').value = vx.location || 'global';
+
+  const keyBadge = $('gr-decision-key-badge');
+  if (keyBadge) {
+    const provName = activeProv === 'vertex_ai' ? 'Vertex AI' : 'AI Studio';
+    if (data.active_ready) {
+      keyBadge.className = 'badge ok';
+      keyBadge.textContent = `${provName} 已就绪`;
+    } else {
+      keyBadge.className = 'badge warn';
+      keyBadge.textContent = `${provName} 未配置 · 订阅内降级`;
+    }
+  }
+}
+
+async function loadGeminiCredentials() {
+  try {
+    const data = await api('/api/gemini-credentials');
+    renderGeminiCredentialsSummary(data);
+  } catch (e) {
+    if ($('gr-decision-key-badge')) {
+      $('gr-decision-key-badge').className = 'badge warn';
+      $('gr-decision-key-badge').textContent = '凭据状态读取失败';
+    }
+  }
+}
+
+async function saveGeminiCredentials() {
+  const btn = $('btn-cred-save');
+  const prov = state.credProvider || 'ai_studio';
+  const payload = { provider: prov };
+  if (prov === 'ai_studio') {
+    const val = $('cred-ai-studio-key')?.value.trim() || '';
+    if (val) payload.ai_studio_api_key = val;
+  } else {
+    const val = $('cred-vertex-key')?.value.trim() || '';
+    if (val) payload.vertex_api_key = val;
+    payload.vertex_project = $('cred-vertex-project')?.value.trim() || '';
+    payload.vertex_location = $('cred-vertex-location')?.value.trim() || 'global';
+  }
+  btn.disabled = true;
+  try {
+    const res = await api('/api/gemini-credentials', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if ($('cred-ai-studio-key')) $('cred-ai-studio-key').value = '';
+    if ($('cred-vertex-key')) $('cred-vertex-key').value = '';
+    renderGeminiCredentialsSummary(res.credentials);
+    showToast(`已保存并切换至 ${prov === 'vertex_ai' ? 'Google Cloud Vertex AI' : 'Google AI Studio'}`, 'ok');
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`保存凭据失败：${e.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testGeminiCredentials() {
+  const btn = $('btn-cred-test');
+  const out = $('cred-test-result');
+  const prov = state.credProvider || 'ai_studio';
+  btn.disabled = true;
+  if (out) {
+    out.hidden = false;
+    out.className = 'cred-test-result';
+    out.textContent = '正在探测连通性…';
+  }
+  try {
+    const res = await fetch('/api/gemini-credentials/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: prov }),
+    }).then((r) => r.json());
+    if (out) {
+      out.hidden = false;
+      out.className = `cred-test-result ${res.ok ? 'ok' : 'err'}`;
+      out.textContent = res.detail || (res.ok ? '连通成功' : '连通失败');
+    }
+    showToast(res.ok ? 'Gemini API 连通正常' : `连通测试未通过：${res.detail || '请检查 Key'}`, res.ok ? 'ok' : 'err');
+  } catch (e) {
+    if (out) {
+      out.hidden = false;
+      out.className = 'cred-test-result err';
+      out.textContent = `测试失败：${e.message}`;
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function clearGeminiCredentials() {
+  const prov = state.credProvider || 'ai_studio';
+  const label = prov === 'vertex_ai' ? 'Google Cloud Vertex AI' : 'Google AI Studio';
+  const ok = await askConfirm({
+    title: `清除 ${label} 已存密钥？`,
+    desc: '将移除控制台独立密钥文件中保存的该渠道凭据（不影响服务器环境变量）。',
+    okText: '确认清除',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api(`/api/gemini-credentials?provider=${encodeURIComponent(prov)}`, { method: 'DELETE' });
+    renderGeminiCredentialsSummary(res.credentials);
+    showToast(`已清除 ${label} 控制台密钥`, 'ok');
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`清除失败：${e.message}`, 'err');
+  }
+}
+
+/* ==================== 版本更新记录 ==================== */
+async function loadChangelog(force = false) {
+  const box = $('changelog-list');
+  if (!box) return;
+  if (state.changelogLoaded && !force) return;
+  try {
+    const res = await fetch(`/api/changelog${ASSET_VER_QUERY}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const releases = Array.isArray(data.releases) ? data.releases : [];
+    if (!releases.length) {
+      box.innerHTML = '<div class="empty-state">暂无更新记录</div>';
+      return;
+    }
+    box.innerHTML = releases.map((rel, idx) => {
+      const items = (rel.highlights || []).map((h) => `<li>${esc(h)}</li>`).join('');
+      const badgeCls = idx === 0 ? 'ok' : 'gemini';
+      return `
+        <article class="changelog-card ${idx === 0 ? 'is-latest' : ''}">
+          <div class="row-between changelog-card-head">
+            <div class="row" style="gap:8px;">
+              <span class="badge ${badgeCls} tabular">v${esc(rel.version)}</span>
+              ${rel.tag ? `<span class="badge">${esc(rel.tag)}</span>` : ''}
+              <strong class="changelog-card-title">${esc(rel.title)}</strong>
+            </div>
+            <time class="muted tabular" style="font-size:12px;">${esc(rel.date || '')}</time>
+          </div>
+          <ul class="changelog-highlights">${items}</ul>
+        </article>
+      `;
+    }).join('');
+    state.changelogLoaded = true;
+  } catch (e) {
+    box.innerHTML = `<div class="empty-state">更新记录加载失败：${esc(e.message)}</div>`;
   }
 }
 
@@ -1931,6 +2106,23 @@ function bindEvents() {
     });
   });
   $('btn-save-guardrails').addEventListener('click', saveGuardrails);
+  $('cred-provider-pills')?.addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-cred-provider]');
+    if (!pill) return;
+    renderCredProviderTabs(pill.dataset.credProvider);
+    if ($('cred-test-result')) $('cred-test-result').hidden = true;
+  });
+  $('btn-cred-save')?.addEventListener('click', saveGeminiCredentials);
+  $('btn-cred-test')?.addEventListener('click', testGeminiCredentials);
+  $('btn-cred-clear')?.addEventListener('click', clearGeminiCredentials);
+  $('btn-changelog-refresh')?.addEventListener('click', () => loadChangelog(true));
+  $('hdr-version')?.addEventListener('click', () => switchTab('changelog'));
+  $('hdr-version')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      switchTab('changelog');
+    }
+  });
   $('btn-edit-spacetime').addEventListener('click', () => {
     switchTab('guardrails');
     setTimeout(() => {

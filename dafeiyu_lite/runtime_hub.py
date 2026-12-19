@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
+from .api_secrets import ApiSecretStore, VALID_GEMINI_PROVIDERS
 from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyRequest
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
 from .config import AppConfig
@@ -428,9 +429,80 @@ class RuntimeHub:
             "web_search_threshold": self.config.web_search_threshold,
             "web_search_model": self.config.web_search_model,
             "web_search_timeout_sec": self.config.web_search_timeout_sec,
+            "gemini_api_provider": self.config.gemini_api_provider,
             "gemini_api_key_configured": self.config.has_gemini_api_key(),
             "tavily_api_key_configured": self.config.has_tavily_api_key(),
         }
+
+    # ---------- 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI，严格脱敏） ----------
+
+    def get_gemini_credentials_summary(self) -> dict:
+        return self.config.get_gemini_credentials_summary()
+
+    def update_gemini_credentials(self, payload: dict) -> dict:
+        if "provider" in payload:
+            prov = str(payload.get("provider") or "").strip().lower()
+            if prov not in VALID_GEMINI_PROVIDERS:
+                raise ValueError(f"不支持的 Gemini API 渠道: {prov}")
+            self.config.gemini_api_provider = prov
+            self.config.save_persisted_settings()
+
+        ai_key = None
+        if "ai_studio_api_key" in payload:
+            cand = str(payload.get("ai_studio_api_key") or "").strip()
+            if cand:
+                ai_key = cand
+        vx_key = None
+        if "vertex_api_key" in payload:
+            cand = str(payload.get("vertex_api_key") or "").strip()
+            if cand:
+                vx_key = cand
+        vx_project = None
+        if "vertex_project" in payload:
+            vx_project = str(payload.get("vertex_project") or "").strip()[:120]
+        vx_location = None
+        if "vertex_location" in payload:
+            vx_location = str(payload.get("vertex_location") or "").strip()[:60] or "global"
+
+        if any(v is not None for v in (ai_key, vx_key, vx_project, vx_location)):
+            ApiSecretStore(self.config.api_secrets_path).update(
+                ai_studio_api_key=ai_key,
+                vertex_api_key=vx_key,
+                vertex_project=vx_project,
+                vertex_location=vx_location,
+            )
+        return self.get_gemini_credentials_summary()
+
+    def clear_gemini_credentials(self, provider: str) -> dict:
+        clean = (provider or "").strip().lower()
+        if clean not in VALID_GEMINI_PROVIDERS:
+            raise ValueError(f"不支持的 Gemini API 渠道: {clean}")
+        ApiSecretStore(self.config.api_secrets_path).clear_provider(clean)
+        return self.get_gemini_credentials_summary()
+
+    async def test_gemini_credentials(self, provider: str | None = None) -> dict:
+        target = (provider or self.config.gemini_api_provider or "ai_studio").strip().lower()
+        if target not in VALID_GEMINI_PROVIDERS:
+            raise ValueError(f"不支持的 Gemini API 渠道: {target}")
+        res = await self.decision_client.test_connection(provider=target)
+        if not res.get("ok") and target == "vertex_ai" and "404" in str(res.get("detail") or ""):
+            sr = await self.web_searcher._search_gemini_grounding(
+                query="今天星期几",
+                spacetime_note="",
+                provider="vertex_ai",
+            )
+            if sr.ok:
+                return {
+                    "ok": True,
+                    "provider": target,
+                    "endpoint_mode": res.get("endpoint_mode", "express"),
+                    "latency_ms": round(sr.latency_ms, 1),
+                    "detail": (
+                        f"Vertex AI 联网查证已连通（{sr.provider}），"
+                        "但当前区域的 Decisions API 端点返回 404（可切回 AI Studio 使用 Decision 2）"
+                    ),
+                }
+        return res
 
     # ---------- 三级容灾路由与短熔断管理 ----------
 
@@ -1053,6 +1125,7 @@ class RuntimeHub:
                 "decision_model": self.config.decision_model,
                 "decision_memory_rerank": self.config.decision_memory_rerank,
                 "decision_key_configured": self.config.has_gemini_api_key(),
+                "gemini_api_provider": self.config.gemini_api_provider,
                 "web_search_enabled": self.config.web_search_enabled,
                 "web_search_available": self.web_searcher.is_available(),
             },

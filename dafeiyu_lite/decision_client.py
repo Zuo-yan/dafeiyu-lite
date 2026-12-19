@@ -8,10 +8,25 @@ from typing import Iterable
 
 import aiohttp
 
+from .api_secrets import GeminiApiCredentials
 from .config import AppConfig
 from .storage import MemoryRecord, TurnRecord
 
 DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+
+def _decision_endpoints(creds: GeminiApiCredentials) -> list[str]:
+    """根据 AI Studio / Vertex AI（Express Mode 或标准项目模式）构造 Decisions API 候选端点。"""
+    if creds.provider == "vertex_ai":
+        if creds.vertex_project:
+            loc = (creds.vertex_location or "global").strip() or "global"
+            host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
+            return [
+                f"https://{host}/v1beta1/projects/{creds.vertex_project}/locations/{loc}/decisions",
+                "https://aiplatform.googleapis.com/v1beta1/decisions",
+            ]
+        return ["https://aiplatform.googleapis.com/v1beta1/decisions"]
+    return [DECISIONS_ENDPOINT]
 
 
 @dataclass(slots=True)
@@ -129,7 +144,7 @@ def _format_recent_turns_brief(recent_turns: Iterable[TurnRecord], *, limit: int
 class GeminiDecisionClient:
     """基于 aiohttp 的轻量 Gemini Decision 2 REST 客户端（零常驻进程，严格 Fail-Open）。"""
 
-    def __init__(self, config: AppConfig, *, endpoint: str = DECISIONS_ENDPOINT) -> None:
+    def __init__(self, config: AppConfig, *, endpoint: str | None = None) -> None:
         self.config = config
         self.endpoint = endpoint
         self.last_error: str = ""
@@ -143,10 +158,14 @@ class GeminiDecisionClient:
         input_text: str,
         questions: dict,
         timeout_sec: float = 6.0,
+        credentials: GeminiApiCredentials | None = None,
     ) -> DecisionResponse | None:
         """发送单次并行多题判别请求；无 Key、超时或接口异常时安全返回 None。"""
-        api_key = self.config.get_gemini_api_key()
-        if not self.config.decision_enabled or not api_key or not questions:
+        creds = credentials or self.config.resolve_gemini_credentials()
+        api_key = creds.api_key
+        if not api_key or not questions:
+            return None
+        if credentials is None and not self.config.decision_enabled:
             return None
 
         payload = {
@@ -158,16 +177,22 @@ class GeminiDecisionClient:
             "x-goog-api-key": api_key,
             "Content-Type": "application/json",
         }
+        endpoints = [self.endpoint] if self.endpoint else _decision_endpoints(creds)
         t0 = time.perf_counter()
+        data = None
         try:
             timeout = aiohttp.ClientTimeout(total=max(1.5, float(timeout_sec)))
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(self.endpoint, json=payload, headers=headers) as resp:
-                    if resp.status != 200:
-                        body = await resp.text()
-                        self.last_error = f"HTTP {resp.status}: {body[:120].replace(api_key, '***')}"
-                        return None
-                    data = await resp.json()
+                for idx, url in enumerate(endpoints):
+                    async with session.post(url, json=payload, headers=headers) as resp:
+                        if resp.status == 404 and idx + 1 < len(endpoints):
+                            continue
+                        if resp.status != 200:
+                            body = await resp.text()
+                            self.last_error = f"HTTP {resp.status}: {body[:120].replace(api_key, '***')}"
+                            return None
+                        data = await resp.json()
+                        break
         except Exception as err:
             msg = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
             self.last_error = msg.replace(api_key, "***")[:120]
@@ -186,6 +211,44 @@ class GeminiDecisionClient:
             input_tokens=in_tokens,
             model=payload["model"],
         )
+
+    async def test_connection(self, *, provider: str | None = None) -> dict:
+        """发送极简 1 题 noul 探测目标渠道（0 输出 Token），绝不回显 API Key。"""
+        creds = self.config.resolve_gemini_credentials(provider=provider)
+        if not creds.configured:
+            return {
+                "ok": False,
+                "provider": creds.provider,
+                "endpoint_mode": creds.endpoint_mode,
+                "latency_ms": 0.0,
+                "detail": "该渠道尚未配置 API Key",
+            }
+        res = await self.evaluate(
+            input_text="连通性探测：你好。",
+            questions={
+                "ping": {
+                    "type": "noul",
+                    "instructions": "这段文本是否包含中文问候语？",
+                }
+            },
+            timeout_sec=8.0,
+            credentials=creds,
+        )
+        if res is None:
+            return {
+                "ok": False,
+                "provider": creds.provider,
+                "endpoint_mode": creds.endpoint_mode,
+                "latency_ms": 0.0,
+                "detail": self.last_error or "请求失败",
+            }
+        return {
+            "ok": True,
+            "provider": creds.provider,
+            "endpoint_mode": creds.endpoint_mode,
+            "latency_ms": round(res.latency_ms, 1),
+            "detail": f"决策端点连通成功（{res.model}，耗时 {round(res.latency_ms, 1)} ms）",
+        }
 
     async def preflight(
         self,

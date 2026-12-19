@@ -30,6 +30,7 @@ LOGIN_ASSET_FILES: dict[str, tuple[str, str, str]] = {
     "sprite_idle.webp": ("sprite_idle.webp", "image/webp", "public, max-age=86400"),
     "sprite_float.webp": ("sprite_float.webp", "image/webp", "public, max-age=86400"),
     "portal_whoosh.mp3": ("portal_whoosh.mp3", "audio/mpeg", "public, max-age=86400"),
+    "changelog.json": ("changelog.json", "application/json; charset=utf-8", "no-cache"),
 }
 LOGIN_ROUTES: dict[str, str] = {
     "water": "/",
@@ -82,6 +83,13 @@ LOGIN_PAGE = """<!doctype html>
     </div>
 
     <div class="hud-right">
+      <button type="button" class="changelog-btn" id="changelog-open-btn" aria-haspopup="dialog" aria-controls="changelog-modal">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>
+        </svg>
+        <span>更新记录</span>
+        <em class="changelog-ver-pill">v__ASSET_VERSION__</em>
+      </button>
       <button type="button" class="quick-login-btn" id="quick-login-btn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <rect x="4" y="11" width="16" height="10" rx="2.5"/>
@@ -128,6 +136,23 @@ LOGIN_PAGE = """<!doctype html>
           </svg>
         </button>
       </form>
+    </div>
+  </section>
+
+  <section class="changelog-modal" id="changelog-modal" role="dialog" aria-modal="true" aria-labelledby="changelog-modal-title" hidden>
+    <div class="changelog-dialog-card" id="changelog-dialog-card">
+      <button type="button" class="modal-close-btn" id="changelog-close-btn" aria-label="关闭更新记录">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18"/>
+        </svg>
+      </button>
+      <div class="changelog-modal-head">
+        <h2 id="changelog-modal-title">大肥鱼海屿更新手账</h2>
+        <p class="auth-sub">查看控制台与庭院登录页的历次版本更新内容</p>
+      </div>
+      <div class="login-changelog-list" id="login-changelog-list">
+        <p class="changelog-loading">正在翻阅更新手账…</p>
+      </div>
     </div>
   </section>
 

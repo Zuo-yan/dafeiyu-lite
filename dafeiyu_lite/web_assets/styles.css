@@ -2818,6 +2818,101 @@ tbody tr:hover td {
   border-top: 1px dashed var(--border);
 }
 
+/* ==================== Gemini API 双渠道凭据面板与更新记录时间线 ==================== */
+.version-link {
+  cursor: pointer;
+}
+
+.cred-subpanel {
+  margin: 12px 0 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #f4f9ff, #ffffff);
+  border: 1px solid rgba(46, 111, 179, 0.22);
+}
+
+.cred-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.cred-status-line {
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.cred-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.cred-test-result {
+  font-size: 12px;
+  color: var(--text-soft);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.cred-test-result.ok {
+  color: #107b62;
+  background: var(--green-soft);
+  border-color: rgba(30, 168, 137, 0.35);
+}
+
+.cred-test-result.err {
+  color: #b43c65;
+  background: rgba(220, 83, 110, 0.12);
+  border-color: rgba(220, 83, 110, 0.34);
+}
+
+.changelog-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.changelog-card {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.changelog-card.is-latest {
+  background: linear-gradient(135deg, #f2fbf7, #ffffff);
+  border-color: rgba(30, 168, 137, 0.38);
+}
+
+.changelog-card-head {
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.changelog-card-title {
+  font-size: 14px;
+  color: var(--text);
+}
+
+.changelog-highlights {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-soft);
+}
+
+.changelog-highlights li + li {
+  margin-top: 4px;
+}
+
 .badge.learned {
   background: var(--green-soft);
   color: #107b62;

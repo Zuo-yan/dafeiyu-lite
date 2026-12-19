@@ -17,7 +17,7 @@
       <div class="brand-meta">
         <div class="brand-title">
           <span>大肥鱼 Lite</span>
-          <span id="hdr-version" class="badge gemini tabular">v-</span>
+          <span id="hdr-version" class="badge gemini tabular version-link" role="button" tabindex="0" title="点击查看版本更新记录">v-</span>
         </div>
         <div class="brand-sub">肥鱼海屿手账</div>
       </div>
@@ -61,6 +61,13 @@
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>
         </svg>
         <span>网页试聊沙箱</span>
+      </button>
+      <button class="nav-item" data-tab="changelog" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>
+        </svg>
+        <span>更新记录</span>
+        <span id="nav-changelog-ver" class="nav-count tabular">v-</span>
       </button>
     </nav>
 
@@ -736,7 +743,50 @@
                 <h3>Gemini Decision 2 解耦审校与只读联网查证</h3>
                 <span id="gr-decision-key-badge" class="badge">检测密钥中…</span>
               </div>
-              <span class="muted" style="font-size:12px;">API Key 仅读环境变量 · 异常或未配置自动 Fail-Open 降级</span>
+              <span class="muted" style="font-size:12px;">支持 AI Studio / Vertex AI 双渠道 · 凭据独立加密权限落盘且严格脱敏</span>
+            </div>
+
+            <div id="gemini-credentials-panel" class="cred-subpanel">
+              <div class="row-between" style="gap:10px; flex-wrap:wrap;">
+                <strong style="font-size:13px;">Gemini API 接入凭据</strong>
+                <div class="filter-pills" id="cred-provider-pills">
+                  <button class="filter-pill active" data-cred-provider="ai_studio" type="button">Google AI Studio</button>
+                  <button class="filter-pill" data-cred-provider="vertex_ai" type="button">Google Cloud Vertex AI</button>
+                </div>
+              </div>
+
+              <div id="cred-panel-ai-studio" class="cred-fields">
+                <div class="cred-status-line" id="cred-ai-studio-status">正在读取凭据状态…</div>
+                <div>
+                  <label class="field-label" for="cred-ai-studio-key">Google AI Studio API Key（留空保存不覆盖已有密钥）</label>
+                  <input id="cred-ai-studio-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 AIza... / Google AI Studio API Key" />
+                </div>
+              </div>
+
+              <div id="cred-panel-vertex-ai" class="cred-fields" hidden>
+                <div class="cred-status-line" id="cred-vertex-status">正在读取凭据状态…</div>
+                <div class="spacetime-form-grid">
+                  <div style="grid-column: span 2;">
+                    <label class="field-label" for="cred-vertex-key">Vertex AI API Key（Express Mode 仅填此项即可；留空不覆盖）</label>
+                    <input id="cred-vertex-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 Vertex AI Express Mode / GCP API Key" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="cred-vertex-project">GCP Project ID（可选，留空走 Express Mode）</label>
+                    <input id="cred-vertex-project" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="例如：my-gcp-project" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="cred-vertex-location">Vertex Location（默认 global）</label>
+                    <input id="cred-vertex-location" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="global / us-central1" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="cred-actions-row">
+                <button id="btn-cred-save" class="btn btn-primary btn-sm" type="button">保存并启用该渠道</button>
+                <button id="btn-cred-test" class="btn btn-secondary btn-sm" type="button">测试连通性</button>
+                <button id="btn-cred-clear" class="btn btn-danger btn-sm" type="button">清除已存密钥</button>
+                <span id="cred-test-result" class="cred-test-result" hidden></span>
+              </div>
             </div>
             <div class="spacetime-form-grid">
               <div>
@@ -849,6 +899,22 @@
                 <button id="sb-send-btn" class="btn btn-primary" type="button">发送</button>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 7. 版本更新记录 ==================== -->
+      <section id="tab-changelog" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">大肥鱼手账 · 版本更新记录</h2>
+              <div class="card-desc">与登录页共用同一份公开版本时间线，记录每次核心功能与体验演进</div>
+            </div>
+            <button id="btn-changelog-refresh" class="btn btn-secondary btn-sm" type="button">刷新记录</button>
+          </div>
+          <div id="changelog-list" class="changelog-timeline">
+            <div class="empty-state">正在翻阅海屿更新手账…</div>
           </div>
         </div>
       </section>
