@@ -24,13 +24,23 @@
     </div>
 
     <nav class="nav-list" aria-label="控制台模块">
+      <div class="nav-group-label" aria-hidden="true">监控与调度</div>
       <button class="nav-item active" data-tab="overview" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/>
           <rect x="14" y="14" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/>
         </svg>
-        <span>总览与模型调度</span>
+        <span>运行总览</span>
       </button>
+      <button class="nav-item" data-tab="models" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 1v3m6-3v3M9 20v3m6-3v3M20 9h3m-3 6h3M1 9h3m-3 6h3"/>
+        </svg>
+        <span>模型与接口</span>
+        <span id="nav-models-badge" class="nav-count tabular">待检</span>
+      </button>
+
+      <div class="nav-group-label" aria-hidden="true">内容与陪伴</div>
       <button class="nav-item" data-tab="persona" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>
@@ -50,17 +60,19 @@
         </svg>
         <span>记忆与上下文</span>
       </button>
-      <button class="nav-item" data-tab="guardrails" type="button">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>
-        </svg>
-        <span>合规与护栏</span>
-      </button>
       <button class="nav-item" data-tab="sandbox" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>
         </svg>
         <span>网页试聊沙箱</span>
+      </button>
+
+      <div class="nav-group-label" aria-hidden="true">系统与安全</div>
+      <button class="nav-item" data-tab="guardrails" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>
+        </svg>
+        <span>合规与护栏</span>
       </button>
       <button class="nav-item" data-tab="changelog" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -103,7 +115,7 @@
             <circle cx="8.5" cy="12" r="1.1" fill="#ffffff"/>
           </svg>
         </span>
-        <h1 id="page-title" class="page-heading">总览与模型调度</h1>
+        <h1 id="page-title" class="page-heading">运行总览</h1>
       </div>
       <div class="topbar-right">
         <button id="btn-pet-toggle" class="badge ok pet-toggle-btn" type="button" title="切换大肥鱼自主漫步与操作陪伴开关" aria-pressed="true">
@@ -116,7 +128,7 @@
     </header>
 
     <main class="content-wrap">
-      <!-- ==================== 1. 总览与模型调度 ==================== -->
+      <!-- ==================== 1. 运行总览 ==================== -->
       <section id="tab-overview" class="tab-panel active">
         <!-- 首行非对称 Bento 双卡：大肥鱼迎宾手账主卡 + 双地时空航空明信片 -->
         <div class="overview-bento-top">
@@ -128,7 +140,7 @@
                   <h2>大肥鱼控制台</h2>
                   <span class="hero-tag">COASTAL JOURNAL</span>
                 </div>
-                <p>深海小女仆的日常调度手账 · 模型路由与订阅配额观测</p>
+                <p>深海小女仆的日常运行观测手账 · 实时状态、双池配额与推理脉搏</p>
                 <div class="sync-line">
                   <label title="每 30 秒同步总览"><input id="auto-sync" type="checkbox" checked /> 自动同步</label>
                   <time id="sync-time">等待同步</time>
@@ -321,92 +333,7 @@
           <div class="quota-footer"><span id="ov-threshold-tip"></span><span class="ring-key">外环 · 5 小时　内环 · 本周</span></div>
         </section>
 
-        <!-- 第三行：模型调度矩阵 + 容灾路由拓扑 -->
-        <div class="overview-grid">
-          <div class="card model-dispatch-card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">模型调度矩阵</h2>
-                <div class="card-desc">选择官方协议、模型家族与推理档位</div>
-              </div>
-              <button id="btn-reset-sessions" class="btn btn-secondary btn-sm" type="button">重置会话</button>
-            </div>
-
-            <div id="backend-pills" class="backend-pills"></div>
-            <div id="model-matrix"></div>
-
-            <div class="switch-bar">
-              <div id="switch-summary" class="switch-summary">正在加载可用模型...</div>
-              <button id="btn-switch-backend" class="btn btn-primary" type="button" disabled>立即热切换并持久化</button>
-            </div>
-          </div>
-
-          <div class="card failover-panel">
-            <div class="routing-box">
-              <div class="row-between" style="margin-bottom:12px;">
-                <div>
-                  <div class="row" style="gap:8px;">
-                    <h2 class="card-title">容灾路由拓扑</h2>
-                    <span id="rt-status-badge" class="badge ok">已开启</span>
-                  </div>
-                  <div class="muted" style="margin-top:3px;">主模型超时、报错或额度池触线时，自动按链路回退并短熔断冷却</div>
-                </div>
-                <label class="toggle-switch" title="开启或关闭自动容灾路由">
-                  <input type="checkbox" aria-label="启用自动容灾路由" id="rt-enabled" checked />
-                  <span class="toggle-slider"></span>
-                </label>
-              </div>
-
-              <div id="rt-chain-visual" class="routing-chain"></div>
-              <div id="rt-cooldown-bar" class="routing-cooldowns" style="display:none;"></div>
-
-              <div class="routing-controls">
-                <div>
-                  <label class="field-label" for="rt-fallback-1">一级备选（跨池首选）</label>
-                  <select id="rt-fallback-1" class="select"></select>
-                </div>
-                <div>
-                  <label class="field-label" for="rt-fallback-2">二级保底模型</label>
-                  <select id="rt-fallback-2" class="select"></select>
-                </div>
-                <div class="row" style="align-self:end;">
-                  <button id="btn-save-routing" class="btn btn-secondary" type="button">保存路由链</button>
-                </div>
-              </div>
-
-              <div class="routing-health-panel" aria-label="链路执勤脉搏">
-                <div class="routing-health-head">
-                  <span class="routing-health-title">链路执勤脉搏（最近 30 轮）</span>
-                  <div class="health-legend" aria-hidden="true">
-                    <span class="hl-item"><i class="hl-dot ok"></i>直出</span>
-                    <span class="hl-item"><i class="hl-dot routed"></i>接管</span>
-                    <span class="hl-item"><i class="hl-dot err"></i>异常</span>
-                  </div>
-                </div>
-                <div class="routing-health-stats">
-                  <div class="rh-stat">
-                    <span class="rh-k">近 30 轮成功率</span>
-                    <strong id="rt-health-rate" class="rh-v tabular">待采样</strong>
-                  </div>
-                  <div class="rh-stat">
-                    <span class="rh-k">跨池容灾接管</span>
-                    <strong id="rt-health-fallback" class="rh-v tabular">0 次回退</strong>
-                  </div>
-                  <div class="rh-stat">
-                    <span class="rh-k">耗时分布（均值/峰值）</span>
-                    <strong id="rt-health-latency" class="rh-v tabular">—</strong>
-                  </div>
-                </div>
-                <div class="heartbeat-wrap">
-                  <div id="rt-heartbeat-strip" class="heartbeat-strip" role="list" aria-label="最近 24 轮调用状态条"></div>
-                  <div class="heartbeat-axis"><span>较早</span><span>最近 24 轮调用心跳 · 最新</span></div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 第四行：全宽横向执勤手账仪表带（防线摘要 + 桌宠互动 + 快捷直达） -->
+        <!-- 第三行：全宽横向执勤手账仪表带（防线摘要 + 桌宠互动 + 快捷直达） -->
         <section class="card duty-card duty-strip-card" aria-label="执勤手账与快捷入口">
           <div class="duty-strip-head">
             <div class="section-heading">
@@ -427,6 +354,7 @@
               </div>
               <span class="duty-sep" aria-hidden="true"></span>
               <div class="duty-shortcuts">
+                <button id="btn-quick-models" class="btn btn-secondary btn-sm" type="button">模型与接口</button>
                 <button id="btn-quick-persona" class="btn btn-secondary btn-sm" type="button">调整极简人设</button>
                 <button id="btn-quick-stickers" class="btn btn-secondary btn-sm" type="button">管理表情包库</button>
                 <button id="btn-quick-sandbox" class="btn btn-primary btn-sm" type="button">去沙箱试聊</button>
@@ -454,7 +382,7 @@
           </div>
         </section>
 
-        <!-- 第五行：最近推理记录 -->
+        <!-- 第四行：最近推理记录 -->
         <div class="card">
           <div class="card-header">
             <div class="row" style="gap:10px;">
@@ -480,6 +408,292 @@
                 <tr><td colspan="7" class="empty-state">暂无调用记录</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 2. 模型与接口 ==================== -->
+      <section id="tab-models" class="tab-panel">
+        <div class="card models-hub-bar">
+          <div class="models-hub-top">
+            <div>
+              <h2 class="card-title">模型分配与外部接口</h2>
+              <div class="card-desc">统一管理主对话引擎、跨池容灾路由、审校与联网查证模型，以及外部 Gemini API 凭据</div>
+            </div>
+            <div class="models-summary-pills">
+              <span class="models-summary-chip">
+                <span class="msc-label">主模型</span>
+                <strong id="models-summary-primary" class="msc-val">—</strong>
+              </span>
+              <span class="models-summary-chip">
+                <span class="msc-label">审校与联网</span>
+                <strong id="models-summary-review" class="msc-val">—</strong>
+              </span>
+              <span class="models-summary-chip">
+                <span class="msc-label">API 凭据</span>
+                <strong id="models-summary-api" class="msc-val">检测中…</strong>
+              </span>
+            </div>
+          </div>
+
+          <div id="models-subtabs" class="segmented-tabs" role="tablist" aria-label="模型与接口子模块">
+            <button class="seg-tab active" role="tab" aria-selected="true" aria-controls="models-sub-dispatch" data-models-sub="dispatch" type="button">主模型与容灾路由</button>
+            <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-review" data-models-sub="review" type="button">审校与联网分配</button>
+            <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-credentials" data-models-sub="credentials" type="button">API 接入凭据</button>
+          </div>
+        </div>
+
+        <!-- 子面板 1：主模型与容灾路由 -->
+        <div id="models-sub-dispatch" class="models-subpanel active" role="tabpanel">
+          <div class="overview-grid">
+            <div class="card model-dispatch-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">模型调度矩阵</h2>
+                  <div class="card-desc">选择官方协议、模型家族与推理档位</div>
+                </div>
+                <button id="btn-reset-sessions" class="btn btn-secondary btn-sm" type="button">重置会话</button>
+              </div>
+
+              <div id="backend-pills" class="backend-pills"></div>
+              <div id="model-matrix"></div>
+
+              <div class="switch-bar">
+                <div id="switch-summary" class="switch-summary">正在加载可用模型...</div>
+                <button id="btn-switch-backend" class="btn btn-primary" type="button" disabled>立即热切换并持久化</button>
+              </div>
+            </div>
+
+            <div class="card failover-panel">
+              <div class="routing-box">
+                <div class="row-between" style="margin-bottom:12px;">
+                  <div>
+                    <div class="row" style="gap:8px;">
+                      <h2 class="card-title">容灾路由拓扑</h2>
+                      <span id="rt-status-badge" class="badge ok">已开启</span>
+                    </div>
+                    <div class="muted" style="margin-top:3px;">主模型超时、报错或额度池触线时，自动按链路回退并短熔断冷却</div>
+                  </div>
+                  <label class="toggle-switch" title="开启或关闭自动容灾路由">
+                    <input type="checkbox" aria-label="启用自动容灾路由" id="rt-enabled" checked />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+
+                <div id="rt-chain-visual" class="routing-chain"></div>
+                <div id="rt-cooldown-bar" class="routing-cooldowns" style="display:none;"></div>
+
+                <div class="routing-controls">
+                  <div>
+                    <label class="field-label" for="rt-fallback-1">一级备选（跨池首选）</label>
+                    <select id="rt-fallback-1" class="select"></select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="rt-fallback-2">二级保底模型</label>
+                    <select id="rt-fallback-2" class="select"></select>
+                  </div>
+                  <div class="row" style="align-self:end;">
+                    <button id="btn-save-routing" class="btn btn-secondary" type="button">保存路由链</button>
+                  </div>
+                </div>
+
+                <div class="routing-health-panel" aria-label="链路执勤脉搏">
+                  <div class="routing-health-head">
+                    <span class="routing-health-title">链路执勤脉搏（最近 30 轮）</span>
+                    <div class="health-legend" aria-hidden="true">
+                      <span class="hl-item"><i class="hl-dot ok"></i>直出</span>
+                      <span class="hl-item"><i class="hl-dot routed"></i>接管</span>
+                      <span class="hl-item"><i class="hl-dot err"></i>异常</span>
+                    </div>
+                  </div>
+                  <div class="routing-health-stats">
+                    <div class="rh-stat">
+                      <span class="rh-k">近 30 轮成功率</span>
+                      <strong id="rt-health-rate" class="rh-v tabular">待采样</strong>
+                    </div>
+                    <div class="rh-stat">
+                      <span class="rh-k">跨池容灾接管</span>
+                      <strong id="rt-health-fallback" class="rh-v tabular">0 次回退</strong>
+                    </div>
+                    <div class="rh-stat">
+                      <span class="rh-k">耗时分布（均值/峰值）</span>
+                      <strong id="rt-health-latency" class="rh-v tabular">—</strong>
+                    </div>
+                  </div>
+                  <div class="heartbeat-wrap">
+                    <div id="rt-heartbeat-strip" class="heartbeat-strip" role="list" aria-label="最近 24 轮调用状态条"></div>
+                    <div class="heartbeat-axis"><span>较早</span><span>最近 24 轮调用心跳 · 最新</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板 2：审校与联网分配 -->
+        <div id="models-sub-review" class="models-subpanel" role="tabpanel" hidden>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">审校网关与只读联网查证</h2>
+                <div class="card-desc">独立配置后置审校模型分配、Decision 2 毫秒级门控与时效性联网查证策略</div>
+              </div>
+              <button id="btn-save-review" class="btn btn-primary" type="button">保存审校与联网配置</button>
+            </div>
+
+            <div class="guardrail-group">
+              <h3>后置审校模型分配</h3>
+              <div class="spacetime-form-grid">
+                <div>
+                  <label class="field-label" for="gr-review-mode">审校触发策略</label>
+                  <select id="gr-review-mode" class="select">
+                    <option value="smart">智能三态（推荐：D2 毫秒级门控，pass / patch / rewrite）</option>
+                    <option value="always">每轮全量审校（包含极短回复，全部经审校网关把关）</option>
+                    <option value="off">关闭后置审校（仅保留置顶核心记忆与时空防线）</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="gr-review-model">微调首选模型（推荐跨池低思考）</label>
+                  <select id="gr-review-model" class="select"></select>
+                </div>
+                <div>
+                  <label class="field-label" for="gr-review-fallback">额度耗尽/故障兜底模型</label>
+                  <select id="gr-review-fallback" class="select"></select>
+                </div>
+                <div>
+                  <label class="field-label" for="gr-review-timeout">审校超时上限（秒，5 ~ 45）</label>
+                  <input id="gr-review-timeout" class="input tabular" type="number" min="5" max="45" step="1" />
+                </div>
+              </div>
+            </div>
+
+            <div class="guardrail-group" style="margin-top:16px;">
+              <div class="row-between" style="gap:10px; flex-wrap:wrap;">
+                <div class="row" style="gap:8px; flex-wrap:wrap;">
+                  <h3 style="border-bottom:none; padding-bottom:0;">Gemini Decision 2 与只读联网查证</h3>
+                  <span id="gr-decision-key-badge" class="badge">检测密钥中…</span>
+                </div>
+                <button id="btn-jump-credentials" class="btn btn-secondary btn-sm" type="button">配置 API 凭据</button>
+              </div>
+
+              <div class="feature-toggle-grid">
+                <label class="feature-toggle-card">
+                  <div class="ftc-head">
+                    <input id="gr-decision-enabled" type="checkbox" checked />
+                    <strong>Gemini Decision 2 前/后置决策</strong>
+                  </div>
+                  <span class="ftc-desc">毫秒级并行分类，减少误触发微调与不必要的审校延迟</span>
+                </label>
+                <label class="feature-toggle-card">
+                  <div class="ftc-head">
+                    <input id="gr-decision-rerank" type="checkbox" checked />
+                    <strong>前置语义记忆重排</strong>
+                  </div>
+                  <span class="ftc-desc">兼容语音输入同音错别字，精准召回相关长期记忆</span>
+                </label>
+                <label class="feature-toggle-card">
+                  <div class="ftc-head">
+                    <input id="gr-web-search-enabled" type="checkbox" checked />
+                    <strong>时效性自动只读联网查证</strong>
+                  </div>
+                  <span class="ftc-desc">仅走只读 HTTPS 检索，100% 禁用文件与终端权限</span>
+                </label>
+              </div>
+
+              <div style="max-width:440px;">
+                <label class="field-label" for="gr-web-search-model">联网查证模型（用于 Google Search Grounding 查证）</label>
+                <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
+              </div>
+            </div>
+
+            <details class="advanced-fold">
+              <summary class="advanced-fold-summary">
+                <span>高级概率阈值调优（仅在需要细调灵敏度时展开）</span>
+                <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 微调 0.65 · 重答 0.78</span>
+              </summary>
+              <div class="advanced-fold-body">
+                <div class="grid-3">
+                  <div>
+                    <label class="field-label" for="gr-search-threshold">联网触发阈值（0.10 ~ 0.99）</label>
+                    <input id="gr-search-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="gr-patch-threshold">微调阈值 patch（0.10 ~ 0.99）</label>
+                    <input id="gr-patch-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="gr-rewrite-threshold">大错重答阈值 rewrite（0.10 ~ 0.99）</label>
+                    <input id="gr-rewrite-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- 子面板 3：API 接入凭据 -->
+        <div id="models-sub-credentials" class="models-subpanel" role="tabpanel" hidden>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">外部 API 接入凭据</h2>
+                <div class="card-desc">凭据独立落盘至 <code>runtime/api_secrets.json</code>（chmod 600）且严格脱敏，不影响主对话订阅链路</div>
+              </div>
+            </div>
+
+            <div id="gemini-credentials-panel" class="cred-subpanel" style="margin-top:0;">
+              <div class="row-between" style="gap:10px; flex-wrap:wrap;">
+                <strong style="font-size:13.5px;">Gemini API 接入渠道</strong>
+                <div class="filter-pills" id="cred-provider-pills">
+                  <button class="filter-pill active" data-cred-provider="ai_studio" type="button">Google AI Studio</button>
+                  <button class="filter-pill" data-cred-provider="vertex_ai" type="button">Google Cloud Vertex AI</button>
+                </div>
+              </div>
+
+              <div id="cred-panel-ai-studio" class="cred-fields">
+                <div class="cred-status-line" id="cred-ai-studio-status">正在读取凭据状态…</div>
+                <div>
+                  <label class="field-label" for="cred-ai-studio-key">Google AI Studio API Key（留空保存不覆盖已有密钥）</label>
+                  <input id="cred-ai-studio-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 AIza... / Google AI Studio API Key" />
+                </div>
+              </div>
+
+              <div id="cred-panel-vertex-ai" class="cred-fields" hidden>
+                <div class="cred-status-line" id="cred-vertex-status">正在读取凭据状态…</div>
+                <div class="spacetime-form-grid">
+                  <div style="grid-column: span 2;">
+                    <label class="field-label" for="cred-vertex-key">Vertex AI API Key（Express Mode 仅填此项即可；留空不覆盖）</label>
+                    <input id="cred-vertex-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 Vertex AI Express Mode / GCP API Key" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="cred-vertex-project">GCP Project ID（可选，留空走 Express Mode）</label>
+                    <input id="cred-vertex-project" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="例如：my-gcp-project" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="cred-vertex-location">Vertex Location（默认 global）</label>
+                    <input id="cred-vertex-location" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="global / us-central1" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="cred-actions-row">
+                <button id="btn-cred-save" class="btn btn-primary btn-sm" type="button">保存并启用该渠道</button>
+                <button id="btn-cred-test" class="btn btn-secondary btn-sm" type="button">测试连通性</button>
+                <button id="btn-cred-clear" class="btn btn-danger btn-sm" type="button">清除已存密钥</button>
+                <span id="cred-test-result" class="cred-test-result" hidden></span>
+              </div>
+            </div>
+
+            <div class="cred-guide-grid">
+              <div class="cred-guide-item">
+                <strong>Google AI Studio</strong>
+                <p>接入最简，仅需一枚 API Key 即可同时驱动 Decision 2 决策分类与 Google Search Grounding 只读联网查证，适合个人快速部署。</p>
+              </div>
+              <div class="cred-guide-item">
+                <strong>Google Cloud Vertex AI</strong>
+                <p>支持 Express Mode（仅填 Key）与标准 Project / Location 区域模式，适合复用 GCP 账单或企业合规区域；部分区域暂未开放 Decisions 端点时会自动降级提示。</p>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -734,113 +948,6 @@
             <div class="spacetime-preview-box">
               <div class="field-label" style="margin-bottom:4px;">当前注入给大肥鱼的时空上下文预览</div>
               <div id="gr-spacetime-preview" class="spacetime-preview-text">等待同步…</div>
-            </div>
-          </div>
-
-          <div id="post-review-settings-card" class="guardrail-group review-group">
-            <div class="row-between">
-              <div class="row" style="gap:8px;">
-                <h3>Gemini Decision 2 解耦审校与只读联网查证</h3>
-                <span id="gr-decision-key-badge" class="badge">检测密钥中…</span>
-              </div>
-              <span class="muted" style="font-size:12px;">支持 AI Studio / Vertex AI 双渠道 · 凭据独立加密权限落盘且严格脱敏</span>
-            </div>
-
-            <div id="gemini-credentials-panel" class="cred-subpanel">
-              <div class="row-between" style="gap:10px; flex-wrap:wrap;">
-                <strong style="font-size:13px;">Gemini API 接入凭据</strong>
-                <div class="filter-pills" id="cred-provider-pills">
-                  <button class="filter-pill active" data-cred-provider="ai_studio" type="button">Google AI Studio</button>
-                  <button class="filter-pill" data-cred-provider="vertex_ai" type="button">Google Cloud Vertex AI</button>
-                </div>
-              </div>
-
-              <div id="cred-panel-ai-studio" class="cred-fields">
-                <div class="cred-status-line" id="cred-ai-studio-status">正在读取凭据状态…</div>
-                <div>
-                  <label class="field-label" for="cred-ai-studio-key">Google AI Studio API Key（留空保存不覆盖已有密钥）</label>
-                  <input id="cred-ai-studio-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 AIza... / Google AI Studio API Key" />
-                </div>
-              </div>
-
-              <div id="cred-panel-vertex-ai" class="cred-fields" hidden>
-                <div class="cred-status-line" id="cred-vertex-status">正在读取凭据状态…</div>
-                <div class="spacetime-form-grid">
-                  <div style="grid-column: span 2;">
-                    <label class="field-label" for="cred-vertex-key">Vertex AI API Key（Express Mode 仅填此项即可；留空不覆盖）</label>
-                    <input id="cred-vertex-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 Vertex AI Express Mode / GCP API Key" />
-                  </div>
-                  <div>
-                    <label class="field-label" for="cred-vertex-project">GCP Project ID（可选，留空走 Express Mode）</label>
-                    <input id="cred-vertex-project" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="例如：my-gcp-project" />
-                  </div>
-                  <div>
-                    <label class="field-label" for="cred-vertex-location">Vertex Location（默认 global）</label>
-                    <input id="cred-vertex-location" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="global / us-central1" />
-                  </div>
-                </div>
-              </div>
-
-              <div class="cred-actions-row">
-                <button id="btn-cred-save" class="btn btn-primary btn-sm" type="button">保存并启用该渠道</button>
-                <button id="btn-cred-test" class="btn btn-secondary btn-sm" type="button">测试连通性</button>
-                <button id="btn-cred-clear" class="btn btn-danger btn-sm" type="button">清除已存密钥</button>
-                <span id="cred-test-result" class="cred-test-result" hidden></span>
-              </div>
-            </div>
-            <div class="spacetime-form-grid">
-              <div>
-                <label class="field-label" for="gr-review-mode">审校触发策略</label>
-                <select id="gr-review-mode" class="select">
-                  <option value="smart">智能三态（推荐：D2 毫秒级门控，pass / patch / rewrite）</option>
-                  <option value="always">每轮全量审校（包含极短回复，全部经审校网关把关）</option>
-                  <option value="off">关闭后置审校（仅保留置顶核心记忆与时空防线）</option>
-                </select>
-              </div>
-              <div>
-                <label class="field-label" for="gr-review-model">微调首选模型（推荐跨池低思考）</label>
-                <select id="gr-review-model" class="select"></select>
-              </div>
-              <div>
-                <label class="field-label" for="gr-review-fallback">额度耗尽/故障兜底模型</label>
-                <select id="gr-review-fallback" class="select"></select>
-              </div>
-              <div>
-                <label class="field-label" for="gr-review-timeout">审校超时上限（秒，5 ~ 45）</label>
-                <input id="gr-review-timeout" class="input tabular" type="number" min="5" max="45" step="1" />
-              </div>
-            </div>
-            <div class="decision-toggle-row">
-              <label class="mem-pin-check">
-                <input id="gr-decision-enabled" type="checkbox" checked />
-                <span>启用 Gemini Decision 2 前/后置决策</span>
-              </label>
-              <label class="mem-pin-check">
-                <input id="gr-decision-rerank" type="checkbox" checked />
-                <span>前置语义记忆重排（兼容语音错别字）</span>
-              </label>
-              <label class="mem-pin-check">
-                <input id="gr-web-search-enabled" type="checkbox" checked />
-                <span>时效性自动只读联网查证（禁文件/命令）</span>
-              </label>
-            </div>
-            <div class="spacetime-form-grid" style="margin-top:10px;">
-              <div>
-                <label class="field-label" for="gr-web-search-model">联网查证模型（Google Search Grounding）</label>
-                <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
-              </div>
-              <div>
-                <label class="field-label" for="gr-search-threshold">联网触发阈值（0.10 ~ 0.99）</label>
-                <input id="gr-search-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
-              </div>
-              <div>
-                <label class="field-label" for="gr-patch-threshold">微调阈值 patch（0.10 ~ 0.99）</label>
-                <input id="gr-patch-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
-              </div>
-              <div>
-                <label class="field-label" for="gr-rewrite-threshold">大错重答阈值 rewrite（0.10 ~ 0.99）</label>
-                <input id="gr-rewrite-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
-              </div>
             </div>
           </div>
         </div>

@@ -6,7 +6,8 @@
  */
 
 const TAB_TITLES = {
-  overview: '总览与模型调度',
+  overview: '运行总览',
+  models: '模型与接口',
   persona: '极简人设工坊',
   stickers: '表情包库',
   memories: '记忆与上下文',
@@ -17,7 +18,10 @@ const TAB_TITLES = {
 
 const state = {
   activeTab: 'overview',
+  modelsSubtab: 'dispatch',
   status: null,
+  lastGuardrails: null,
+  lastCredentials: null,
   selectedBackend: '',
   selectedModel: '',
   personaSavedText: '',
@@ -205,7 +209,24 @@ function setMobileSidebar(open) {
   window.DafeiyuPet?.onBackdropChange?.();
 }
 
-function switchTab(tabName, { updateHash = true } = {}) {
+function switchModelsSubtab(subtab) {
+  const valid = ['dispatch', 'review', 'credentials'].includes(subtab) ? subtab : 'dispatch';
+  state.modelsSubtab = valid;
+  document.querySelectorAll('#models-subtabs .seg-tab').forEach((btn) => {
+    const active = btn.dataset.modelsSub === valid;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  ['dispatch', 'review', 'credentials'].forEach((key) => {
+    const panel = $(`models-sub-${key}`);
+    if (!panel) return;
+    const active = key === valid;
+    panel.hidden = !active;
+    panel.classList.toggle('active', active);
+  });
+}
+
+function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
   if (!Object.prototype.hasOwnProperty.call(TAB_TITLES, tabName)) tabName = 'overview';
   state.activeTab = tabName;
   document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
@@ -223,6 +244,11 @@ function switchTab(tabName, { updateHash = true } = {}) {
 
   window.scrollTo(0, 0);
   window.DafeiyuPet?.onTabChange?.(tabName);
+  if (tabName === 'models') {
+    if (subtab) switchModelsSubtab(subtab);
+    else switchModelsSubtab(state.modelsSubtab);
+    loadModelsConfig();
+  }
   if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
@@ -601,6 +627,7 @@ async function refreshAll({ silent = false } = {}) {
     renderRoutingHealth(s.recent_metrics || []);
     renderMetrics(s.recent_metrics || []);
     renderScopes(s.scopes || []);
+    renderModelsSummary();
 
     if (!silent) showToast('控制台状态已同步', 'ok');
   } catch (e) {
@@ -1547,40 +1574,116 @@ function fillReviewModelOptions(selectEl, selectedVal) {
   if (selectedVal) selectEl.value = selectedVal;
 }
 
+function updateReviewThresholdSummary() {
+  const el = $('review-threshold-summary');
+  if (!el) return;
+  const s = Number($('gr-search-threshold')?.value || 0.68).toFixed(2);
+  const p = Number($('gr-patch-threshold')?.value || 0.65).toFixed(2);
+  const r = Number($('gr-rewrite-threshold')?.value || 0.78).toFixed(2);
+  el.textContent = `联网 ${s} · 微调 ${p} · 重答 ${r}`;
+}
+
+function renderModelsSummary() {
+  const s = state.status;
+  const g = state.lastGuardrails || s?.guardrails;
+  const creds = state.lastCredentials;
+
+  const primaryEl = $('models-summary-primary');
+  if (primaryEl && s) {
+    const raw = /orchestrator/i.test(`${s.model} ${s.model_display}`) ? '调度模型' : (s.model_display || s.model || '—');
+    primaryEl.textContent = raw;
+  }
+
+  const reviewEl = $('models-summary-review');
+  if (reviewEl && g) {
+    const modeMap = { smart: '智能三态', always: '每轮全量', off: '已关闭' };
+    const modeText = modeMap[g.post_review_mode] || '智能三态';
+    const wsText = g.web_search_enabled === false ? '联网关' : '联网开';
+    reviewEl.textContent = `${modeText} · ${wsText}`;
+    reviewEl.className = `msc-val ${g.post_review_mode === 'off' ? 'warn' : 'ok'}`;
+  }
+
+  const apiEl = $('models-summary-api');
+  const navBadge = $('nav-models-badge');
+  let apiReady = null;
+  let provLabel = '';
+  if (creds) {
+    apiReady = !!creds.active_ready;
+    provLabel = creds.active_provider === 'vertex_ai' ? 'Vertex AI' : 'AI Studio';
+  } else if (g && typeof g.gemini_api_key_configured === 'boolean') {
+    apiReady = g.gemini_api_key_configured;
+    provLabel = g.gemini_api_provider === 'vertex_ai' ? 'Vertex AI' : 'AI Studio';
+  }
+  if (apiReady !== null) {
+    if (apiEl) {
+      apiEl.textContent = apiReady ? `${provLabel} 已就绪` : `${provLabel} 待配置`;
+      apiEl.className = `msc-val ${apiReady ? 'ok' : 'warn'}`;
+    }
+    if (navBadge) {
+      navBadge.textContent = apiReady ? 'API 就绪' : '待配 API';
+    }
+  }
+}
+
+function applyGuardrailFields(g) {
+  if (!g) return;
+  const strict = !!g.strict_tos_mode;
+  $('gr-strict-tos').checked = strict;
+  renderTosBanner(strict);
+  $('gr-max-hour').value = g.max_requests_per_hour;
+  $('gr-max-turns').value = g.max_turns;
+  $('gr-top-k').value = g.top_k_memories;
+  $('gr-media-win').value = g.media_link_window_sec;
+  $('gr-model-cooldown').value = g.model_cooldown_sec ?? 120;
+  $('gr-min-5h').value = g.min_five_hour_remaining_pct;
+  $('gr-min-wk').value = g.min_weekly_remaining_pct;
+  $('gr-max-stk').value = g.max_sticker_candidates;
+  $('gr-stk-gap').value = g.sticker_min_gap_turns ?? 2;
+  $('gr-bot-loc').value = g.bot_location_label || '';
+  $('gr-bot-tz').value = g.bot_timezone || 'America/Los_Angeles';
+  $('gr-user-loc').value = g.user_location_label || '';
+  $('gr-user-tz').value = g.user_timezone || 'Asia/Shanghai';
+  if (state.status?.spacetime?.note) {
+    $('gr-spacetime-preview').textContent = state.status.spacetime.note;
+  }
+}
+
+function applyReviewFields(g) {
+  if (!g) return;
+  if ($('gr-review-mode')) $('gr-review-mode').value = g.post_review_mode || 'smart';
+  fillReviewModelOptions($('gr-review-model'), g.post_review_model || 'claude-sonnet-5-5-low');
+  fillReviewModelOptions($('gr-review-fallback'), g.post_review_fallback_model || 'gemini-4-hydrogen-low');
+  if ($('gr-review-timeout')) $('gr-review-timeout').value = g.post_review_timeout_sec ?? 18;
+  if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
+  if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
+  if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
+  if ($('gr-web-search-model')) $('gr-web-search-model').value = g.web_search_model || 'gemini-3.5-flash-lite';
+  if ($('gr-search-threshold')) $('gr-search-threshold').value = g.web_search_threshold ?? 0.68;
+  if ($('gr-patch-threshold')) $('gr-patch-threshold').value = g.decision_patch_threshold ?? 0.65;
+  if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? 0.78;
+  updateReviewThresholdSummary();
+}
+
+async function loadModelsConfig() {
+  const [grRes] = await Promise.allSettled([
+    api('/api/guardrails'),
+    loadGeminiCredentials(),
+  ]);
+  if (grRes.status === 'fulfilled') {
+    state.lastGuardrails = grRes.value;
+    applyReviewFields(grRes.value);
+  } else {
+    showToast(`审校与联网配置加载失败：${grRes.reason?.message || grRes.reason}`, 'err');
+  }
+  renderModelsSummary();
+}
+
 async function loadGuardrails() {
   try {
     const g = await api('/api/guardrails');
-    const strict = !!g.strict_tos_mode;
-    $('gr-strict-tos').checked = strict;
-    renderTosBanner(strict);
-    $('gr-max-hour').value = g.max_requests_per_hour;
-    $('gr-max-turns').value = g.max_turns;
-    $('gr-top-k').value = g.top_k_memories;
-    $('gr-media-win').value = g.media_link_window_sec;
-    $('gr-model-cooldown').value = g.model_cooldown_sec ?? 120;
-    $('gr-min-5h').value = g.min_five_hour_remaining_pct;
-    $('gr-min-wk').value = g.min_weekly_remaining_pct;
-    $('gr-max-stk').value = g.max_sticker_candidates;
-    $('gr-stk-gap').value = g.sticker_min_gap_turns ?? 2;
-    $('gr-bot-loc').value = g.bot_location_label || '';
-    $('gr-bot-tz').value = g.bot_timezone || 'America/Los_Angeles';
-    $('gr-user-loc').value = g.user_location_label || '';
-    $('gr-user-tz').value = g.user_timezone || 'Asia/Shanghai';
-    if ($('gr-review-mode')) $('gr-review-mode').value = g.post_review_mode || 'smart';
-    fillReviewModelOptions($('gr-review-model'), g.post_review_model || 'claude-sonnet-5-5-low');
-    fillReviewModelOptions($('gr-review-fallback'), g.post_review_fallback_model || 'gemini-4-hydrogen-low');
-    if ($('gr-review-timeout')) $('gr-review-timeout').value = g.post_review_timeout_sec ?? 18;
-    if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
-    if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
-    if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
-    if ($('gr-web-search-model')) $('gr-web-search-model').value = g.web_search_model || 'gemini-3.5-flash-lite';
-    if ($('gr-search-threshold')) $('gr-search-threshold').value = g.web_search_threshold ?? 0.68;
-    if ($('gr-patch-threshold')) $('gr-patch-threshold').value = g.decision_patch_threshold ?? 0.65;
-    if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? 0.78;
-    if (state.status?.spacetime?.note) {
-      $('gr-spacetime-preview').textContent = state.status.spacetime.note;
-    }
-    await loadGeminiCredentials();
+    state.lastGuardrails = g;
+    applyGuardrailFields(g);
+    renderModelsSummary();
   } catch (e) {
     showToast(`护栏配置加载失败：${e.message}`, 'err');
   }
@@ -1598,6 +1701,7 @@ function renderCredProviderTabs(provider) {
 
 function renderGeminiCredentialsSummary(data) {
   if (!data) return;
+  state.lastCredentials = data;
   const activeProv = data.active_provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
   renderCredProviderTabs(activeProv);
 
@@ -1629,6 +1733,7 @@ function renderGeminiCredentialsSummary(data) {
       keyBadge.textContent = `${provName} 未配置 · 订阅内降级`;
     }
   }
+  renderModelsSummary();
 }
 
 async function loadGeminiCredentials() {
@@ -1765,6 +1870,39 @@ async function loadChangelog(force = false) {
   }
 }
 
+async function saveReviewConfig() {
+  const btn = $('btn-save-review');
+  if (btn) btn.disabled = true;
+  try {
+    await api('/api/guardrails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        post_review_mode: $('gr-review-mode')?.value || 'smart',
+        post_review_model: $('gr-review-model')?.value || '',
+        post_review_fallback_model: $('gr-review-fallback')?.value || '',
+        post_review_timeout_sec: Number($('gr-review-timeout')?.value || 18),
+        decision_enabled: !!$('gr-decision-enabled')?.checked,
+        decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
+        web_search_enabled: !!$('gr-web-search-enabled')?.checked,
+        web_search_model: $('gr-web-search-model')?.value.trim() || 'gemini-3.5-flash-lite',
+        web_search_threshold: Number($('gr-search-threshold')?.value || 0.68),
+        decision_patch_threshold: Number($('gr-patch-threshold')?.value || 0.65),
+        decision_rewrite_threshold: Number($('gr-rewrite-threshold')?.value || 0.78),
+      }),
+    });
+    showToast('审校与联网配置已保存并生效', 'ok');
+    await refreshAll({ silent: true });
+    await loadModelsConfig();
+    petReact('guardrail_saved', { targetEl: btn });
+  } catch (e) {
+    showToast(`保存审校配置失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn });
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function saveGuardrails() {
   try {
     await api('/api/guardrails', {
@@ -1785,20 +1923,9 @@ async function saveGuardrails() {
         bot_timezone: $('gr-bot-tz').value.trim(),
         user_location_label: $('gr-user-loc').value.trim(),
         user_timezone: $('gr-user-tz').value.trim(),
-        post_review_mode: $('gr-review-mode')?.value || 'smart',
-        post_review_model: $('gr-review-model')?.value || '',
-        post_review_fallback_model: $('gr-review-fallback')?.value || '',
-        post_review_timeout_sec: Number($('gr-review-timeout')?.value || 18),
-        decision_enabled: !!$('gr-decision-enabled')?.checked,
-        decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
-        web_search_enabled: !!$('gr-web-search-enabled')?.checked,
-        web_search_model: $('gr-web-search-model')?.value.trim() || 'gemini-3.5-flash-lite',
-        web_search_threshold: Number($('gr-search-threshold')?.value || 0.68),
-        decision_patch_threshold: Number($('gr-patch-threshold')?.value || 0.65),
-        decision_rewrite_threshold: Number($('gr-rewrite-threshold')?.value || 0.78),
       }),
     });
-    showToast('护栏与审校配置已保存并生效', 'ok');
+    showToast('合规与护栏配置已保存并生效', 'ok');
     await refreshAll({ silent: true });
     await loadGuardrails();
     petReact('guardrail_saved', { targetEl: $('btn-save-guardrails') });
@@ -1968,9 +2095,34 @@ function bindEvents() {
   });
   $('btn-refresh-quota').addEventListener('click', refreshQuota);
   $('btn-reset-sessions').addEventListener('click', resetSessions);
+  $('btn-quick-models')?.addEventListener('click', () => switchTab('models'));
   $('btn-quick-persona').addEventListener('click', () => switchTab('persona'));
   $('btn-quick-stickers').addEventListener('click', () => switchTab('stickers'));
   $('btn-quick-sandbox').addEventListener('click', () => switchTab('sandbox'));
+
+  // 模型与接口：页内子标签 & 审校与联网独立保存
+  $('models-subtabs')?.addEventListener('click', (e) => {
+    const tab = e.target.closest('[data-models-sub]');
+    if (!tab) return;
+    switchModelsSubtab(tab.dataset.modelsSub);
+  });
+  $('btn-save-review')?.addEventListener('click', saveReviewConfig);
+  $('btn-jump-credentials')?.addEventListener('click', () => switchModelsSubtab('credentials'));
+  ['gr-search-threshold', 'gr-patch-threshold', 'gr-rewrite-threshold'].forEach((id) => {
+    $(id)?.addEventListener('input', updateReviewThresholdSummary);
+  });
+  let reviewReactTimer = null;
+  document.querySelectorAll('#models-sub-review input, #models-sub-review select').forEach((el) => {
+    const evt = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      clearTimeout(reviewReactTimer);
+      reviewReactTimer = setTimeout(() => {
+        if (state.activeTab === 'models' && state.modelsSubtab === 'review') {
+          petReact('guardrail_edit', { targetEl: $('btn-save-review') });
+        }
+      }, 650);
+    });
+  });
 
   // 人设工坊
   let personaReactTimer = null;
@@ -2196,7 +2348,7 @@ function bindEvents() {
     try { localStorage.setItem('dafeiyu.autoSync', e.target.checked ? 'on' : 'off'); } catch {}
   });
   setInterval(() => {
-    if (!document.hidden && state.activeTab === 'overview' && $('auto-sync').checked && !$('backdrop').classList.contains('open'))
+    if (!document.hidden && (state.activeTab === 'overview' || state.activeTab === 'models') && $('auto-sync').checked && !$('backdrop').classList.contains('open'))
       refreshAll({ silent: true });
   }, 30000);
   setInterval(() => {
@@ -2206,5 +2358,6 @@ function bindEvents() {
   renderQuota(null);
   switchTab(location.hash.slice(1) || 'overview', { updateHash: false });
   await refreshAll({ silent: true });
+  if (state.activeTab === 'models') await loadModelsConfig();
   if (state.activeTab === 'memories') loadScopeData();
 })();
