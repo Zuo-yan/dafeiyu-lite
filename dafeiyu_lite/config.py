@@ -193,6 +193,13 @@ class AppConfig:
     user_location_label: str = field(default_factory=lambda: os.environ.get("DAFEIYU_USER_LOCATION", "中国"))
     user_timezone: str = field(default_factory=lambda: os.environ.get("DAFEIYU_USER_TZ", "Asia/Shanghai"))
 
+    def __post_init__(self) -> None:
+        """当调用方自定义 runtime_dir 且未显式覆盖 api_secrets_path 时，自动隔离到该 runtime_dir 内。"""
+        default_runtime = PACKAGE_ROOT / "runtime"
+        default_secrets = default_runtime / "api_secrets.json"
+        if self.runtime_dir != default_runtime and self.api_secrets_path == default_secrets:
+            self.api_secrets_path = self.runtime_dir / "api_secrets.json"
+
     def ensure_dirs(self) -> None:
         """确保运行时、备份目录与持久化沙箱目录存在（Windows 下避免临时目录被占用）。"""
         self.runtime_dir.mkdir(parents=True, exist_ok=True)

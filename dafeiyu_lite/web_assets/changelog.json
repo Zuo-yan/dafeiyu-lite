@@ -1,10 +1,20 @@
 {
-  "current_version": "0.6.4",
+  "current_version": "0.6.5",
   "releases": [
+    {
+      "version": "0.6.5",
+      "date": "2026-12-19",
+      "tag": "最新",
+      "title": "精简 API 凭据页面与密钥路径隔离加固",
+      "highlights": [
+        "精简「API 接入凭据」页面，移除多余用途标签与未接入占位区块，仅保留 Google AI Studio 与 Google Cloud Vertex AI 双独立卡片",
+        "AppConfig 自定义 runtime_dir 时自动隔离 api_secrets_path，避免测试或隔离实例误读生产密钥文件"
+      ]
+    },
     {
       "version": "0.6.4",
       "date": "2026-12-19",
-      "tag": "最新",
+      "tag": "优化",
       "title": "精简 API 凭据页面仅保留 Google 双独立卡片",
       "highlights": [
         "移除 Google Gemini 分类标题旁的多余用途标签，界面更专注清晰",
