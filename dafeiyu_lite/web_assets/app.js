@@ -39,7 +39,6 @@ const state = {
   personaSaving: false,
   statusRequest: 0,
   confirmResolve: null,
-  credProvider: 'ai_studio',
   changelogLoaded: false,
 };
 
@@ -1689,35 +1688,76 @@ async function loadGuardrails() {
   }
 }
 
-/* ==================== 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI） ==================== */
-function renderCredProviderTabs(provider) {
-  state.credProvider = provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
-  document.querySelectorAll('#cred-provider-pills .filter-pill').forEach((p) => {
-    p.classList.toggle('active', p.dataset.credProvider === state.credProvider);
-  });
-  if ($('cred-panel-ai-studio')) $('cred-panel-ai-studio').hidden = state.credProvider !== 'ai_studio';
-  if ($('cred-panel-vertex-ai')) $('cred-panel-vertex-ai').hidden = state.credProvider !== 'vertex_ai';
-}
-
+/* ==================== 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI 独立卡片） ==================== */
 function renderGeminiCredentialsSummary(data) {
   if (!data) return;
   state.lastCredentials = data;
   const activeProv = data.active_provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
-  renderCredProviderTabs(activeProv);
 
   const srcText = (src) => (src === 'webui' ? '控制台密钥文件' : src === 'env' ? '环境变量' : '未配置');
   const ai = data.ai_studio || {};
   const vx = data.vertex_ai || {};
+
+  const activeBadge = $('cred-active-channel-badge');
+  if (activeBadge) {
+    if (data.active_ready) {
+      activeBadge.className = 'badge ok';
+      activeBadge.textContent = `当前启用：${activeProv === 'vertex_ai' ? 'Google Cloud Vertex AI' : 'Google AI Studio'}`;
+    } else {
+      activeBadge.className = 'badge warn';
+      activeBadge.textContent = '未启用外部 API';
+    }
+  }
+
+  // Google AI Studio 独立卡片
+  const aiActive = activeProv === 'ai_studio';
+  $('provider-card-ai-studio')?.classList.toggle('is-active', aiActive && !!ai.configured);
+  const aiBadge = $('cred-ai-studio-badge');
+  if (aiBadge) {
+    if (aiActive && ai.configured) {
+      aiBadge.className = 'badge ok';
+      aiBadge.textContent = '已启用';
+    } else if (ai.configured) {
+      aiBadge.className = 'badge gemini';
+      aiBadge.textContent = '已配置';
+    } else {
+      aiBadge.className = 'badge';
+      aiBadge.textContent = '未配置';
+    }
+  }
   if ($('cred-ai-studio-status')) {
     $('cred-ai-studio-status').textContent = ai.configured
-      ? `状态：已配置（${srcText(ai.source)} · ${ai.masked}）${activeProv === 'ai_studio' ? ' · 当前启用' : ''}`
-      : '状态：未配置（可在此录入或通过 GEMINI_API_KEY 环境变量提供）';
+      ? `${srcText(ai.source)} · ${ai.masked}`
+      : '未配置（可在此录入或使用 GEMINI_API_KEY）';
+  }
+  if ($('btn-cred-save-ai-studio')) {
+    $('btn-cred-save-ai-studio').textContent = aiActive && ai.configured ? '保存更改' : ai.configured ? '切换并启用' : '保存并启用';
+  }
+
+  // Google Cloud Vertex AI 独立卡片
+  const vxActive = activeProv === 'vertex_ai';
+  $('provider-card-vertex-ai')?.classList.toggle('is-active', vxActive && !!vx.configured);
+  const vxBadge = $('cred-vertex-badge');
+  if (vxBadge) {
+    if (vxActive && vx.configured) {
+      vxBadge.className = 'badge ok';
+      vxBadge.textContent = '已启用';
+    } else if (vx.configured) {
+      vxBadge.className = 'badge gemini';
+      vxBadge.textContent = '已配置';
+    } else {
+      vxBadge.className = 'badge';
+      vxBadge.textContent = '未配置';
+    }
   }
   if ($('cred-vertex-status')) {
-    const modeLabel = vx.project ? `项目模式 ${vx.project} / ${vx.location || 'global'}` : 'Express Mode 全局端点';
+    const modeLabel = vx.project ? `项目模式 ${vx.project} / ${vx.location || 'global'}` : 'Express Mode';
     $('cred-vertex-status').textContent = vx.configured
-      ? `状态：已配置（${srcText(vx.source)} · ${vx.masked} · ${modeLabel}）${activeProv === 'vertex_ai' ? ' · 当前启用' : ''}`
-      : '状态：未配置（可填写 Express Mode Key，或再补 Project ID / Location）';
+      ? `${srcText(vx.source)} · ${vx.masked} · ${modeLabel}`
+      : '未配置（Express Mode 仅填 Key）';
+  }
+  if ($('btn-cred-save-vertex')) {
+    $('btn-cred-save-vertex').textContent = vxActive && vx.configured ? '保存更改' : vx.configured ? '切换并启用' : '保存并启用';
   }
   if ($('cred-vertex-project')) $('cred-vertex-project').value = vx.project || '';
   if ($('cred-vertex-location')) $('cred-vertex-location').value = vx.location || 'global';
@@ -1748,9 +1788,9 @@ async function loadGeminiCredentials() {
   }
 }
 
-async function saveGeminiCredentials() {
-  const btn = $('btn-cred-save');
-  const prov = state.credProvider || 'ai_studio';
+async function saveGeminiCredentials(provider) {
+  const prov = provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
+  const btn = $(prov === 'vertex_ai' ? 'btn-cred-save-vertex' : 'btn-cred-save-ai-studio');
   const payload = { provider: prov };
   if (prov === 'ai_studio') {
     const val = $('cred-ai-studio-key')?.value.trim() || '';
@@ -1761,30 +1801,30 @@ async function saveGeminiCredentials() {
     payload.vertex_project = $('cred-vertex-project')?.value.trim() || '';
     payload.vertex_location = $('cred-vertex-location')?.value.trim() || 'global';
   }
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
     const res = await api('/api/gemini-credentials', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if ($('cred-ai-studio-key')) $('cred-ai-studio-key').value = '';
-    if ($('cred-vertex-key')) $('cred-vertex-key').value = '';
+    if (prov === 'ai_studio' && $('cred-ai-studio-key')) $('cred-ai-studio-key').value = '';
+    if (prov === 'vertex_ai' && $('cred-vertex-key')) $('cred-vertex-key').value = '';
     renderGeminiCredentialsSummary(res.credentials);
     showToast(`已保存并切换至 ${prov === 'vertex_ai' ? 'Google Cloud Vertex AI' : 'Google AI Studio'}`, 'ok');
     await refreshAll({ silent: true });
   } catch (e) {
     showToast(`保存凭据失败：${e.message}`, 'err');
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 
-async function testGeminiCredentials() {
-  const btn = $('btn-cred-test');
-  const out = $('cred-test-result');
-  const prov = state.credProvider || 'ai_studio';
-  btn.disabled = true;
+async function testGeminiCredentials(provider) {
+  const prov = provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
+  const btn = $(prov === 'vertex_ai' ? 'btn-cred-test-vertex' : 'btn-cred-test-ai-studio');
+  const out = $(prov === 'vertex_ai' ? 'cred-test-result-vertex' : 'cred-test-result-ai-studio');
+  if (btn) btn.disabled = true;
   if (out) {
     out.hidden = false;
     out.className = 'cred-test-result';
@@ -1809,12 +1849,12 @@ async function testGeminiCredentials() {
       out.textContent = `测试失败：${e.message}`;
     }
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 
-async function clearGeminiCredentials() {
-  const prov = state.credProvider || 'ai_studio';
+async function clearGeminiCredentials(provider) {
+  const prov = provider === 'vertex_ai' ? 'vertex_ai' : 'ai_studio';
   const label = prov === 'vertex_ai' ? 'Google Cloud Vertex AI' : 'Google AI Studio';
   const ok = await askConfirm({
     title: `清除 ${label} 已存密钥？`,
@@ -1825,6 +1865,8 @@ async function clearGeminiCredentials() {
   if (!ok) return;
   try {
     const res = await api(`/api/gemini-credentials?provider=${encodeURIComponent(prov)}`, { method: 'DELETE' });
+    const out = $(prov === 'vertex_ai' ? 'cred-test-result-vertex' : 'cred-test-result-ai-studio');
+    if (out) out.hidden = true;
     renderGeminiCredentialsSummary(res.credentials);
     showToast(`已清除 ${label} 控制台密钥`, 'ok');
     await refreshAll({ silent: true });
@@ -2258,15 +2300,12 @@ function bindEvents() {
     });
   });
   $('btn-save-guardrails').addEventListener('click', saveGuardrails);
-  $('cred-provider-pills')?.addEventListener('click', (e) => {
-    const pill = e.target.closest('[data-cred-provider]');
-    if (!pill) return;
-    renderCredProviderTabs(pill.dataset.credProvider);
-    if ($('cred-test-result')) $('cred-test-result').hidden = true;
-  });
-  $('btn-cred-save')?.addEventListener('click', saveGeminiCredentials);
-  $('btn-cred-test')?.addEventListener('click', testGeminiCredentials);
-  $('btn-cred-clear')?.addEventListener('click', clearGeminiCredentials);
+  $('btn-cred-save-ai-studio')?.addEventListener('click', () => saveGeminiCredentials('ai_studio'));
+  $('btn-cred-test-ai-studio')?.addEventListener('click', () => testGeminiCredentials('ai_studio'));
+  $('btn-cred-clear-ai-studio')?.addEventListener('click', () => clearGeminiCredentials('ai_studio'));
+  $('btn-cred-save-vertex')?.addEventListener('click', () => saveGeminiCredentials('vertex_ai'));
+  $('btn-cred-test-vertex')?.addEventListener('click', () => testGeminiCredentials('vertex_ai'));
+  $('btn-cred-clear-vertex')?.addEventListener('click', () => clearGeminiCredentials('vertex_ai'));
   $('btn-changelog-refresh')?.addEventListener('click', () => loadChangelog(true));
   $('hdr-version')?.addEventListener('click', () => switchTab('changelog'));
   $('hdr-version')?.addEventListener('keydown', (e) => {

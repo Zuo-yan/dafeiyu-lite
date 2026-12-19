@@ -637,61 +637,105 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">外部 API 接入凭据</h2>
-                <div class="card-desc">凭据独立落盘至 <code>runtime/api_secrets.json</code>（chmod 600）且严格脱敏，不影响主对话订阅链路</div>
+                <div class="card-desc">独立保存至 <code>runtime/api_secrets.json</code>（chmod 600），严格脱敏</div>
+              </div>
+              <span id="cred-active-channel-badge" class="badge">检测中…</span>
+            </div>
+
+            <!-- 分类 1：Google Gemini -->
+            <div class="provider-section">
+              <div class="provider-section-head">
+                <div class="row" style="gap:8px;">
+                  <img class="brand-icon gemini sm" src="/assets/icon_gemini.png?v=__ASSET_VERSION__" alt="" aria-hidden="true" />
+                  <h3>Google Gemini</h3>
+                </div>
+                <span class="badge gemini">Decision 2 · 只读联网查证</span>
+              </div>
+
+              <div class="provider-cards-grid">
+                <!-- 独立卡片：Google AI Studio -->
+                <article id="provider-card-ai-studio" class="provider-card">
+                  <div class="provider-card-head">
+                    <strong>Google AI Studio</strong>
+                    <span id="cred-ai-studio-badge" class="badge">检测中</span>
+                  </div>
+                  <div class="cred-status-line" id="cred-ai-studio-status">正在读取状态…</div>
+                  <div class="provider-card-body">
+                    <div>
+                      <label class="field-label" for="cred-ai-studio-key">API Key（留空保存不覆盖已有密钥）</label>
+                      <input id="cred-ai-studio-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 AIza... API Key" />
+                    </div>
+                  </div>
+                  <div class="cred-actions-row">
+                    <button id="btn-cred-save-ai-studio" class="btn btn-primary btn-sm" type="button">保存并启用</button>
+                    <button id="btn-cred-test-ai-studio" class="btn btn-secondary btn-sm" type="button">测试连通</button>
+                    <button id="btn-cred-clear-ai-studio" class="btn btn-danger btn-sm" type="button">清除</button>
+                  </div>
+                  <div id="cred-test-result-ai-studio" class="cred-test-result" hidden></div>
+                </article>
+
+                <!-- 独立卡片：Google Cloud Vertex AI -->
+                <article id="provider-card-vertex-ai" class="provider-card">
+                  <div class="provider-card-head">
+                    <strong>Google Cloud Vertex AI</strong>
+                    <span id="cred-vertex-badge" class="badge">检测中</span>
+                  </div>
+                  <div class="cred-status-line" id="cred-vertex-status">正在读取状态…</div>
+                  <div class="provider-card-body">
+                    <div>
+                      <label class="field-label" for="cred-vertex-key">Vertex AI API Key（Express Mode 仅填此项；留空不覆盖）</label>
+                      <input id="cred-vertex-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 Vertex AI / GCP API Key" />
+                    </div>
+                    <div class="provider-inline-grid">
+                      <div>
+                        <label class="field-label" for="cred-vertex-project">GCP Project ID（可选）</label>
+                        <input id="cred-vertex-project" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="留空走 Express Mode" />
+                      </div>
+                      <div>
+                        <label class="field-label" for="cred-vertex-location">Location</label>
+                        <input id="cred-vertex-location" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="global" />
+                      </div>
+                    </div>
+                  </div>
+                  <div class="cred-actions-row">
+                    <button id="btn-cred-save-vertex" class="btn btn-primary btn-sm" type="button">保存并启用</button>
+                    <button id="btn-cred-test-vertex" class="btn btn-secondary btn-sm" type="button">测试连通</button>
+                    <button id="btn-cred-clear-vertex" class="btn btn-danger btn-sm" type="button">清除</button>
+                  </div>
+                  <div id="cred-test-result-vertex" class="cred-test-result" hidden></div>
+                </article>
               </div>
             </div>
 
-            <div id="gemini-credentials-panel" class="cred-subpanel" style="margin-top:0;">
-              <div class="row-between" style="gap:10px; flex-wrap:wrap;">
-                <strong style="font-size:13.5px;">Gemini API 接入渠道</strong>
-                <div class="filter-pills" id="cred-provider-pills">
-                  <button class="filter-pill active" data-cred-provider="ai_studio" type="button">Google AI Studio</button>
-                  <button class="filter-pill" data-cred-provider="vertex_ai" type="button">Google Cloud Vertex AI</button>
+            <!-- 分类 2：其他模型渠道（预留扩展） -->
+            <div class="provider-section provider-section-planned">
+              <div class="provider-section-head">
+                <h3>其他模型渠道</h3>
+                <span class="muted" style="font-size:12px;">架构预留 · 后续按需开放独立配置卡</span>
+              </div>
+              <div class="provider-planned-grid">
+                <div class="provider-planned-chip">
+                  <span class="model-with-icon">
+                    <img class="brand-icon gpt sm" src="/assets/icon_openai.png?v=__ASSET_VERSION__" alt="" aria-hidden="true" />
+                    <strong>OpenAI (GPT)</strong>
+                  </span>
+                  <span class="badge">待接入</span>
                 </div>
-              </div>
-
-              <div id="cred-panel-ai-studio" class="cred-fields">
-                <div class="cred-status-line" id="cred-ai-studio-status">正在读取凭据状态…</div>
-                <div>
-                  <label class="field-label" for="cred-ai-studio-key">Google AI Studio API Key（留空保存不覆盖已有密钥）</label>
-                  <input id="cred-ai-studio-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 AIza... / Google AI Studio API Key" />
+                <div class="provider-planned-chip">
+                  <span class="model-with-icon">
+                    <img class="brand-icon claude sm" src="/assets/icon_claude.png?v=__ASSET_VERSION__" alt="" aria-hidden="true" />
+                    <strong>Anthropic (Claude)</strong>
+                  </span>
+                  <span class="badge">待接入</span>
                 </div>
-              </div>
-
-              <div id="cred-panel-vertex-ai" class="cred-fields" hidden>
-                <div class="cred-status-line" id="cred-vertex-status">正在读取凭据状态…</div>
-                <div class="spacetime-form-grid">
-                  <div style="grid-column: span 2;">
-                    <label class="field-label" for="cred-vertex-key">Vertex AI API Key（Express Mode 仅填此项即可；留空不覆盖）</label>
-                    <input id="cred-vertex-key" class="input tabular" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 Vertex AI Express Mode / GCP API Key" />
-                  </div>
-                  <div>
-                    <label class="field-label" for="cred-vertex-project">GCP Project ID（可选，留空走 Express Mode）</label>
-                    <input id="cred-vertex-project" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="例如：my-gcp-project" />
-                  </div>
-                  <div>
-                    <label class="field-label" for="cred-vertex-location">Vertex Location（默认 global）</label>
-                    <input id="cred-vertex-location" class="input tabular" type="text" autocomplete="off" spellcheck="false" placeholder="global / us-central1" />
-                  </div>
+                <div class="provider-planned-chip">
+                  <strong>DeepSeek</strong>
+                  <span class="badge">待接入</span>
                 </div>
-              </div>
-
-              <div class="cred-actions-row">
-                <button id="btn-cred-save" class="btn btn-primary btn-sm" type="button">保存并启用该渠道</button>
-                <button id="btn-cred-test" class="btn btn-secondary btn-sm" type="button">测试连通性</button>
-                <button id="btn-cred-clear" class="btn btn-danger btn-sm" type="button">清除已存密钥</button>
-                <span id="cred-test-result" class="cred-test-result" hidden></span>
-              </div>
-            </div>
-
-            <div class="cred-guide-grid">
-              <div class="cred-guide-item">
-                <strong>Google AI Studio</strong>
-                <p>接入最简，仅需一枚 API Key 即可同时驱动 Decision 2 决策分类与 Google Search Grounding 只读联网查证，适合个人快速部署。</p>
-              </div>
-              <div class="cred-guide-item">
-                <strong>Google Cloud Vertex AI</strong>
-                <p>支持 Express Mode（仅填 Key）与标准 Project / Location 区域模式，适合复用 GCP 账单或企业合规区域；部分区域暂未开放 Decisions 端点时会自动降级提示。</p>
+                <div class="provider-planned-chip">
+                  <strong>自定义兼容接口</strong>
+                  <span class="badge">待接入</span>
+                </div>
               </div>
             </div>
           </div>

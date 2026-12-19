@@ -1,10 +1,21 @@
 {
-  "current_version": "0.6.2",
+  "current_version": "0.6.3",
   "releases": [
+    {
+      "version": "0.6.3",
+      "date": "2026-12-19",
+      "tag": "最新",
+      "title": "API 凭据按服务商独立分类卡片并修复 hidden 样式冲突",
+      "highlights": [
+        "修复 [hidden] 属性被 flex 样式覆盖导致渠道切换无变化的问题，补充全局基础样式保护",
+        "将 Google AI Studio 与 Google Cloud Vertex AI 拆分为两张独立服务商卡片（独立状态徽章、输入表单、启停/测活/清除操作与测试结果条），按厂商归入 Google Gemini 分类",
+        "移除底部冗余文字介绍，并预留 OpenAI / Anthropic Claude / DeepSeek / 自定义兼容接口分类扩展位"
+      ]
+    },
     {
       "version": "0.6.2",
       "date": "2026-12-19",
-      "tag": "最新",
+      "tag": "架构",
       "title": "重组控制台信息架构并独立拆分「模型与接口」模块",
       "highlights": [
         "左侧主导航按「监控与调度 / 内容与陪伴 / 系统与安全」分组整理，新增独立「模型与接口」模块并带 API 状态徽章",
