@@ -1,14 +1,15 @@
-"""通用后置审校与记忆一致网关：跨配额池对回答质量、人设自然度与长期记忆一致性做正向把关，并支持 Fail-Open 兜底。"""
+"""三态分级审校与记忆一致网关：支持 Gemini Decision 2 毫秒级门控、跨池外科微调、大错打回主模型重答与防低改高保护。"""
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable
 
 from .backends import AgyAcpBackend, LLMBackend
 from .backends.agy_acp import is_excluded_model, pool_key_for_model
 from .config import AppConfig
+from .decision_client import GeminiDecisionClient
 from .guardrails import QuotaSnapshot
 from .persona import _extract_json_object
 from .storage import LiteStore, MemoryRecord, TurnRecord
@@ -19,11 +20,13 @@ REVIEW_OUTPUT_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "ok": {"type": "boolean"},
+        "action": {"type": "string", "enum": ["pass", "patch", "rewrite"]},
         "reply": {"type": "string"},
+        "feedback": {"type": "string"},
+        "need_search": {"type": "boolean"},
         "reason": {"type": "string"},
     },
-    "required": ["ok", "reply", "reason"],
+    "required": ["action", "reply", "feedback", "need_search", "reason"],
 }
 
 
@@ -43,10 +46,19 @@ class ReviewOutcome:
     triggered: bool
     revised: bool
     final_reply: str
+    action: str = "pass"  # "pass" | "patch" | "rewrite"
     model_used: str = ""
     latency_ms: float = 0.0
     trigger_reasons: tuple[str, ...] = ()
     issue_reason: str = ""
+    rewrite_feedback: str = ""
+    need_search: bool = False
+    decision_used: bool = False
+    decision_latency_ms: float = 0.0
+    decision_scores: dict = field(default_factory=dict)
+    rewritten_by_primary: bool = False
+    search_triggered: bool = False
+    search_stage: str = ""
     error: str = ""
     fallback_used: bool = False
 
@@ -54,25 +66,43 @@ class ReviewOutcome:
         return {
             "triggered": self.triggered,
             "revised": self.revised,
+            "action": self.action,
             "model_used": self.model_used,
             "latency_ms": round(self.latency_ms, 1),
             "trigger_reasons": list(self.trigger_reasons),
             "issue_reason": self.issue_reason,
+            "need_search": self.need_search,
+            "decision_used": self.decision_used,
+            "decision_latency_ms": round(self.decision_latency_ms, 1),
+            "decision_scores": self.decision_scores,
+            "rewritten_by_primary": self.rewritten_by_primary,
+            "search_triggered": self.search_triggered,
+            "search_stage": self.search_stage,
             "error": self.error,
             "fallback_used": self.fallback_used,
         }
 
     def metric_badge(self) -> str:
         """返回适合总览观测表展示的短状态文本。"""
-        if not self.triggered:
+        if not self.triggered and not self.search_triggered:
             return ""
-        short_model = _short_model_tag(self.model_used)
-        if self.error and not self.revised:
-            return f"放行({self.error[:24]})"
+        search_suffix = "+联网" if self.search_triggered else ""
+        if self.error and not self.revised and not self.rewritten_by_primary:
+            return f"放行({self.error[:20]}){search_suffix}"
+        if self.rewritten_by_primary:
+            reason_part = f": {self.issue_reason[:26]}" if self.issue_reason else ""
+            return f"重答(主模型{search_suffix}){reason_part}"
+        if self.action == "rewrite" and not self.rewritten_by_primary:
+            return f"重答待回(放行{search_suffix})"
         if self.revised:
-            reason_part = f": {self.issue_reason[:32]}" if self.issue_reason else ""
-            return f"微调({short_model}){reason_part}"
-        return f"通过({short_model})"
+            short_model = _short_model_tag(self.model_used)
+            tag = f"D2→{short_model}" if self.decision_used else short_model
+            reason_part = f": {self.issue_reason[:26]}" if self.issue_reason else ""
+            return f"微调({tag}{search_suffix}){reason_part}"
+        if self.decision_used:
+            return f"放行(D2{search_suffix})"
+        short_model = _short_model_tag(self.model_used)
+        return f"通过({short_model}{search_suffix})"
 
 
 def _short_model_tag(model_id: str) -> str:
@@ -92,6 +122,22 @@ def _short_model_tag(model_id: str) -> str:
     return model_id or "Review"
 
 
+def _model_tier_rank(model_id: str) -> int:
+    """估算模型能力层级，用于防「弱审校模型自由改写强主模型」。"""
+    low = (model_id or "").lower()
+    if "claude-opus" in low:
+        return 50
+    if "claude-sonnet" in low:
+        return 45
+    if "gemini-4-neon" in low:
+        return 40
+    if "gemini-4-carbon" in low or "codex" in low:
+        return 35
+    if "gemini-4-hydrogen" in low:
+        return 25
+    return 20
+
+
 def evaluate_review_trigger(
     *,
     mode: str,
@@ -99,8 +145,9 @@ def evaluate_review_trigger(
     draft_reply: str,
     draft_missed_memories: Iterable[MemoryRecord],
     routed_from: str = "",
+    decision_enabled: bool = False,
 ) -> ReviewTriggerDecision:
-    """通用、内容无关的审校门控：off 关闭，always 全量，smart 跳过极短寒暄其余全题材把关。"""
+    """通用、内容无关的审校门控：off 关闭，always 全量，smart 在有 D2 时极速全审、无 D2 时跳过极简应声。"""
     missed = tuple(draft_missed_memories)
     clean_draft = (draft_reply or "").strip()
     clean_user = (user_text or "").strip()
@@ -114,7 +161,9 @@ def evaluate_review_trigger(
         reasons.append("草稿反查命中记忆")
     if routed_from:
         reasons.append("容灾切换护航")
-    if len(clean_draft) > 10 or len(clean_user) > 10:
+    if decision_enabled and (len(clean_draft) > 4 or len(clean_user) > 4):
+        reasons.append("D2毫秒级质检")
+    elif len(clean_draft) > 10 or len(clean_user) > 10:
         reasons.append("实质对话通用审校")
     return ReviewTriggerDecision(bool(reasons), tuple(reasons), missed)
 
@@ -165,7 +214,6 @@ def collect_review_memories(
 
 
 def _format_recent_context(recent_turns: Iterable[TurnRecord], *, limit: int = 4, max_turn_chars: int = 120) -> str:
-    """提取最近几轮精简对话上下文，帮助审校模型准确理解语境与语音输入连贯性。"""
     turns = list(recent_turns)[-limit:]
     if not turns:
         return "（暂无最近对话）"
@@ -179,6 +227,58 @@ def _format_recent_context(recent_turns: Iterable[TurnRecord], *, limit: int = 4
     return "\n".join(lines)
 
 
+def build_patch_prompt(
+    *,
+    scope_type: str,
+    sender_label: str,
+    user_text: str,
+    draft_reply: str,
+    spacetime_note: str,
+    review_memories: Iterable[MemoryRecord],
+    persona_text: str = "",
+    recent_turns: Iterable[TurnRecord] = (),
+    risk_hints: Iterable[str] = (),
+    web_search_note: str = "",
+    strict_defect_only: bool = False,
+) -> str:
+    """构造「D2 已检出风险后的精准外科微调」Prompt。"""
+    mem_lines = [f"- [#{m.id}{' · 置顶' if m.pinned else ''}] {m.content}" for m in review_memories]
+    mem_block = "\n".join(mem_lines) if mem_lines else "（当前作用域暂无持久化记忆）"
+    recent_block = _format_recent_context(recent_turns)
+    persona_block = persona_text.strip() or "你是「大肥鱼」，住在 QQ 里的蓝色小鲸鱼娘，可爱傲娇、嘴硬心软、自然口语聊天。"
+    hints_text = "、".join(risk_hints) or "局部事实/记忆/人设微偏"
+    scope_desc = "主人私聊" if scope_type == "private" else "群聊"
+    strict_line = (
+        "\n⚠️ 当前为轻量模型兜底模式：严禁改动原稿正常语气词或做自由文风润色，**仅修复明确的记忆/事实/边界硬伤或违规括号旁白**；若无硬伤直接输出 action=\"pass\"。\n"
+        if strict_defect_only
+        else ""
+    )
+    search_block = f"\n## 实时联网参考摘要\n{web_search_note}\n" if web_search_note else ""
+
+    return (
+        "你是「大肥鱼」回复发送前的精准外科微调器。\n"
+        f"前置决策模型已标出本条草稿的风险点：{hints_text}。\n"
+        f"{strict_line}\n"
+        "## 角色灵魂\n"
+        f"{persona_block}\n\n"
+        "## 微调铁律\n"
+        "1. 仅针对确有问题的部分做最小外科修正（例如修正记忆/事实冲突、去除明显 AI 腔或违规括号/星号动作旁白），尽量保留原话好梗与长度。\n"
+        "2. 若核对后发现其实并无真实问题，直接返回 {\"action\": \"pass\", \"reply\": \"\", \"feedback\": \"\", \"need_search\": false, \"reason\": \"\"}。\n"
+        "3. 若发现问题非常严重（完全答非所问、需要重看原图或补查最新联网资料才能重答），请返回 {\"action\": \"rewrite\", \"reply\": \"\", \"feedback\": \"具体纠偏要点\", \"need_search\": true|false, \"reason\": \"简短原因\"}，不要自己硬编。\n\n"
+        f"当前会话：{scope_desc}（发言人：{sender_label}）\n"
+        f"{spacetime_note}\n"
+        f"{search_block}\n"
+        "## 最近对话\n"
+        f"{recent_block}\n\n"
+        "## 本作用域长期记忆清单\n"
+        f"{mem_block}\n\n"
+        f"## 对方本轮消息\n{user_text}\n\n"
+        f"## 大肥鱼草稿回复\n{draft_reply}\n\n"
+        "请只输出一个合法 JSON 对象：\n"
+        "{\"action\": \"pass|patch|rewrite\", \"reply\": \"\", \"feedback\": \"\", \"need_search\": false, \"reason\": \"\"}"
+    )
+
+
 def build_review_prompt(
     *,
     scope_type: str,
@@ -190,34 +290,41 @@ def build_review_prompt(
     persona_text: str = "",
     recent_turns: Iterable[TurnRecord] = (),
     trigger_reasons: Iterable[str] = (),
+    web_search_note: str = "",
+    strict_defect_only: bool = False,
 ) -> str:
-    """构造通用四维正向审校 Prompt：融合人设、近期对话、长期记忆与时空事实。"""
-    mem_lines = [
-        f"- [#{m.id}{' · 置顶' if m.pinned else ''}] {m.content}"
-        for m in review_memories
-    ]
+    """构造无 D2 降级时使用的「收紧门槛三态分级」审校 Prompt（目标放行率 80%+）。"""
+    mem_lines = [f"- [#{m.id}{' · 置顶' if m.pinned else ''}] {m.content}" for m in review_memories]
     mem_block = "\n".join(mem_lines) if mem_lines else "（当前作用域暂无持久化记忆）"
     recent_block = _format_recent_context(recent_turns)
     persona_block = persona_text.strip() or "你是「大肥鱼」，住在 QQ 里的蓝色小鲸鱼娘，性格可爱傲娇、嘴硬心软、像熟人一样自然口语聊天。"
     reasons_text = "、".join(trigger_reasons) or "通用审校"
     scope_desc = "主人私聊" if scope_type == "private" else "群聊"
+    search_block = f"\n## 实时联网参考摘要\n{web_search_note}\n" if web_search_note else ""
+    polish_rule = (
+        "- **防低改高严格模式**：当前审校模型轻于主模型，**严禁做主观文风润色或改写正常语气词**，只允许拦截明确的记忆/事实/时效/隔离硬伤。\n"
+        if strict_defect_only
+        else "- 禁止为了“换一种说法更俏皮”而强行改稿！目标放行率 80%+，只有出现明显瑕疵或严重僵硬 AI 腔时才微调。\n"
+    )
 
     return (
-        "你是「大肥鱼」回复发送前的最后一道通用质量与记忆一致性审校网关。\n"
-        "你的职责不是机械挑刺，而是在保持高速放行的前提下，让最终发出的每条回复在准确性、人设灵气与贴心度上明显更好。\n\n"
-        "## 角色灵魂（审校与微调必须严格贴合）\n"
+        "你是「大肥鱼」回复发送前的最后一道三态分级审校网关。\n"
+        "你的目标是用极高准确率拦截真问题，同时让绝大多数自然合格的回复零损耗快速放行。\n\n"
+        "## 角色灵魂\n"
         f"{persona_block}\n\n"
-        "## 四维通用审校标准\n"
-        "1. 记忆与事实一致：核对草稿是否与下方「长期记忆清单」「最近对话」或「时空事实」存在任何自相矛盾（包括个人习惯、偏好、称呼、设备、约定与近况）；注意对方常使用语音输入，若本轮消息有同音错别字或断句口误，应结合上下文与记忆顺着真实意图回答，不要抓错字硬杠。\n"
-        "2. 切题共情与含金量：草稿是否真正接住了对方的情绪、痛点或梗点？如果答非所问、漏答关键点、空洞敷衍或用泛泛常识套用（忽略了已有事实），应主动补正。\n"
-        "3. 活人感与人设自然度：去掉机械 AI 腔（如端水总结、官僚客套、死板分条说教、无意义重复），修正违规括号/星号动作旁白，保持大肥鱼嘴硬心软、生动亲切的熟人口吻。\n"
-        "4. 隔离与边界底线：群聊绝对不能泄露任何私聊上下文；未收到原图时不编造画面细节。\n\n"
-        "## 输出原则\n"
-        "- 若草稿在以上四个维度都已经自然贴切、无记忆/事实冲突且有活人感：必须立即原样放行，输出 {\"ok\": true, \"reply\": \"\", \"reason\": \"\"}，严禁为改而改或越改越僵！\n"
-        "- 若发现任何事实/记忆冲突，或通过轻量润色能让回复质量、共情度和人设灵气获得明显提升：输出 {\"ok\": false, \"reply\": \"优化后的大肥鱼回复\", \"reason\": \"简短说明提升/修正点\"}。\n"
-        "- 微调时务必保留原草稿中有效信息与好梗，口语精炼不啰嗦，禁止添加括号/星号旁白。\n\n"
+        "## 四维审校标准\n"
+        "1. 记忆与事实一致：草稿是否与「长期记忆清单」「最近对话」「实时联网参考」或「时空事实」存在明确冲突（兼容语音输入的同音错别字理解）。\n"
+        "2. 切题与时效：是否严重答非所问，或涉及最新新闻/版本/价格/赛果却在用过期知识瞎编？\n"
+        "3. 人设底线：是否出现严重机械 AI 腔/官僚模板说教，或违规括号/星号动作旁白。\n"
+        "4. 隔离边界：群聊绝不泄露私聊内容；未收到原图绝不编造画面细节。\n\n"
+        "## 三态输出决策（严格二选一或放行）\n"
+        f"{polish_rule}"
+        "- `pass`（默认首选）：无明确硬伤 → {\"action\": \"pass\", \"reply\": \"\", \"feedback\": \"\", \"need_search\": false, \"reason\": \"\"}\n"
+        "- `patch`（局部小错）：大方向正确，仅需小幅修正一两处记忆/称呼/括号/明显AI腔 → 填 `reply`（保持原口吻与篇幅）和简短 `reason`。\n"
+        "- `rewrite`（罕见方向性大错）：完全答非所问、严重事实/时效错误（需要补联网查证时设 `need_search: true`）或核心人设崩坏 → 不自己写回复，把诊断要点写入 `feedback` 退回主模型重答！\n\n"
         f"当前会话：{scope_desc}（发言人：{sender_label}） · 触发信号：{reasons_text}\n"
-        f"{spacetime_note}\n\n"
+        f"{spacetime_note}\n"
+        f"{search_block}\n"
         "## 最近对话上下文\n"
         f"{recent_block}\n\n"
         "## 本作用域长期记忆清单\n"
@@ -225,7 +332,7 @@ def build_review_prompt(
         f"## 对方本轮消息\n{user_text}\n\n"
         f"## 大肥鱼草稿回复\n{draft_reply}\n\n"
         "请只输出一个合法 JSON 对象：\n"
-        "{\"ok\": true|false, \"reply\": \"\", \"reason\": \"\"}"
+        "{\"action\": \"pass|patch|rewrite\", \"reply\": \"\", \"feedback\": \"\", \"need_search\": false, \"reason\": \"\"}"
     )
 
 
@@ -234,26 +341,43 @@ def parse_review_output(
     *,
     original_reply: str,
     max_reply_chars: int = 450,
-) -> tuple[bool, str, str]:
-    """解析审校模型 JSON 输出，返回 `(revised, final_reply, reason)`。"""
+) -> tuple[str, str, str, bool, str]:
+    """解析三态审校 JSON（兼容旧版 ok/reply 结构）。
+
+    返回 `(action, final_reply, feedback, need_search, reason)`。
+    """
     data = _extract_json_object(raw_text)
-    ok_val = data.get("ok")
-    if isinstance(ok_val, str):
-        is_ok = ok_val.strip().lower() in ("true", "1", "yes", "ok")
-    else:
-        is_ok = bool(ok_val)
     reason = str(data.get("reason") or "").strip()[:120]
+    feedback = str(data.get("feedback") or "").strip()[:240]
+    need_search = bool(data.get("need_search", False))
     candidate = str(data.get("reply") or "").strip()
 
-    if is_ok or not candidate or candidate == original_reply.strip():
-        return False, original_reply, ""
+    raw_action = str(data.get("action") or "").strip().lower()
+    if raw_action in ("pass", "patch", "rewrite"):
+        action = raw_action
+    else:
+        # 兼容旧版 {"ok": true|false, "reply": "..."} 格式
+        ok_val = data.get("ok")
+        if isinstance(ok_val, str):
+            is_ok = ok_val.strip().lower() in ("true", "1", "yes", "ok")
+        else:
+            is_ok = bool(ok_val)
+        action = "pass" if is_ok else "patch"
+
+    if action == "pass":
+        return "pass", original_reply, "", False, ""
+    if action == "rewrite":
+        return "rewrite", original_reply, (feedback or reason or "草稿存在较大偏差，请结合记忆与事实重新作答"), need_search, (reason or "方向性偏差")
+
+    # action == "patch"
+    if not candidate or candidate == original_reply.strip():
+        return "pass", original_reply, "", False, ""
     if len(candidate) > max_reply_chars:
         candidate = candidate[: max_reply_chars - 1].rstrip() + "…"
-    return True, candidate, reason or "优化表达或修正记忆冲突"
+    return "patch", candidate, "", need_search, (reason or "修正局部记忆或表达")
 
 
 def _pick_gemini_fallback(catalog: dict[str, str], exclude: set[str]) -> str:
-    """当配置的兜底模型不在当前账号目录中时，自动挑选最轻量的 Gemini 模型。"""
     for preferred in ("gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-low"):
         if preferred in catalog and preferred not in exclude:
             return preferred
@@ -264,7 +388,7 @@ def _pick_gemini_fallback(catalog: dict[str, str], exclude: set[str]) -> str:
 
 
 class PostReviewGateway:
-    """跨池通用后置审校与记忆一致性网关，严格隔离会话并保证 Fail-Open 放行。"""
+    """跨池三态分级审校网关：D2 毫秒级判别 + Sonnet/Gemini 精准微调 + 大错退回主模型重答 + Fail-Open。"""
 
     def build_candidate_models(
         self,
@@ -276,7 +400,6 @@ class PostReviewGateway:
         model_cooldowns: dict[str, tuple[float, str]],
         now: float | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        """构造「审校主模型 -> 跨池兜底模型」列表，自动跳过低于熔断线额度池并后置冷却模型。"""
         if config.backend != "agy_acp":
             return [""], {}
 
@@ -339,21 +462,96 @@ class PostReviewGateway:
         persona_text: str = "",
         recent_turns: Iterable[TurnRecord] = (),
         routed_from: str = "",
+        primary_model: str = "",
+        decision_client: GeminiDecisionClient | None = None,
+        web_search_note: str = "",
+        has_web_search: bool = False,
+        has_images: bool = False,
     ) -> ReviewOutcome:
-        """执行通用审校门控与跨池正向微调；任何故障或超时均 Fail-Open 返回原稿。"""
+        """执行 D2 优先的三态分级审校；任何异常或超时均 Fail-Open 放行原稿。"""
         pinned_list = list(pinned_memories)
         recalled_list = list(recalled_memories)
         missed_list = list(draft_missed_memories)
+        d2_available = bool(decision_client is not None and decision_client.is_available())
         decision = evaluate_review_trigger(
             mode=config.post_review_mode,
             user_text=user_text,
             draft_reply=draft_reply,
             draft_missed_memories=missed_list,
             routed_from=routed_from,
+            decision_enabled=d2_available,
         )
         if not decision.should_review:
-            return ReviewOutcome(triggered=False, revised=False, final_reply=draft_reply)
+            return ReviewOutcome(triggered=False, revised=False, final_reply=draft_reply, action="pass")
 
+        review_memories = collect_review_memories(
+            store,
+            scope_key,
+            pinned_memories=pinned_list,
+            recalled_memories=recalled_list,
+            draft_missed_memories=missed_list,
+        )
+
+        # 路径 A：Gemini Decision 2 毫秒级门控
+        d2_used = False
+        d2_lat = 0.0
+        d2_scores: dict = {}
+        d2_risks: list[str] = []
+        if d2_available and decision_client is not None:
+            post_dec = await decision_client.postflight(
+                persona_text=persona_text,
+                recent_turns=recent_turns,
+                spacetime_note=spacetime_note,
+                review_memories=review_memories,
+                user_text=user_text,
+                draft_reply=draft_reply,
+                scope_type=scope_type,
+                has_web_search=has_web_search,
+                has_images=has_images,
+            )
+            if post_dec.used:
+                d2_used = True
+                d2_lat = post_dec.latency_ms
+                d2_scores = post_dec.scores_dict()
+                d2_risks = post_dec.describe_risks()
+                if post_dec.action == "pass":
+                    return ReviewOutcome(
+                        triggered=True,
+                        revised=False,
+                        final_reply=draft_reply,
+                        action="pass",
+                        model_used=config.decision_model,
+                        latency_ms=d2_lat,
+                        trigger_reasons=decision.reasons,
+                        decision_used=True,
+                        decision_latency_ms=d2_lat,
+                        decision_scores=d2_scores,
+                    )
+                if post_dec.action == "rewrite":
+                    need_search = bool(
+                        config.web_search_enabled
+                        and not has_web_search
+                        and post_dec.stale_risk >= float(config.web_search_threshold)
+                    )
+                    fb_items = d2_risks or ["上版草稿偏离核心诉求或事实，请结合上下文与记忆重新作答"]
+                    return ReviewOutcome(
+                        triggered=True,
+                        revised=False,
+                        final_reply=draft_reply,
+                        action="rewrite",
+                        model_used=config.decision_model,
+                        latency_ms=d2_lat,
+                        trigger_reasons=decision.reasons,
+                        issue_reason="、".join(fb_items)[:100],
+                        rewrite_feedback="；".join(fb_items),
+                        need_search=need_search,
+                        decision_used=True,
+                        decision_latency_ms=d2_lat,
+                        decision_scores=d2_scores,
+                    )
+                # post_dec.action == "patch" → 继续走下方生成模型做精准外科微调
+
+        # 路径 B（或 D2 判定 patch）：选择跨池审校/微调模型并附防低改高保护
         candidates, skip_reasons = self.build_candidate_models(
             config=config,
             backend=backend,
@@ -366,31 +564,33 @@ class PostReviewGateway:
                 triggered=True,
                 revised=False,
                 final_reply=draft_reply,
+                action="pass",
+                latency_ms=d2_lat,
                 trigger_reasons=decision.reasons,
+                decision_used=d2_used,
+                decision_latency_ms=d2_lat,
+                decision_scores=d2_scores,
                 error="额度池均低于熔断线",
             )
 
-        review_memories = collect_review_memories(
-            store,
-            scope_key,
-            pinned_memories=pinned_list,
-            recalled_memories=recalled_list,
-            draft_missed_memories=missed_list,
-        )
+        complete_fn = getattr(backend, "complete_text", None)
+        if not callable(complete_fn):
+            return ReviewOutcome(
+                triggered=True,
+                revised=False,
+                final_reply=draft_reply,
+                action="pass",
+                latency_ms=d2_lat,
+                trigger_reasons=decision.reasons,
+                decision_used=d2_used,
+                decision_latency_ms=d2_lat,
+                decision_scores=d2_scores,
+                error="后端暂不支持审校",
+            )
 
-        prompt_text = build_review_prompt(
-            scope_type=scope_type,
-            sender_label=sender_label,
-            user_text=user_text,
-            draft_reply=draft_reply,
-            spacetime_note=spacetime_note,
-            review_memories=review_memories,
-            persona_text=persona_text,
-            recent_turns=recent_turns,
-            trigger_reasons=decision.reasons,
-        )
         review_scope = f"review:{scope_key}"
         primary_cand = candidates[0]
+        primary_rank = _model_tier_rank(primary_model) if primary_model else 0
         last_err = ""
         skipped_primary = bool(
             config.backend == "agy_acp"
@@ -399,17 +599,37 @@ class PostReviewGateway:
             and config.post_review_model in skip_reasons
         )
 
-        complete_fn = getattr(backend, "complete_text", None)
-        if not callable(complete_fn):
-            return ReviewOutcome(
-                triggered=True,
-                revised=False,
-                final_reply=draft_reply,
-                trigger_reasons=decision.reasons,
-                error="后端暂不支持审校",
-            )
-
         for idx, cand_model in enumerate(candidates):
+            strict_defect_only = bool(primary_rank > 0 and _model_tier_rank(cand_model) < primary_rank)
+            if d2_used:
+                prompt_text = build_patch_prompt(
+                    scope_type=scope_type,
+                    sender_label=sender_label,
+                    user_text=user_text,
+                    draft_reply=draft_reply,
+                    spacetime_note=spacetime_note,
+                    review_memories=review_memories,
+                    persona_text=persona_text,
+                    recent_turns=recent_turns,
+                    risk_hints=d2_risks,
+                    web_search_note=web_search_note,
+                    strict_defect_only=strict_defect_only,
+                )
+            else:
+                prompt_text = build_review_prompt(
+                    scope_type=scope_type,
+                    sender_label=sender_label,
+                    user_text=user_text,
+                    draft_reply=draft_reply,
+                    spacetime_note=spacetime_note,
+                    review_memories=review_memories,
+                    persona_text=persona_text,
+                    recent_turns=recent_turns,
+                    trigger_reasons=decision.reasons,
+                    web_search_note=web_search_note,
+                    strict_defect_only=strict_defect_only,
+                )
+
             try:
                 raw_text, used_model, lat_ms, _usage = await complete_fn(
                     scope_key=review_scope,
@@ -419,27 +639,25 @@ class PostReviewGateway:
                     timeout_sec=config.post_review_timeout_sec,
                 )
                 model_cooldowns.pop(cand_model, None)
-                revised, final_reply, issue_reason = parse_review_output(
+                action, final_reply, feedback, need_search, issue_reason = parse_review_output(
                     raw_text,
                     original_reply=draft_reply,
                 )
                 return ReviewOutcome(
                     triggered=True,
-                    revised=revised,
+                    revised=(action == "patch"),
                     final_reply=final_reply,
+                    action=action,
                     model_used=used_model or cand_model,
-                    latency_ms=lat_ms,
+                    latency_ms=d2_lat + lat_ms,
                     trigger_reasons=decision.reasons,
                     issue_reason=issue_reason,
+                    rewrite_feedback=feedback,
+                    need_search=need_search,
+                    decision_used=d2_used,
+                    decision_latency_ms=d2_lat,
+                    decision_scores=d2_scores,
                     fallback_used=(idx > 0 or skipped_primary),
-                )
-            except NotImplementedError:
-                return ReviewOutcome(
-                    triggered=True,
-                    revised=False,
-                    final_reply=draft_reply,
-                    trigger_reasons=decision.reasons,
-                    error="后端暂不支持审校",
                 )
             except Exception as err:
                 err_brief = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
@@ -460,7 +678,12 @@ class PostReviewGateway:
             triggered=True,
             revised=False,
             final_reply=draft_reply,
+            action="pass",
+            latency_ms=d2_lat,
             trigger_reasons=decision.reasons,
+            decision_used=d2_used,
+            decision_latency_ms=d2_lat,
+            decision_scores=d2_scores,
             error=last_err or "审校调用失败",
             fallback_used=len(candidates) > 1 or skipped_primary,
         )

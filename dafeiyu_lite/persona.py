@@ -51,6 +51,8 @@ def build_turn_prompt(
     spacetime_note: str = "",
     topic_gap_sec: int = 900,
     pinned_memories: Iterable[MemoryRecord] = (),
+    web_search_note: str = "",
+    rewrite_feedback: str = "",
 ) -> PromptBundle:
     """将人设、隔离边界、记忆、短期上下文、引用和图片状态组装为高可读 Prompt。"""
     sections: list[str] = [persona_text]
@@ -129,6 +131,18 @@ def build_turn_prompt(
             "图片输入：none（本条消息未附带新图片；若对方在继续追问最近几轮对话中已看过并描述过的图片，直接结合上文自然回答即可；仅当对方要求看一张你从未见过的新图时才说明没收到原图）。"
         )
     sections.append("## 引用与图片状态\n" + "\n".join(ref_parts))
+
+    if web_search_note and web_search_note.strip():
+        sections.append(
+            "## 实时联网检索参考（仅供核实最新事实，请自然融入大肥鱼口吻回答，勿生硬照搬或主动报幕）\n"
+            + web_search_note.strip()
+        )
+
+    if rewrite_feedback and rewrite_feedback.strip():
+        sections.append(
+            "## 本轮内部纠偏指令（上版草稿有偏差，请结合此诊断直接重新给出自然、准确的新回复，切勿向对方提及“刚才说错了”或“审校”）\n"
+            + rewrite_feedback.strip()
+        )
 
     # 5. 可用表情包（正常克制 / 软冷却可破例 / 连发硬休息）与结构化输出要求
     effective_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")

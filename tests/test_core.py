@@ -1607,6 +1607,288 @@ class CoreTests(unittest.TestCase):
 
             asyncio.run(_run())
 
+    def test_decision2_preflight_rerank_search_and_three_state_gateway(self) -> None:
+        import os
+        from unittest.mock import patch
+        from dafeiyu_lite.backends.base import LLMBackend
+        from dafeiyu_lite.decision_client import GeminiDecisionClient, PostflightDecision, PreflightDecision
+        from dafeiyu_lite.web_search import SearchResult
+
+        class _FakeD2Client:
+            def __init__(self, pre: PreflightDecision, post: PostflightDecision) -> None:
+                self._pre = pre
+                self._post = post
+                self.pre_calls = 0
+                self.post_calls = 0
+
+            def is_available(self) -> bool:
+                return True
+
+            async def preflight(self, **_kwargs) -> PreflightDecision:
+                self.pre_calls += 1
+                return self._pre
+
+            async def postflight(self, **_kwargs) -> PostflightDecision:
+                self.post_calls += 1
+                return self._post
+
+        class _FakeSearcher:
+            def __init__(self, result: SearchResult) -> None:
+                self._result = result
+                self.queries: list[str] = []
+
+            def is_available(self) -> bool:
+                return True
+
+            async def search(self, *, user_text: str, spacetime_note: str = "") -> SearchResult:
+                self.queries.append(user_text)
+                return self._result
+
+        class _FakeGenBackend(LLMBackend):
+            backend_name = "agy_acp"
+
+            def __init__(self) -> None:
+                self.quota_guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=10.0)
+                self.model_catalog = {
+                    "gemini-4-carbon-low": "Gemini 4 Carbon (Low)",
+                    "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
+                    "gemini-4-hydrogen-low": "Gemini 4 Hydrogen (Low)",
+                }
+                self.snap = QuotaSnapshot(
+                    five_hour_remaining_pct=90.0,
+                    weekly_remaining_pct=90.0,
+                    checked_at=0.0,
+                    active_pool="gemini",
+                    pools=(
+                        QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),
+                        QuotaPool("claude", "Claude & GPT 模型池", 85.0, 85.0),
+                    ),
+                )
+                self.gen_calls: list[dict] = []
+                self.patch_calls: list[dict] = []
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def check_quota(self, *, force: bool = False) -> tuple[bool, QuotaSnapshot]:
+                return True, self.snap
+
+            async def reset_scope(self, scope_key: str) -> None:
+                return None
+
+            async def generate(self, req: ReplyRequest) -> ReplyResult:
+                self.gen_calls.append({"model": req.model_override, "prompt": req.prompt_text})
+                if "本轮内部纠偏指令" in req.prompt_text:
+                    reply = "刚查了最新消息，新版本前天已经正式发布啦！"
+                else:
+                    reply = "这是主模型生成的原始回复。"
+                return ReplyResult(
+                    reply=reply,
+                    sticker="",
+                    memory_op={"action": "none", "target_id": None, "content": ""},
+                    latency_ms=100.0,
+                    backend_name="agy_acp",
+                    model_name=req.model_override or "gemini-4-carbon-low",
+                    raw_text="{}",
+                )
+
+            async def complete_text(
+                self,
+                *,
+                scope_key: str,
+                prompt_text: str,
+                schema: dict | None = None,
+                model_override: str = "",
+                timeout_sec: float | None = None,
+                reset_scope: bool = False,
+            ) -> tuple[str, str, float, dict]:
+                self.patch_calls.append({"scope_key": scope_key, "model": model_override, "prompt": prompt_text})
+                return (
+                    json.dumps(
+                        {
+                            "action": "patch",
+                            "reply": "微调后的自然回复！",
+                            "feedback": "",
+                            "need_search": False,
+                            "reason": "修正局部记忆偏差",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model_override,
+                    40.0,
+                    {},
+                )
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = AppConfig(
+                    agy_model="gemini-4-carbon-low",
+                    runtime_dir=root / "runtime",
+                    db_path=root / "runtime" / "d2.sqlite3",
+                    persona_path=root / "persona.md",
+                    persona_backup_dir=root / "runtime" / "backups",
+                    settings_path=root / "runtime" / "settings.json",
+                    stickers_dir=root / "stickers",
+                    agy_sandbox_dir=root / "runtime" / "agy",
+                    codex_sandbox_dir=root / "runtime" / "codex",
+                    post_review_mode="smart",
+                    decision_enabled=True,
+                    web_search_enabled=True,
+                )
+                shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                hub = RuntimeHub(cfg, load_persisted=False)
+                m_voice = hub.store.add_memory("group:g_d2", "佐言偏好无糖冰美式", source="manual", now=10.0)
+                self.assertIsNotNone(m_voice)
+
+                # 场景 1：前置记忆重排 + 前置联网查证 + 后置 D2 直接 pass（0 次额外生成模型审校调用）
+                fake_be = _FakeGenBackend()
+                hub.backend = fake_be
+                hub.agy_model_catalog = dict(fake_be.model_catalog)
+                hub.decision_client = _FakeD2Client(
+                    PreflightDecision(used=True, need_web_search=True, search_prob=0.91, reranked_memory_ids=(m_voice,), latency_ms=140.0),
+                    PostflightDecision(used=True, action="pass", severity_choice="pass", severity_confidence=0.92, latency_ms=130.0),
+                )
+                hub.web_searcher = _FakeSearcher(
+                    SearchResult(ok=True, summary="最新消息：版本 v2.0 已于本周发布。", sources=("官方博客",), provider="google_search:gemini-3.5-flash-lite", latency_ms=520.0)
+                )
+
+                r_pass = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g_d2",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="冰没式配新版本咋样",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertIn("佐言偏好无糖冰美式", fake_be.gen_calls[0]["prompt"])
+                self.assertIn("版本 v2.0 已于本周发布", fake_be.gen_calls[0]["prompt"])
+                self.assertEqual(len(fake_be.patch_calls), 0)
+                self.assertEqual(r_pass["review"]["action"], "pass")
+                self.assertTrue(r_pass["review"]["decision_used"])
+                self.assertTrue(r_pass["review"]["search_triggered"])
+                self.assertEqual(hub.metrics[-1].review_status, "放行(D2+联网)")
+
+                # 场景 2：后置 D2 判 minor_patch -> 交 Sonnet 做最小外科微调
+                fake_be2 = _FakeGenBackend()
+                hub.backend = fake_be2
+                hub.decision_client = _FakeD2Client(
+                    PreflightDecision(used=True, need_web_search=False, search_prob=0.1, latency_ms=120.0),
+                    PostflightDecision(used=True, action="patch", memory_conflict=0.82, severity_choice="minor_patch", severity_confidence=0.84, latency_ms=130.0),
+                )
+                r_patch = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g_d2",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="帮我推荐喝点啥",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(len(fake_be2.gen_calls), 1)
+                self.assertEqual(len(fake_be2.patch_calls), 1)
+                self.assertEqual(fake_be2.patch_calls[0]["model"], "claude-sonnet-5-5-low")
+                self.assertEqual(r_patch["reply"], "微调后的自然回复！")
+                self.assertTrue(hub.metrics[-1].review_status.startswith("微调(D2→Sonnet)"))
+
+                # 场景 3：后置 D2 判 major_rewrite + stale_risk -> 补做联网检索并打回主模型重答（硬限 1 次）
+                fake_be3 = _FakeGenBackend()
+                hub.backend = fake_be3
+                hub.decision_client = _FakeD2Client(
+                    PreflightDecision(used=True, need_web_search=False, search_prob=0.3, latency_ms=120.0),
+                    PostflightDecision(used=True, action="rewrite", stale_risk=0.91, severity_choice="major_rewrite", severity_confidence=0.88, latency_ms=130.0),
+                )
+                post_searcher = _FakeSearcher(
+                    SearchResult(ok=True, summary="最新公告：前天已正式发布。", sources=("官方新闻",), provider="google_search:gemini-3.5-flash-lite", latency_ms=480.0)
+                )
+                hub.web_searcher = post_searcher
+                r_rw = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g_d2",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="那个新版本出了吗",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(len(post_searcher.queries), 1)
+                self.assertEqual(len(fake_be3.gen_calls), 2)
+                self.assertEqual(len(fake_be3.patch_calls), 0)
+                self.assertIn("本轮内部纠偏指令", fake_be3.gen_calls[1]["prompt"])
+                self.assertIn("前天已正式发布", fake_be3.gen_calls[1]["prompt"])
+                self.assertTrue(r_rw["review"]["rewritten_by_primary"])
+                self.assertEqual(r_rw["review"]["search_stage"], "postflight")
+                self.assertIn("重答(主模型+联网)", hub.metrics[-1].review_status)
+
+                # 场景 4：无 GEMINI_API_KEY 优雅降级 + 防低改高（hydrogen-low 审 carbon-low 启用严格模式）
+                fake_be4 = _FakeGenBackend()
+                fake_be4.snap = QuotaSnapshot(
+                    five_hour_remaining_pct=90.0,
+                    weekly_remaining_pct=90.0,
+                    checked_at=0.0,
+                    active_pool="gemini",
+                    pools=(
+                        QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),
+                        QuotaPool("claude", "Claude & GPT 模型池", 2.0, 2.0),
+                    ),
+                )
+                hub.backend = fake_be4
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=False):
+                    hub.decision_client = GeminiDecisionClient(cfg)
+                    await hub.chat_turn(
+                        channel="qq_group",
+                        scope_key="group:g_d2",
+                        scope_type="group",
+                        scope_name="测试群",
+                        sender_id="u1",
+                        sender_label="佐言",
+                        is_owner=True,
+                        text="今天聊点什么有趣的话题呢",
+                        allow_memory=False,
+                        persist_turns=False,
+                    )
+                self.assertEqual(fake_be4.patch_calls[0]["model"], "gemini-4-hydrogen-low")
+                self.assertIn("防低改高严格模式", fake_be4.patch_calls[0]["prompt"])
+
+                # 场景 5：WebUI /api/guardrails 持久化新字段且绝不泄露真实 Key
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "secret-test-key-never-leak"}, clear=False):
+                    ui = WebUIServer(hub)
+                    async with TestClient(TestServer(ui.app)) as client:
+                        res_save = await client.post(
+                            "/api/guardrails",
+                            json={
+                                "decision_enabled": True,
+                                "decision_memory_rerank": False,
+                                "decision_patch_threshold": 0.72,
+                                "decision_rewrite_threshold": 0.85,
+                                "web_search_enabled": True,
+                                "web_search_threshold": 0.7,
+                                "web_search_model": "gemini-3.5-flash-lite",
+                            },
+                        )
+                        self.assertEqual(res_save.status, 200)
+                        raw_text = await res_save.text()
+                        self.assertNotIn("secret-test-key-never-leak", raw_text)
+                        g = json.loads(raw_text)["guardrails"]
+                        self.assertTrue(g["gemini_api_key_configured"])
+                        self.assertFalse(g["decision_memory_rerank"])
+                        self.assertEqual(g["decision_patch_threshold"], 0.72)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

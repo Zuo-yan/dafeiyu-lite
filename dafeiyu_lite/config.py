@@ -38,6 +38,15 @@ PERSISTED_FIELDS = (
     "post_review_model",
     "post_review_fallback_model",
     "post_review_timeout_sec",
+    "decision_enabled",
+    "decision_model",
+    "decision_memory_rerank",
+    "decision_patch_threshold",
+    "decision_rewrite_threshold",
+    "web_search_enabled",
+    "web_search_threshold",
+    "web_search_model",
+    "web_search_timeout_sec",
 )
 
 
@@ -150,6 +159,17 @@ class AppConfig:
     )
     post_review_timeout_sec: float = 18.0
 
+    # Gemini Decision 2 专用决策模型与轻量只读联网查证配置（API Key 仅从环境变量读取，绝不落盘）
+    decision_enabled: bool = True
+    decision_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_DECISION_MODEL", "gemini-decision-2"))
+    decision_memory_rerank: bool = True
+    decision_patch_threshold: float = 0.65
+    decision_rewrite_threshold: float = 0.78
+    web_search_enabled: bool = True
+    web_search_threshold: float = 0.68
+    web_search_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEB_SEARCH_MODEL", "gemini-3.5-flash-lite"))
+    web_search_timeout_sec: float = 8.0
+
     # 表情包库筛选与防刷屏频率控制参数
     max_sticker_candidates: int = 12
     sticker_cooldown_turns: int = 3
@@ -214,3 +234,19 @@ class AppConfig:
         tmp = self.settings_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.settings_path)
+
+    @staticmethod
+    def get_gemini_api_key() -> str:
+        """仅从环境变量读取 Gemini API Key（用于 gemini-decision-2 与 Google Search Grounding）。"""
+        return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
+    @staticmethod
+    def get_tavily_api_key() -> str:
+        """仅从环境变量读取可选的 Tavily 只读搜索 API Key。"""
+        return (os.environ.get("TAVILY_API_KEY") or "").strip()
+
+    def has_gemini_api_key(self) -> bool:
+        return bool(self.get_gemini_api_key())
+
+    def has_tavily_api_key(self) -> bool:
+        return bool(self.get_tavily_api_key())

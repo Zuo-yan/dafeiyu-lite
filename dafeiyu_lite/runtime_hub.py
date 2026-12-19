@@ -15,6 +15,7 @@ from . import __version__
 from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyRequest
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
 from .config import AppConfig
+from .decision_client import GeminiDecisionClient, PreflightDecision
 from .guardrails import QuotaSnapshot, RateLimiter
 from .persona import build_turn_prompt, load_persona_text, load_reply_schema
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
@@ -22,6 +23,7 @@ from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_ti
 from .sticker_seed import seed_stickers_from_manifest
 from .stickers import STICKERS
 from .storage import LiteStore, StickerRecord
+from .web_search import ReadOnlyWebSearch, SearchResult
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,8 @@ class RuntimeHub:
         self.schema = load_reply_schema(self.config.schema_path)
         self.backend: LLMBackend = self._build_backend(self.config.backend)
         self.post_reviewer = PostReviewGateway()
+        self.decision_client = GeminiDecisionClient(self.config)
+        self.web_searcher = ReadOnlyWebSearch(self.config)
         self.agy_model_catalog: dict[str, str] = {}
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self._review_cooldowns: dict[str, tuple[float, str]] = {}
@@ -362,6 +366,25 @@ class RuntimeHub:
             setattr(self.config, field_name, val)
         if "post_review_timeout_sec" in payload:
             self.config.post_review_timeout_sec = max(5.0, min(45.0, float(payload["post_review_timeout_sec"])))
+        if "decision_enabled" in payload:
+            self.config.decision_enabled = bool(payload["decision_enabled"])
+        if "decision_model" in payload:
+            val = str(payload.get("decision_model") or "").strip()
+            if val:
+                self.config.decision_model = val[:80]
+        if "decision_memory_rerank" in payload:
+            self.config.decision_memory_rerank = bool(payload["decision_memory_rerank"])
+        for field_name in ("decision_patch_threshold", "decision_rewrite_threshold", "web_search_threshold"):
+            if field_name in payload:
+                setattr(self.config, field_name, round(max(0.1, min(0.99, float(payload[field_name]))), 3))
+        if "web_search_enabled" in payload:
+            self.config.web_search_enabled = bool(payload["web_search_enabled"])
+        if "web_search_model" in payload:
+            val = str(payload.get("web_search_model") or "").strip()
+            if val:
+                self.config.web_search_model = val[:80]
+        if "web_search_timeout_sec" in payload:
+            self.config.web_search_timeout_sec = max(3.0, min(25.0, float(payload["web_search_timeout_sec"])))
         self.config.save_persisted_settings()
         return self.get_guardrails()
 
@@ -396,6 +419,17 @@ class RuntimeHub:
             "post_review_model": self.config.post_review_model,
             "post_review_fallback_model": self.config.post_review_fallback_model,
             "post_review_timeout_sec": self.config.post_review_timeout_sec,
+            "decision_enabled": self.config.decision_enabled,
+            "decision_model": self.config.decision_model,
+            "decision_memory_rerank": self.config.decision_memory_rerank,
+            "decision_patch_threshold": self.config.decision_patch_threshold,
+            "decision_rewrite_threshold": self.config.decision_rewrite_threshold,
+            "web_search_enabled": self.config.web_search_enabled,
+            "web_search_threshold": self.config.web_search_threshold,
+            "web_search_model": self.config.web_search_model,
+            "web_search_timeout_sec": self.config.web_search_timeout_sec,
+            "gemini_api_key_configured": self.config.has_gemini_api_key(),
+            "tavily_api_key_configured": self.config.has_tavily_api_key(),
         }
 
     # ---------- 三级容灾路由与短熔断管理 ----------
@@ -635,12 +669,64 @@ class RuntimeHub:
                     search_query = text + (" " + quoted_ref.content if quoted_ref else "")
                     pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
                     pinned_ids = {m.id for m in pinned_memories}
-                    recalled = self.store.search_memories(
+                    fts_recalled = self.store.search_memories(
                         scope_key,
                         search_query,
                         limit=self.config.top_k_memories,
                         exclude_ids=pinned_ids,
                     )
+
+                    primary_model = self.config.agy_model if self.config.backend == "agy_acp" else self.current_model_label()
+                    spacetime_note = build_spacetime_note(
+                        bot_location=self.config.bot_location_label,
+                        bot_tz=self.config.bot_timezone,
+                        user_location=self.config.user_location_label,
+                        user_tz=self.config.user_timezone,
+                    )
+
+                    # 前置专用决策（Gemini Decision 2）：单次 ~150ms 并行完成「记忆语义重排 + 联网时效判定」
+                    preflight_dec = PreflightDecision(used=False)
+                    web_search_res = SearchResult(ok=False)
+                    web_search_note = ""
+                    search_stage = ""
+                    extra_latency_ms = 0.0
+                    recalled = fts_recalled
+                    if self.decision_client.is_available() and (self.config.decision_memory_rerank or self.config.web_search_enabled):
+                        non_pinned_cands = [
+                            m for m in self.store.list_memories(scope_key, status="active")
+                            if m.id not in pinned_ids
+                        ][:40]
+                        preflight_dec = await self.decision_client.preflight(
+                            user_text=search_query,
+                            recent_turns=recent_turns[-4:],
+                            spacetime_note=spacetime_note,
+                            candidate_memories=non_pinned_cands,
+                            top_k=self.config.top_k_memories,
+                        )
+                        extra_latency_ms += preflight_dec.latency_ms
+                        if preflight_dec.used and preflight_dec.reranked_memory_ids:
+                            cand_map = {m.id: m for m in non_pinned_cands}
+                            merged: list = []
+                            seen_m: set[int] = set()
+                            for mid in preflight_dec.reranked_memory_ids:
+                                rec = cand_map.get(mid)
+                                if rec is not None and rec.id not in seen_m:
+                                    seen_m.add(rec.id)
+                                    merged.append(rec)
+                            for rec in fts_recalled:
+                                if rec.id not in seen_m:
+                                    seen_m.add(rec.id)
+                                    merged.append(rec)
+                            recalled = merged[: self.config.top_k_memories]
+                        if preflight_dec.used and preflight_dec.need_web_search and self.web_searcher.is_available():
+                            web_search_res = await self.web_searcher.search(
+                                user_text=search_query,
+                                spacetime_note=spacetime_note,
+                            )
+                            extra_latency_ms += web_search_res.latency_ms
+                            if web_search_res.ok:
+                                web_search_note = web_search_res.format_prompt_note()
+                                search_stage = "preflight"
 
                     # 表情包智能三态节奏控制：
                     # 1) 连续 2 轮已发表情包且开启了间隔限制 -> 第 3 轮硬休息（blocked），防连续刷屏
@@ -665,13 +751,6 @@ class RuntimeHub:
                     else:
                         candidates, recent_aliases, valid_aliases = [], [], ()
 
-                    primary_model = self.config.agy_model if self.config.backend == "agy_acp" else self.current_model_label()
-                    spacetime_note = build_spacetime_note(
-                        bot_location=self.config.bot_location_label,
-                        bot_tz=self.config.bot_timezone,
-                        user_location=self.config.user_location_label,
-                        user_tz=self.config.user_timezone,
-                    )
                     res = None
                     routed_reason = ""
                     attempt_errors: list[str] = []
@@ -706,6 +785,7 @@ class RuntimeHub:
                             runtime_context_note=runtime_note,
                             spacetime_note=spacetime_note,
                             topic_gap_sec=self.config.turn_topic_gap_sec,
+                            web_search_note=web_search_note,
                         )
                         try:
                             res = await self.backend.generate(
@@ -744,7 +824,7 @@ class RuntimeHub:
                     _record_failure(err)
                     raise
 
-                # 后置记忆复核微调：用草稿文本反查漏网记忆，按配置决定是否交跨池低思考模型做最小外科修正
+                # 后置三态审校：优先 Gemini Decision 2 毫秒级门控 → pass 直接放行 / patch 外科微调 / rewrite 打回主模型重答 1 次
                 seen_ids = pinned_ids | {m.id for m in recalled}
                 draft_missed = (
                     self.store.search_memories_for_draft(scope_key, res.reply, exclude_ids=seen_ids, limit=6)
@@ -770,10 +850,84 @@ class RuntimeHub:
                     persona_text=persona_text,
                     recent_turns=recent_turns[-4:],
                     routed_from=primary_model if routed_reason else "",
+                    primary_model=res.model_name,
+                    decision_client=self.decision_client,
+                    web_search_note=web_search_note,
+                    has_web_search=bool(web_search_note),
+                    has_images=bool(images),
                 )
+                if web_search_note:
+                    review_res.search_triggered = True
+                    review_res.search_stage = search_stage or "preflight"
+
+                # 罕见大错分流：按诊断（可选补做一次只读联网检索）打回主模型重答，硬限最多 1 次防死循环
+                rewrite_latency_ms = 0.0
+                if review_res.action == "rewrite":
+                    if review_res.need_search and not web_search_note and self.web_searcher.is_available():
+                        post_search = await self.web_searcher.search(
+                            user_text=search_query,
+                            spacetime_note=spacetime_note,
+                        )
+                        extra_latency_ms += post_search.latency_ms
+                        if post_search.ok:
+                            web_search_res = post_search
+                            web_search_note = post_search.format_prompt_note()
+                            search_stage = "postflight"
+                            review_res.search_triggered = True
+                            review_res.search_stage = "postflight"
+                    try:
+                        rw_runtime_note = self._format_runtime_note(
+                            active_model=res.model_name,
+                            primary_model=primary_model,
+                            routed_reason=routed_reason,
+                        )
+                        rw_bundle = build_turn_prompt(
+                            persona_text=persona_text,
+                            schema=self.schema,
+                            scope_type=scope_type,
+                            scope_name=scope_name,
+                            sender_label=sender_label,
+                            is_owner=is_owner,
+                            current_text=text,
+                            recent_turns=recent_turns,
+                            recalled_memories=recalled,
+                            pinned_memories=pinned_memories,
+                            quoted_ref=quoted_ref,
+                            quoted_raw_text=ref_raw_text,
+                            image_status=image_status,
+                            available_stickers=candidates,
+                            allow_memory_write=allow_memory,
+                            allow_sticker=allow_sticker,
+                            sticker_mode=sticker_mode,
+                            runtime_context_note=rw_runtime_note,
+                            spacetime_note=spacetime_note,
+                            topic_gap_sec=self.config.turn_topic_gap_sec,
+                            web_search_note=web_search_note,
+                            rewrite_feedback=review_res.rewrite_feedback,
+                        )
+                        rw_res = await self.backend.generate(
+                            ReplyRequest(
+                                scope_key=scope_key,
+                                prompt_text=rw_bundle.prompt_text,
+                                schema=rw_bundle.schema,
+                                images=images,
+                                valid_stickers=valid_aliases,
+                                allow_memory=allow_memory,
+                                allow_sticker_hint=allow_sticker,
+                                model_override=res.model_name if self.config.backend == "agy_acp" else "",
+                            )
+                        )
+                        rewrite_latency_ms = rw_res.latency_ms
+                        res = rw_res
+                        review_res.final_reply = rw_res.reply
+                        review_res.revised = True
+                        review_res.rewritten_by_primary = True
+                    except Exception as rw_err:
+                        review_res.error = f"重答失败:{type(rw_err).__name__}"
+
                 final_reply = review_res.final_reply
                 review_badge = review_res.metric_badge()
-                total_latency_ms = round(res.latency_ms + review_res.latency_ms, 1)
+                total_latency_ms = round(res.latency_ms + extra_latency_ms + review_res.latency_ms + rewrite_latency_ms, 1)
 
                 # 解析选中的表情包（冷却轮强制为空；正常轮支持别名精准匹配 + FTS5 语义兜底）
                 chosen_sticker: StickerRecord | None = None
@@ -853,6 +1007,8 @@ class RuntimeHub:
                     "recalled_memories": len(pinned_memories) + len(recalled),
                     "candidate_stickers": len(candidates),
                     "review": review_res.to_dict(),
+                    "decision": preflight_dec.to_dict(),
+                    "web_search": web_search_res.to_dict() if (web_search_res.ok or web_search_res.error) else None,
                 }
         finally:
             if isinstance(self.backend, AgyAcpBackend):
@@ -893,6 +1049,12 @@ class RuntimeHub:
                 "fallback_label": self._model_display_name(self.config.post_review_fallback_model),
                 "fallback_pool": pool_key_for_model(self.config.post_review_fallback_model),
                 "timeout_sec": self.config.post_review_timeout_sec,
+                "decision_enabled": self.config.decision_enabled,
+                "decision_model": self.config.decision_model,
+                "decision_memory_rerank": self.config.decision_memory_rerank,
+                "decision_key_configured": self.config.has_gemini_api_key(),
+                "web_search_enabled": self.config.web_search_enabled,
+                "web_search_available": self.web_searcher.is_available(),
             },
             "spacetime": self.get_spacetime_snapshot(),
             "strict_tos_mode": self.config.strict_tos_mode,

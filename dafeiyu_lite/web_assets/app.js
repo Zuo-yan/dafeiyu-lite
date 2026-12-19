@@ -873,8 +873,16 @@ function renderMetrics(list) {
     const isRouted = m.ok && m.note && m.note.startsWith('已路由');
     const memTag = m.memory_op ? `<span class="badge learned">${esc(m.memory_op)}</span>` : '';
     const revStr = m.review_status || '';
-    const revCls = revStr.startsWith('微调') ? 'warn' : revStr.startsWith('放行') ? 'danger' : 'gemini';
-    const revTag = revStr ? `<span class="badge ${revCls}" title="后置通用审校：${esc(revStr)}">${esc(revStr)}</span>` : '';
+    const revCls = revStr.startsWith('重答')
+      ? 'claude'
+      : revStr.startsWith('微调')
+        ? 'warn'
+        : revStr.startsWith('放行(D2')
+          ? 'ok'
+          : revStr.startsWith('放行')
+            ? 'danger'
+            : 'gemini';
+    const revTag = revStr ? `<span class="badge ${revCls}" title="审校与决策：${esc(revStr)}">${esc(revStr)}</span>` : '';
     let statusHtml = `<div class="row" style="gap:6px;"><span class="badge ok">成功</span>${revTag}${memTag}</div>`;
     if (isRouted) {
       statusHtml = `
@@ -1557,6 +1565,23 @@ async function loadGuardrails() {
     fillReviewModelOptions($('gr-review-model'), g.post_review_model || 'claude-sonnet-5-5-low');
     fillReviewModelOptions($('gr-review-fallback'), g.post_review_fallback_model || 'gemini-4-hydrogen-low');
     if ($('gr-review-timeout')) $('gr-review-timeout').value = g.post_review_timeout_sec ?? 18;
+    if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
+    if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
+    if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
+    if ($('gr-web-search-model')) $('gr-web-search-model').value = g.web_search_model || 'gemini-3.5-flash-lite';
+    if ($('gr-search-threshold')) $('gr-search-threshold').value = g.web_search_threshold ?? 0.68;
+    if ($('gr-patch-threshold')) $('gr-patch-threshold').value = g.decision_patch_threshold ?? 0.65;
+    if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? 0.78;
+    const keyBadge = $('gr-decision-key-badge');
+    if (keyBadge) {
+      if (g.gemini_api_key_configured) {
+        keyBadge.className = 'badge ok';
+        keyBadge.textContent = 'Decision 2 已就绪';
+      } else {
+        keyBadge.className = 'badge warn';
+        keyBadge.textContent = '未配置 GEMINI_API_KEY · 订阅内降级';
+      }
+    }
     if (state.status?.spacetime?.note) {
       $('gr-spacetime-preview').textContent = state.status.spacetime.note;
     }
@@ -1589,6 +1614,13 @@ async function saveGuardrails() {
         post_review_model: $('gr-review-model')?.value || '',
         post_review_fallback_model: $('gr-review-fallback')?.value || '',
         post_review_timeout_sec: Number($('gr-review-timeout')?.value || 18),
+        decision_enabled: !!$('gr-decision-enabled')?.checked,
+        decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
+        web_search_enabled: !!$('gr-web-search-enabled')?.checked,
+        web_search_model: $('gr-web-search-model')?.value.trim() || 'gemini-3.5-flash-lite',
+        web_search_threshold: Number($('gr-search-threshold')?.value || 0.68),
+        decision_patch_threshold: Number($('gr-patch-threshold')?.value || 0.65),
+        decision_rewrite_threshold: Number($('gr-rewrite-threshold')?.value || 0.78),
       }),
     });
     showToast('护栏与审校配置已保存并生效', 'ok');
@@ -1682,9 +1714,24 @@ async function sendSandbox() {
         : '';
     const routeNote = res.routed_from ? ` · 容灾自 ${res.routed_from}` : '';
     const rev = res.review;
-    const revNote = rev && rev.triggered
-      ? ` · 审校(${rev.model_used || '放行'}: ${rev.revised ? `已优化-${rev.issue_reason}` : (rev.error ? `放行-${rev.error}` : '无瑕疵放行')})`
-      : '';
+    let revNote = '';
+    if (rev && rev.triggered) {
+      const wsTag = rev.search_triggered ? '+联网' : '';
+      if (rev.rewritten_by_primary) {
+        revNote = ` · 审校(主模型重答${wsTag}: ${rev.issue_reason || '纠正大偏差'})`;
+      } else if (rev.revised) {
+        const tag = rev.decision_used ? `D2→${rev.model_used}` : (rev.model_used || '微调');
+        revNote = ` · 审校(${tag}${wsTag}: 微调-${rev.issue_reason || '优化'})`;
+      } else if (rev.error) {
+        revNote = ` · 审校(放行${wsTag}: ${rev.error})`;
+      } else if (rev.decision_used) {
+        revNote = ` · D2直放行${wsTag}(${rev.decision_latency_ms}ms)`;
+      } else {
+        revNote = ` · 审校(${rev.model_used || 'pass'}${wsTag}: 通过)`;
+      }
+    } else if (res.web_search?.ok) {
+      revNote = ` · 已联网(${res.web_search.provider})`;
+    }
     thinking.innerHTML = `
       <div>${esc(res.reply || (res.sticker ? `[发送了表情包：${res.sticker}]` : '（空回复）'))}</div>
       ${stkHtml}

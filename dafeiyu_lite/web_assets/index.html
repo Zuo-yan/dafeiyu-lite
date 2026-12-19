@@ -732,20 +732,23 @@
 
           <div id="post-review-settings-card" class="guardrail-group review-group">
             <div class="row-between">
-              <h3>后置通用审校与记忆一致网关（跨池低思考质量提升）</h3>
-              <span class="muted" style="font-size:12px;">独立会话运行，异常或超时自动 Fail-Open 放行原文</span>
+              <div class="row" style="gap:8px;">
+                <h3>Gemini Decision 2 解耦审校与只读联网查证</h3>
+                <span id="gr-decision-key-badge" class="badge">检测密钥中…</span>
+              </div>
+              <span class="muted" style="font-size:12px;">API Key 仅读环境变量 · 异常或未配置自动 Fail-Open 降级</span>
             </div>
             <div class="spacetime-form-grid">
               <div>
                 <label class="field-label" for="gr-review-mode">审校触发策略</label>
                 <select id="gr-review-mode" class="select">
-                  <option value="smart">智能通用审校（推荐：跳过极简应声，对实质回复做全量记忆核查与表达提升）</option>
+                  <option value="smart">智能三态（推荐：D2 毫秒级门控，pass / patch / rewrite）</option>
                   <option value="always">每轮全量审校（包含极短回复，全部经审校网关把关）</option>
                   <option value="off">关闭后置审校（仅保留置顶核心记忆与时空防线）</option>
                 </select>
               </div>
               <div>
-                <label class="field-label" for="gr-review-model">审校首选模型（推荐跨池低思考）</label>
+                <label class="field-label" for="gr-review-model">微调首选模型（推荐跨池低思考）</label>
                 <select id="gr-review-model" class="select"></select>
               </div>
               <div>
@@ -755,6 +758,38 @@
               <div>
                 <label class="field-label" for="gr-review-timeout">审校超时上限（秒，5 ~ 45）</label>
                 <input id="gr-review-timeout" class="input tabular" type="number" min="5" max="45" step="1" />
+              </div>
+            </div>
+            <div class="decision-toggle-row">
+              <label class="mem-pin-check">
+                <input id="gr-decision-enabled" type="checkbox" checked />
+                <span>启用 Gemini Decision 2 前/后置决策</span>
+              </label>
+              <label class="mem-pin-check">
+                <input id="gr-decision-rerank" type="checkbox" checked />
+                <span>前置语义记忆重排（兼容语音错别字）</span>
+              </label>
+              <label class="mem-pin-check">
+                <input id="gr-web-search-enabled" type="checkbox" checked />
+                <span>时效性自动只读联网查证（禁文件/命令）</span>
+              </label>
+            </div>
+            <div class="spacetime-form-grid" style="margin-top:10px;">
+              <div>
+                <label class="field-label" for="gr-web-search-model">联网查证模型（Google Search Grounding）</label>
+                <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-search-threshold">联网触发阈值（0.10 ~ 0.99）</label>
+                <input id="gr-search-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-patch-threshold">微调阈值 patch（0.10 ~ 0.99）</label>
+                <input id="gr-patch-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-rewrite-threshold">大错重答阈值 rewrite（0.10 ~ 0.99）</label>
+                <input id="gr-rewrite-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
               </div>
             </div>
           </div>
