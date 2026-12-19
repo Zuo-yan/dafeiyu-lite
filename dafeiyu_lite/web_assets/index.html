@@ -426,7 +426,7 @@
                 <strong id="models-summary-primary" class="msc-val">—</strong>
               </span>
               <span class="models-summary-chip">
-                <span class="msc-label">审校与联网</span>
+                <span class="msc-label">决策与联网</span>
                 <strong id="models-summary-review" class="msc-val">—</strong>
               </span>
               <span class="models-summary-chip">
@@ -438,7 +438,7 @@
 
           <div id="models-subtabs" class="segmented-tabs" role="tablist" aria-label="模型与接口子模块">
             <button class="seg-tab active" role="tab" aria-selected="true" aria-controls="models-sub-dispatch" data-models-sub="dispatch" type="button">主模型与容灾路由</button>
-            <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-review" data-models-sub="review" type="button">审校与联网分配</button>
+            <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-review" data-models-sub="review" type="button">决策与联网</button>
             <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-credentials" data-models-sub="credentials" type="button">API 接入凭据</button>
           </div>
         </div>
@@ -530,39 +530,30 @@
           </div>
         </div>
 
-        <!-- 子面板 2：审校与联网分配 -->
+        <!-- 子面板 2：决策与联网 -->
         <div id="models-sub-review" class="models-subpanel" role="tabpanel" hidden>
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title">审校网关与只读联网查证</h2>
-                <div class="card-desc">独立配置后置审校模型分配、Decision 2 毫秒级门控与时效性联网查证策略</div>
+                <h2 class="card-title">Decision 2 质检与只读联网查证</h2>
+                <div class="card-desc">毫秒级检出问题后直接打回原主力模型带原图与上下文自修 1 次，零低改高</div>
               </div>
-              <button id="btn-save-review" class="btn btn-primary" type="button">保存审校与联网配置</button>
+              <button id="btn-save-review" class="btn btn-primary" type="button">保存决策与联网配置</button>
             </div>
 
             <div class="guardrail-group">
-              <h3>后置审校模型分配</h3>
               <div class="spacetime-form-grid">
                 <div>
-                  <label class="field-label" for="gr-review-mode">审校触发策略</label>
+                  <label class="field-label" for="gr-review-mode">后置质检策略</label>
                   <select id="gr-review-mode" class="select">
-                    <option value="smart">智能三态（推荐：D2 毫秒级门控，pass / patch / rewrite）</option>
-                    <option value="always">每轮全量审校（包含极短回复，全部经审校网关把关）</option>
-                    <option value="off">关闭后置审校（仅保留置顶核心记忆与时空防线）</option>
+                    <option value="smart">智能质检（推荐：跳过极简应声，其余经 D2 门控）</option>
+                    <option value="always">全量质检（每条非空草稿都经 D2 毫秒级把关）</option>
+                    <option value="off">关闭后置质检（仅保留置顶核心记忆与时空防线）</option>
                   </select>
                 </div>
                 <div>
-                  <label class="field-label" for="gr-review-model">微调首选模型（推荐跨池低思考）</label>
-                  <select id="gr-review-model" class="select"></select>
-                </div>
-                <div>
-                  <label class="field-label" for="gr-review-fallback">额度耗尽/故障兜底模型</label>
-                  <select id="gr-review-fallback" class="select"></select>
-                </div>
-                <div>
-                  <label class="field-label" for="gr-review-timeout">审校超时上限（秒，5 ~ 45）</label>
-                  <input id="gr-review-timeout" class="input tabular" type="number" min="5" max="45" step="1" />
+                  <label class="field-label" for="gr-web-search-model">联网查证模型（Google Search Grounding API）</label>
+                  <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
                 </div>
               </div>
             </div>
@@ -570,7 +561,7 @@
             <div class="guardrail-group" style="margin-top:16px;">
               <div class="row-between" style="gap:10px; flex-wrap:wrap;">
                 <div class="row" style="gap:8px; flex-wrap:wrap;">
-                  <h3 style="border-bottom:none; padding-bottom:0;">Gemini Decision 2 与只读联网查证</h3>
+                  <h3 style="border-bottom:none; padding-bottom:0;">功能开关</h3>
                   <span id="gr-decision-key-badge" class="badge">检测密钥中…</span>
                 </div>
                 <button id="btn-jump-credentials" class="btn btn-secondary btn-sm" type="button">配置 API 凭据</button>
@@ -582,7 +573,7 @@
                     <input id="gr-decision-enabled" type="checkbox" checked />
                     <strong>Gemini Decision 2 前/后置决策</strong>
                   </div>
-                  <span class="ftc-desc">毫秒级并行分类，减少误触发微调与不必要的审校延迟</span>
+                  <span class="ftc-desc">毫秒级并行分类，发现问题直接退回原主力模型自修 1 次</span>
                 </label>
                 <label class="feature-toggle-card">
                   <div class="ftc-head">
@@ -599,30 +590,21 @@
                   <span class="ftc-desc">仅走只读 HTTPS 检索，100% 禁用文件与终端权限</span>
                 </label>
               </div>
-
-              <div style="max-width:440px;">
-                <label class="field-label" for="gr-web-search-model">联网查证模型（用于 Google Search Grounding 查证）</label>
-                <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
-              </div>
             </div>
 
             <details class="advanced-fold">
               <summary class="advanced-fold-summary">
                 <span>高级概率阈值调优（仅在需要细调灵敏度时展开）</span>
-                <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 微调 0.65 · 重答 0.78</span>
+                <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 自修 0.68</span>
               </summary>
               <div class="advanced-fold-body">
-                <div class="grid-3">
+                <div class="spacetime-form-grid">
                   <div>
                     <label class="field-label" for="gr-search-threshold">联网触发阈值（0.10 ~ 0.99）</label>
                     <input id="gr-search-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
                   </div>
                   <div>
-                    <label class="field-label" for="gr-patch-threshold">微调阈值 patch（0.10 ~ 0.99）</label>
-                    <input id="gr-patch-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
-                  </div>
-                  <div>
-                    <label class="field-label" for="gr-rewrite-threshold">大错重答阈值 rewrite（0.10 ~ 0.99）</label>
+                    <label class="field-label" for="gr-rewrite-threshold">自修触发阈值（0.10 ~ 0.99）</label>
                     <input id="gr-rewrite-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
                   </div>
                 </div>

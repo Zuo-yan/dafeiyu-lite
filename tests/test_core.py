@@ -1300,19 +1300,54 @@ class CoreTests(unittest.TestCase):
 
     def test_post_review_gateway_universal_quality_routing_and_fail_open(self) -> None:
         from dafeiyu_lite.backends.base import LLMBackend
+        from dafeiyu_lite.decision_client import PostflightDecision, PreflightDecision
 
-        class _UniversalReviewFakeBackend(LLMBackend):
+        class _FakeD2:
+            def __init__(self, *, available: bool = True, action: str = "pass", raise_err: bool = False) -> None:
+                self.available = available
+                self.action = action
+                self.raise_err = raise_err
+                self.post_calls = 0
+
+            def is_available(self) -> bool:
+                return self.available
+
+            async def preflight(self, **_kw):
+                return PreflightDecision(used=False)
+
+            async def postflight(self, **_kw):
+                self.post_calls += 1
+                if self.raise_err:
+                    raise TimeoutError("模拟 D2 超时")
+                if self.action == "rewrite":
+                    return PostflightDecision(
+                        used=True,
+                        action="rewrite",
+                        memory_conflict=0.88,
+                        ai_slop=0.82,
+                        severity_choice="needs_revision",
+                        severity_confidence=0.9,
+                        latency_ms=135.0,
+                    )
+                return PostflightDecision(
+                    used=True,
+                    action="pass",
+                    severity_choice="pass",
+                    severity_confidence=0.94,
+                    latency_ms=120.0,
+                )
+
+        class _SelfReviseFakeBackend(LLMBackend):
             backend_name = "agy_acp"
 
-            def __init__(self, *, quota_snap: QuotaSnapshot, mode: str = "ok") -> None:
+            def __init__(self, *, quota_snap: QuotaSnapshot) -> None:
                 self.quota_guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=10.0)
                 self.snap = quota_snap
-                self.mode = mode
                 self.model_catalog = {
                     "gemini-4-neon-low": "Gemini 4 Neon (Low)",
-                    "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
                     "gemini-4-hydrogen-low": "Gemini 4 Hydrogen (Low)",
                 }
+                self.gen_calls: list[dict] = []
                 self.complete_calls: list[dict] = []
 
             async def start(self) -> None:
@@ -1328,7 +1363,10 @@ class CoreTests(unittest.TestCase):
                 return None
 
             async def generate(self, req: ReplyRequest) -> ReplyResult:
-                if "推荐点啥" in req.prompt_text or "语音" in req.prompt_text:
+                self.gen_calls.append({"model": req.model_override, "prompt": req.prompt_text})
+                if "本轮内部纠偏指令" in req.prompt_text:
+                    draft = "海鲜我记得你不能碰的呀，喝杯无糖乌龙茶配个清淡热菜好不好？"
+                elif "推荐点啥" in req.prompt_text:
                     draft = "作为一个AI助手，很高兴为您提供建议，推荐点一份冰镇可乐和麻辣海鲜锅（微笑）。"
                 else:
                     draft = "在呢！"
@@ -1338,45 +1376,13 @@ class CoreTests(unittest.TestCase):
                     memory_op={"action": "none", "target_id": None, "content": ""},
                     latency_ms=120.0,
                     backend_name="agy_acp",
-                    model_name="gemini-4-neon-low",
+                    model_name=req.model_override or "gemini-4-neon-low",
                     raw_text="{}",
                 )
 
-            async def complete_text(
-                self,
-                *,
-                scope_key: str,
-                prompt_text: str,
-                schema: dict | None = None,
-                model_override: str = "",
-                timeout_sec: float | None = None,
-                reset_scope: bool = False,
-            ) -> tuple[str, str, float, dict]:
-                self.complete_calls.append(
-                    {
-                        "scope_key": scope_key,
-                        "model": model_override,
-                        "prompt_text": prompt_text,
-                        "timeout_sec": timeout_sec,
-                    }
-                )
-                if self.mode == "timeout":
-                    raise TimeoutError("模拟审校超时")
-                if self.mode == "primary_fail_then_ok" and model_override == "claude-sonnet-5-5-low":
-                    raise RuntimeError("模拟 Claude 瞬时错误")
-                return (
-                    json.dumps(
-                        {
-                            "ok": False,
-                            "reply": "海鲜我记得你不能碰的呀，喝杯无糖乌龙茶配个清淡点的热菜好不好？",
-                            "reason": "消除AI腔并对齐忌口记忆",
-                        },
-                        ensure_ascii=False,
-                    ),
-                    model_override,
-                    45.0,
-                    {},
-                )
+            async def complete_text(self, **kwargs) -> tuple[str, str, float, dict]:
+                self.complete_calls.append(kwargs)
+                raise AssertionError("极简闭环不应调用独立微调模型 complete_text")
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
@@ -1386,10 +1392,7 @@ class CoreTests(unittest.TestCase):
                     weekly_remaining_pct=90.0,
                     checked_at=0.0,
                     active_pool="gemini",
-                    pools=(
-                        QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),
-                        QuotaPool("claude", "Claude & GPT 模型池", 85.0, 85.0),
-                    ),
+                    pools=(QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),),
                 )
                 cfg = AppConfig(
                     runtime_dir=root / "runtime",
@@ -1404,11 +1407,12 @@ class CoreTests(unittest.TestCase):
                 )
                 shutil.copy2(AppConfig().persona_path, cfg.persona_path)
 
-                # 场景 1：smart 模式跳过 <=10 字极简寒暄，实质对话自动触发并携人设+上文+全量记忆正向微调
+                # 场景 1：smart 模式跳过极短寒暄；实质对话由 D2 检出问题后直接打回原主力模型自修 1 次
                 hub = RuntimeHub(cfg, load_persisted=False)
-                fake = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="ok")
+                fake = _SelfReviseFakeBackend(quota_snap=healthy_snap)
                 hub.backend = fake
                 hub.agy_model_catalog = dict(fake.model_catalog)
+                hub.decision_client = _FakeD2(available=True, action="rewrite")
                 hub.store.add_memory("group:g1", "群友B海鲜过敏不能吃海鲜", source="manual", pinned=True, now=10.0)
                 hub.store.add_memory("private:owner", "绝密私聊秘密XYZ", source="manual", pinned=True, now=10.0)
 
@@ -1440,34 +1444,22 @@ class CoreTests(unittest.TestCase):
                     allow_memory=False,
                     persist_turns=True,
                 )
-                self.assertEqual(len(fake.complete_calls), 1)
-                call = fake.complete_calls[0]
-                self.assertEqual(call["scope_key"], "review:group:g1")
-                self.assertEqual(call["model"], "claude-sonnet-5-5-low")
-                # 验证审校 Prompt 融入了人设、近期对话与本作用域记忆且严格隔离私聊
-                self.assertIn("大肥鱼", call["prompt_text"])
-                self.assertIn("在吗", call["prompt_text"])
-                self.assertIn("海鲜过敏", call["prompt_text"])
-                self.assertNotIn("绝密私聊秘密XYZ", call["prompt_text"])
+                self.assertEqual(len(fake.complete_calls), 0)
+                self.assertEqual(len(fake.gen_calls), 3)  # 短寒暄 + 初稿 + 原主力自修 1 次
+                self.assertEqual(fake.gen_calls[-1]["model"], "gemini-4-neon-low")
+                self.assertIn("本轮内部纠偏指令", fake.gen_calls[-1]["prompt"])
+                self.assertIn("海鲜过敏", fake.gen_calls[-1]["prompt"])
+                self.assertNotIn("绝密私聊秘密XYZ", fake.gen_calls[-1]["prompt"])
                 self.assertTrue(r_sub["review"]["triggered"])
-                self.assertTrue(r_sub["review"]["revised"])
+                self.assertTrue(r_sub["review"]["rewritten_by_primary"])
                 self.assertIn("无糖乌龙茶", r_sub["reply"])
-                self.assertTrue(hub.metrics[-1].review_status.startswith("微调(Sonnet)"))
+                self.assertTrue(hub.metrics[-1].review_status.startswith("自修(主力)"))
 
-                # 场景 2：Claude 池低于熔断线时跳过 Sonnet，直接走 Gemini 兜底模型
-                claude_low_snap = QuotaSnapshot(
-                    five_hour_remaining_pct=90.0,
-                    weekly_remaining_pct=90.0,
-                    checked_at=0.0,
-                    active_pool="gemini",
-                    pools=(
-                        QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),
-                        QuotaPool("claude", "Claude & GPT 模型池", 2.0, 85.0),
-                    ),
-                )
-                fake2 = _UniversalReviewFakeBackend(quota_snap=claude_low_snap, mode="ok")
+                # 场景 2：D2 不可用 -> 零延迟 Fail-Open 放行，绝不调用额外模型
+                fake2 = _SelfReviseFakeBackend(quota_snap=healthy_snap)
                 hub.backend = fake2
-                r_fb = await hub.chat_turn(
+                hub.decision_client = _FakeD2(available=False)
+                r_off = await hub.chat_turn(
                     channel="qq_group",
                     scope_key="group:g1",
                     scope_type="group",
@@ -1479,12 +1471,14 @@ class CoreTests(unittest.TestCase):
                     allow_memory=False,
                     persist_turns=False,
                 )
-                self.assertEqual(fake2.complete_calls[0]["model"], "gemini-4-hydrogen-low")
-                self.assertTrue(r_fb["review"]["fallback_used"])
+                self.assertFalse(r_off["review"]["triggered"])
+                self.assertEqual(len(fake2.gen_calls), 1)
+                self.assertEqual(len(fake2.complete_calls), 0)
 
-                # 场景 3：审校超时 Fail-Open 自动放行原稿，绝不中断正常聊天
-                fake3 = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="timeout")
+                # 场景 3：D2 超时异常 -> Fail-Open 自动放行原稿，绝不中断正常聊天
+                fake3 = _SelfReviseFakeBackend(quota_snap=healthy_snap)
                 hub.backend = fake3
+                hub.decision_client = _FakeD2(available=True, raise_err=True)
                 r_to = await hub.chat_turn(
                     channel="qq_group",
                     scope_key="group:g1",
@@ -1502,10 +1496,12 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("作为一个AI助手", r_to["reply"])
                 self.assertTrue(hub.metrics[-1].review_status.startswith("放行("))
 
-                # 场景 4：always 模式对极短寒暄也审校，off 模式不审校
+                # 场景 4：always 模式对极短寒暄也质检，off 模式不质检
                 cfg.post_review_mode = "always"
-                fake4 = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="ok")
+                fake4 = _SelfReviseFakeBackend(quota_snap=healthy_snap)
+                d2_always = _FakeD2(available=True, action="pass")
                 hub.backend = fake4
+                hub.decision_client = d2_always
                 await hub.chat_turn(
                     channel="qq_group",
                     scope_key="group:g1",
@@ -1518,11 +1514,13 @@ class CoreTests(unittest.TestCase):
                     allow_memory=False,
                     persist_turns=False,
                 )
-                self.assertEqual(len(fake4.complete_calls), 1)
+                self.assertEqual(d2_always.post_calls, 1)
 
                 cfg.post_review_mode = "off"
-                fake5 = _UniversalReviewFakeBackend(quota_snap=healthy_snap, mode="ok")
+                fake5 = _SelfReviseFakeBackend(quota_snap=healthy_snap)
+                d2_off = _FakeD2(available=True, action="rewrite")
                 hub.backend = fake5
+                hub.decision_client = d2_off
                 await hub.chat_turn(
                     channel="qq_group",
                     scope_key="group:g1",
@@ -1535,7 +1533,8 @@ class CoreTests(unittest.TestCase):
                     allow_memory=False,
                     persist_turns=False,
                 )
-                self.assertEqual(len(fake5.complete_calls), 0)
+                self.assertEqual(d2_off.post_calls, 0)
+                self.assertEqual(len(fake5.gen_calls), 1)
 
         asyncio.run(_run())
 
@@ -1585,25 +1584,25 @@ class CoreTests(unittest.TestCase):
                     self.assertEqual(res_unpin.status, 200)
                     self.assertFalse((await res_unpin.json())["pinned"])
 
-                    # 2) 保存并持久化后置审校网关配置
+                    # 2) 保存并持久化后置质检门控配置（旧版废弃字段被安全忽略）
                     res_gr = await client.post(
                         "/api/guardrails",
                         json={
                             "post_review_mode": "always",
-                            "post_review_model": "claude-sonnet-5-5-low",
-                            "post_review_fallback_model": "gemini-4-hydrogen-low",
-                            "post_review_timeout_sec": 22,
+                            "decision_rewrite_threshold": 0.71,
+                            "post_review_model": "legacy-ignored-model",
                         },
                     )
                     self.assertEqual(res_gr.status, 200)
                     d_gr = (await res_gr.json())["guardrails"]
                     self.assertEqual(d_gr["post_review_mode"], "always")
-                    self.assertEqual(d_gr["post_review_timeout_sec"], 22.0)
+                    self.assertEqual(d_gr["decision_rewrite_threshold"], 0.71)
+                    self.assertNotIn("post_review_model", d_gr)
 
                     cfg_reloaded = AppConfig(settings_path=cfg.settings_path)
                     cfg_reloaded.load_persisted_settings()
                     self.assertEqual(cfg_reloaded.post_review_mode, "always")
-                    self.assertEqual(cfg_reloaded.post_review_timeout_sec, 22.0)
+                    self.assertEqual(cfg_reloaded.decision_rewrite_threshold, 0.71)
 
             asyncio.run(_run())
 
@@ -1776,37 +1775,12 @@ class CoreTests(unittest.TestCase):
                 self.assertTrue(r_pass["review"]["search_triggered"])
                 self.assertEqual(hub.metrics[-1].review_status, "放行(D2+联网)")
 
-                # 场景 2：后置 D2 判 minor_patch -> 交 Sonnet 做最小外科微调
-                fake_be2 = _FakeGenBackend()
-                hub.backend = fake_be2
-                hub.decision_client = _FakeD2Client(
-                    PreflightDecision(used=True, need_web_search=False, search_prob=0.1, latency_ms=120.0),
-                    PostflightDecision(used=True, action="patch", memory_conflict=0.82, severity_choice="minor_patch", severity_confidence=0.84, latency_ms=130.0),
-                )
-                r_patch = await hub.chat_turn(
-                    channel="qq_group",
-                    scope_key="group:g_d2",
-                    scope_type="group",
-                    scope_name="测试群",
-                    sender_id="u1",
-                    sender_label="佐言",
-                    is_owner=True,
-                    text="帮我推荐喝点啥",
-                    allow_memory=False,
-                    persist_turns=False,
-                )
-                self.assertEqual(len(fake_be2.gen_calls), 1)
-                self.assertEqual(len(fake_be2.patch_calls), 1)
-                self.assertEqual(fake_be2.patch_calls[0]["model"], "claude-sonnet-5-5-low")
-                self.assertEqual(r_patch["reply"], "微调后的自然回复！")
-                self.assertTrue(hub.metrics[-1].review_status.startswith("微调(D2→Sonnet)"))
-
-                # 场景 3：后置 D2 判 major_rewrite + stale_risk -> 补做联网检索并打回主模型重答（硬限 1 次）
+                # 场景 2：后置 D2 判 needs_revision（含 stale_risk）-> 补做联网检索并打回原主力模型自修 1 次，零独立微调调用
                 fake_be3 = _FakeGenBackend()
                 hub.backend = fake_be3
                 hub.decision_client = _FakeD2Client(
                     PreflightDecision(used=True, need_web_search=False, search_prob=0.3, latency_ms=120.0),
-                    PostflightDecision(used=True, action="rewrite", stale_risk=0.91, severity_choice="major_rewrite", severity_confidence=0.88, latency_ms=130.0),
+                    PostflightDecision(used=True, action="rewrite", stale_risk=0.91, severity_choice="needs_revision", severity_confidence=0.88, latency_ms=130.0),
                 )
                 post_searcher = _FakeSearcher(
                     SearchResult(ok=True, summary="最新公告：前天已正式发布。", sources=("官方新闻",), provider="google_search:gemini-3.5-flash-lite", latency_ms=480.0)
@@ -1831,24 +1805,14 @@ class CoreTests(unittest.TestCase):
                 self.assertIn("前天已正式发布", fake_be3.gen_calls[1]["prompt"])
                 self.assertTrue(r_rw["review"]["rewritten_by_primary"])
                 self.assertEqual(r_rw["review"]["search_stage"], "postflight")
-                self.assertIn("重答(主模型+联网)", hub.metrics[-1].review_status)
+                self.assertIn("自修(主力+联网)", hub.metrics[-1].review_status)
 
-                # 场景 4：无 GEMINI_API_KEY 优雅降级 + 防低改高（hydrogen-low 审 carbon-low 启用严格模式）
+                # 场景 3：无 GEMINI_API_KEY 优雅降级 -> 零额外延迟直接放行原稿，不再拉起独立微调模型
                 fake_be4 = _FakeGenBackend()
-                fake_be4.snap = QuotaSnapshot(
-                    five_hour_remaining_pct=90.0,
-                    weekly_remaining_pct=90.0,
-                    checked_at=0.0,
-                    active_pool="gemini",
-                    pools=(
-                        QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),
-                        QuotaPool("claude", "Claude & GPT 模型池", 2.0, 2.0),
-                    ),
-                )
                 hub.backend = fake_be4
                 with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=False):
                     hub.decision_client = GeminiDecisionClient(cfg)
-                    await hub.chat_turn(
+                    r_no_key = await hub.chat_turn(
                         channel="qq_group",
                         scope_key="group:g_d2",
                         scope_type="group",
@@ -1860,10 +1824,11 @@ class CoreTests(unittest.TestCase):
                         allow_memory=False,
                         persist_turns=False,
                     )
-                self.assertEqual(fake_be4.patch_calls[0]["model"], "gemini-4-hydrogen-low")
-                self.assertIn("防低改高严格模式", fake_be4.patch_calls[0]["prompt"])
+                self.assertEqual(len(fake_be4.gen_calls), 1)
+                self.assertEqual(len(fake_be4.patch_calls), 0)
+                self.assertFalse(r_no_key["review"]["triggered"])
 
-                # 场景 5：WebUI /api/guardrails 持久化新字段且绝不泄露真实 Key
+                # 场景 4：WebUI /api/guardrails 持久化新字段、忽略旧废弃字段且绝不泄露真实 Key
                 with patch.dict(os.environ, {"GEMINI_API_KEY": "secret-test-key-never-leak"}, clear=False):
                     ui = WebUIServer(hub)
                     async with TestClient(TestServer(ui.app)) as client:
@@ -1872,8 +1837,7 @@ class CoreTests(unittest.TestCase):
                             json={
                                 "decision_enabled": True,
                                 "decision_memory_rerank": False,
-                                "decision_patch_threshold": 0.72,
-                                "decision_rewrite_threshold": 0.85,
+                                "decision_rewrite_threshold": 0.72,
                                 "web_search_enabled": True,
                                 "web_search_threshold": 0.7,
                                 "web_search_model": "gemini-3.5-flash-lite",
@@ -1885,7 +1849,8 @@ class CoreTests(unittest.TestCase):
                         g = json.loads(raw_text)["guardrails"]
                         self.assertTrue(g["gemini_api_key_configured"])
                         self.assertFalse(g["decision_memory_rerank"])
-                        self.assertEqual(g["decision_patch_threshold"], 0.72)
+                        self.assertEqual(g["decision_rewrite_threshold"], 0.72)
+                        self.assertNotIn("decision_patch_threshold", g)
 
         asyncio.run(_run())
 

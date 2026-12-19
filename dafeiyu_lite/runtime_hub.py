@@ -74,7 +74,6 @@ class RuntimeHub:
         self.web_searcher = ReadOnlyWebSearch(self.config)
         self.agy_model_catalog: dict[str, str] = {}
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
-        self._review_cooldowns: dict[str, tuple[float, str]] = {}
         self.qq_ready: bool = False
         self.last_quota: QuotaSnapshot | None = None
         self.metrics: deque[TurnMetric] = deque(maxlen=30)
@@ -217,7 +216,6 @@ class RuntimeHub:
             self.backend = new_backend
             self.last_quota = snap
             self._model_cooldowns.clear()
-            self._review_cooldowns.clear()
             await old_backend.close()
             return self.get_status_snapshot()
 
@@ -351,22 +349,8 @@ class RuntimeHub:
         if "post_review_mode" in payload:
             mode = str(payload.get("post_review_mode") or "").strip().lower()
             if mode not in VALID_REVIEW_MODES:
-                raise ValueError(f"无效的后置复核模式: {mode}")
+                raise ValueError(f"无效的后置质检模式: {mode}")
             self.config.post_review_mode = mode
-        for field_name, key in (
-            ("post_review_model", "post_review_model"),
-            ("post_review_fallback_model", "post_review_fallback_model"),
-        ):
-            if key not in payload:
-                continue
-            val = str(payload.get(key) or "").strip()
-            if val and is_excluded_model(val):
-                raise ValueError(f"不能将 Orchestrator 模型 {val} 设为复核模型")
-            if val and self.agy_model_catalog and val not in self.agy_model_catalog:
-                raise ValueError(f"当前账号未提供复核模型 {val}")
-            setattr(self.config, field_name, val)
-        if "post_review_timeout_sec" in payload:
-            self.config.post_review_timeout_sec = max(5.0, min(45.0, float(payload["post_review_timeout_sec"])))
         if "decision_enabled" in payload:
             self.config.decision_enabled = bool(payload["decision_enabled"])
         if "decision_model" in payload:
@@ -375,7 +359,7 @@ class RuntimeHub:
                 self.config.decision_model = val[:80]
         if "decision_memory_rerank" in payload:
             self.config.decision_memory_rerank = bool(payload["decision_memory_rerank"])
-        for field_name in ("decision_patch_threshold", "decision_rewrite_threshold", "web_search_threshold"):
+        for field_name in ("decision_rewrite_threshold", "web_search_threshold"):
             if field_name in payload:
                 setattr(self.config, field_name, round(max(0.1, min(0.99, float(payload[field_name]))), 3))
         if "web_search_enabled" in payload:
@@ -417,13 +401,9 @@ class RuntimeHub:
             "user_location_label": self.config.user_location_label,
             "user_timezone": self.config.user_timezone,
             "post_review_mode": self.config.post_review_mode,
-            "post_review_model": self.config.post_review_model,
-            "post_review_fallback_model": self.config.post_review_fallback_model,
-            "post_review_timeout_sec": self.config.post_review_timeout_sec,
             "decision_enabled": self.config.decision_enabled,
             "decision_model": self.config.decision_model,
             "decision_memory_rerank": self.config.decision_memory_rerank,
-            "decision_patch_threshold": self.config.decision_patch_threshold,
             "decision_rewrite_threshold": self.config.decision_rewrite_threshold,
             "web_search_enabled": self.config.web_search_enabled,
             "web_search_threshold": self.config.web_search_threshold,
@@ -560,13 +540,11 @@ class RuntimeHub:
         if "cooldown_sec" in payload:
             self.config.model_cooldown_sec = max(0, min(600, int(payload["cooldown_sec"])))
         self._model_cooldowns.clear()
-        self._review_cooldowns.clear()
         self.config.save_persisted_settings()
         return self.get_routing_config()
 
     def clear_routing_cooldowns(self) -> dict:
         self._model_cooldowns.clear()
-        self._review_cooldowns.clear()
         return self.get_routing_config()
 
     def _build_candidate_models(self, quota_snap: QuotaSnapshot, *, now: float | None = None) -> tuple[list[str], dict[str, str]]:
@@ -896,7 +874,7 @@ class RuntimeHub:
                     _record_failure(err)
                     raise
 
-                # 后置三态审校：优先 Gemini Decision 2 毫秒级门控 → pass 直接放行 / patch 外科微调 / rewrite 打回主模型重答 1 次
+                # 后置极简质检：Decision 2 毫秒级门控 → pass 直接放行 / rewrite 打回原主力模型自修 1 次
                 seen_ids = pinned_ids | {m.id for m in recalled}
                 draft_missed = (
                     self.store.search_memories_for_draft(scope_key, res.reply, exclude_ids=seen_ids, limit=6)
@@ -905,14 +883,9 @@ class RuntimeHub:
                 )
                 review_res = await self.post_reviewer.review(
                     config=self.config,
-                    backend=self.backend,
                     store=self.store,
-                    quota_snap=snap,
-                    model_catalog=self.agy_model_catalog,
-                    model_cooldowns=self._review_cooldowns,
                     scope_key=scope_key,
                     scope_type=scope_type,
-                    sender_label=sender_label,
                     user_text=text,
                     draft_reply=res.reply,
                     spacetime_note=spacetime_note,
@@ -922,9 +895,7 @@ class RuntimeHub:
                     persona_text=persona_text,
                     recent_turns=recent_turns[-4:],
                     routed_from=primary_model if routed_reason else "",
-                    primary_model=res.model_name,
                     decision_client=self.decision_client,
-                    web_search_note=web_search_note,
                     has_web_search=bool(web_search_note),
                     has_images=bool(images),
                 )
@@ -1114,19 +1085,14 @@ class RuntimeHub:
             "routing": self.get_routing_config(),
             "post_review": {
                 "mode": self.config.post_review_mode,
-                "model": self.config.post_review_model,
-                "model_label": self._model_display_name(self.config.post_review_model),
-                "model_pool": pool_key_for_model(self.config.post_review_model),
-                "fallback_model": self.config.post_review_fallback_model,
-                "fallback_label": self._model_display_name(self.config.post_review_fallback_model),
-                "fallback_pool": pool_key_for_model(self.config.post_review_fallback_model),
-                "timeout_sec": self.config.post_review_timeout_sec,
+                "strategy": "decision_self_revise",
                 "decision_enabled": self.config.decision_enabled,
                 "decision_model": self.config.decision_model,
                 "decision_memory_rerank": self.config.decision_memory_rerank,
                 "decision_key_configured": self.config.has_gemini_api_key(),
                 "gemini_api_provider": self.config.gemini_api_provider,
                 "web_search_enabled": self.config.web_search_enabled,
+                "web_search_model": self.config.web_search_model,
                 "web_search_available": self.web_searcher.is_available(),
             },
             "spacetime": self.get_spacetime_snapshot(),

@@ -276,7 +276,7 @@ class CodexAppServerBackend(LLMBackend):
         """使用独立 ephemeral thread 执行轻量文本补全，不污染主聊天线程。"""
         async with self._io_lock:
             t0 = time.perf_counter()
-            eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else float(self.config.post_review_timeout_sec)
+            eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else min(float(self.config.request_timeout_sec), 25.0)
             await self._ensure_started()
             tid = await self._get_or_create_thread(scope_key, force_new=reset_scope)
             input_items: list[dict] = [{"type": "text", "text": prompt_text}]

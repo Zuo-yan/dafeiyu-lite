@@ -63,10 +63,10 @@ class PreflightDecision:
 
 @dataclass(slots=True)
 class PostflightDecision:
-    """后置质检决策结果：校准概率 + 三态动作分级（pass / patch / rewrite）。"""
+    """后置质检决策结果：校准概率 + 双态动作分级（pass / rewrite 原主力模型自修）。"""
 
     used: bool
-    action: str = "pass"  # "pass" | "patch" | "rewrite"
+    action: str = "pass"  # "pass" | "rewrite"
     memory_conflict: float = 0.0
     stale_risk: float = 0.0
     ai_slop: float = 0.0
@@ -378,8 +378,7 @@ class GeminiDecisionClient:
                 "instructions": "综合评估草稿回复应如何处理（目标是正常回复尽量直接 pass 放行）：",
                 "criteria": {
                     "pass": "回复准确自然贴合人设，无明显硬伤，可直接发送",
-                    "minor_patch": "大方向正确，仅存在局部记忆/事实小偏、轻微AI腔或括号旁白，适合就地微调",
-                    "major_rewrite": "存在严重答非所问、核心事实/时效大错或严重违背核心设定，需要打回主模型重新作答",
+                    "needs_revision": "存在记忆/上下文冲突、事实或时效错误、严重答非所问、违规括号旁白或明显 AI 腔，需要退回原主力模型修订一次",
                 },
             },
         }
@@ -406,20 +405,15 @@ class GeminiDecisionClient:
         off_topic = _get_noul(res.answers, "off_topic")
         sev_choice, sev_conf, _probs = _get_choice(res.answers, "severity")
 
-        p_rewrite = float(self.config.decision_rewrite_threshold)
-        p_patch = float(self.config.decision_patch_threshold)
+        p_revise = float(self.config.decision_rewrite_threshold)
         if (
-            (sev_choice == "major_rewrite" and sev_conf >= 0.65)
-            or off_topic >= p_rewrite
-            or (stale_risk >= p_rewrite and not has_web_search)
+            (sev_choice == "needs_revision" and sev_conf >= 0.62)
+            or mem_conflict >= p_revise
+            or ai_slop >= p_revise
+            or off_topic >= p_revise
+            or (stale_risk >= p_revise and not has_web_search)
         ):
             action = "rewrite"
-        elif (
-            (sev_choice == "minor_patch" and sev_conf >= 0.62)
-            or mem_conflict >= p_patch
-            or ai_slop >= p_patch
-        ):
-            action = "patch"
         else:
             action = "pass"
 

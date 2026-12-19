@@ -904,15 +904,13 @@ function renderMetrics(list) {
     const isRouted = m.ok && m.note && m.note.startsWith('已路由');
     const memTag = m.memory_op ? `<span class="badge learned">${esc(m.memory_op)}</span>` : '';
     const revStr = m.review_status || '';
-    const revCls = revStr.startsWith('重答')
+    const revCls = (revStr.startsWith('自修') || revStr.startsWith('重答'))
       ? 'claude'
-      : revStr.startsWith('微调')
-        ? 'warn'
-        : revStr.startsWith('放行(D2')
-          ? 'ok'
-          : revStr.startsWith('放行')
-            ? 'danger'
-            : 'gemini';
+      : revStr.startsWith('放行(D2')
+        ? 'ok'
+        : revStr.startsWith('放行')
+          ? 'danger'
+          : 'gemini';
     const revTag = revStr ? `<span class="badge ${revCls}" title="审校与决策：${esc(revStr)}">${esc(revStr)}</span>` : '';
     let statusHtml = `<div class="row" style="gap:6px;"><span class="badge ok">成功</span>${revTag}${memTag}</div>`;
     if (isRouted) {
@@ -1558,28 +1556,12 @@ function renderTosBanner(enabled) {
   }
 }
 
-function fillReviewModelOptions(selectEl, selectedVal) {
-  if (!selectEl) return;
-  const agyInfo = state.status?.available_backends?.agy_acp || {};
-  const models = (agyInfo.models || []).filter((mid) => {
-    const lbl = agyInfo.model_labels?.[mid] || mid;
-    return !mid.toLowerCase().includes('orchestrator') && !lbl.toLowerCase().includes('orchestrator');
-  });
-  const list = [...models];
-  if (selectedVal && !list.includes(selectedVal)) list.unshift(selectedVal);
-  selectEl.innerHTML = list
-    .map((mid) => `<option value="${esc(mid)}">${esc(agyInfo.model_labels?.[mid] || mid)}</option>`)
-    .join('');
-  if (selectedVal) selectEl.value = selectedVal;
-}
-
 function updateReviewThresholdSummary() {
   const el = $('review-threshold-summary');
   if (!el) return;
   const s = Number($('gr-search-threshold')?.value || 0.68).toFixed(2);
-  const p = Number($('gr-patch-threshold')?.value || 0.65).toFixed(2);
-  const r = Number($('gr-rewrite-threshold')?.value || 0.78).toFixed(2);
-  el.textContent = `联网 ${s} · 微调 ${p} · 重答 ${r}`;
+  const r = Number($('gr-rewrite-threshold')?.value || 0.68).toFixed(2);
+  el.textContent = `联网 ${s} · 自修 ${r}`;
 }
 
 function renderModelsSummary() {
@@ -1595,8 +1577,8 @@ function renderModelsSummary() {
 
   const reviewEl = $('models-summary-review');
   if (reviewEl && g) {
-    const modeMap = { smart: '智能三态', always: '每轮全量', off: '已关闭' };
-    const modeText = modeMap[g.post_review_mode] || '智能三态';
+    const modeMap = { smart: '智能质检', always: '全量质检', off: '已关闭' };
+    const modeText = modeMap[g.post_review_mode] || '智能质检';
     const wsText = g.web_search_enabled === false ? '联网关' : '联网开';
     reviewEl.textContent = `${modeText} · ${wsText}`;
     reviewEl.className = `msc-val ${g.post_review_mode === 'off' ? 'warn' : 'ok'}`;
@@ -1650,16 +1632,12 @@ function applyGuardrailFields(g) {
 function applyReviewFields(g) {
   if (!g) return;
   if ($('gr-review-mode')) $('gr-review-mode').value = g.post_review_mode || 'smart';
-  fillReviewModelOptions($('gr-review-model'), g.post_review_model || 'claude-sonnet-5-5-low');
-  fillReviewModelOptions($('gr-review-fallback'), g.post_review_fallback_model || 'gemini-4-hydrogen-low');
-  if ($('gr-review-timeout')) $('gr-review-timeout').value = g.post_review_timeout_sec ?? 18;
   if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
   if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
   if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
   if ($('gr-web-search-model')) $('gr-web-search-model').value = g.web_search_model || 'gemini-3.5-flash-lite';
   if ($('gr-search-threshold')) $('gr-search-threshold').value = g.web_search_threshold ?? 0.68;
-  if ($('gr-patch-threshold')) $('gr-patch-threshold').value = g.decision_patch_threshold ?? 0.65;
-  if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? 0.78;
+  if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? 0.68;
   updateReviewThresholdSummary();
 }
 
@@ -1921,24 +1899,20 @@ async function saveReviewConfig() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         post_review_mode: $('gr-review-mode')?.value || 'smart',
-        post_review_model: $('gr-review-model')?.value || '',
-        post_review_fallback_model: $('gr-review-fallback')?.value || '',
-        post_review_timeout_sec: Number($('gr-review-timeout')?.value || 18),
         decision_enabled: !!$('gr-decision-enabled')?.checked,
         decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
         web_search_enabled: !!$('gr-web-search-enabled')?.checked,
         web_search_model: $('gr-web-search-model')?.value.trim() || 'gemini-3.5-flash-lite',
         web_search_threshold: Number($('gr-search-threshold')?.value || 0.68),
-        decision_patch_threshold: Number($('gr-patch-threshold')?.value || 0.65),
-        decision_rewrite_threshold: Number($('gr-rewrite-threshold')?.value || 0.78),
+        decision_rewrite_threshold: Number($('gr-rewrite-threshold')?.value || 0.68),
       }),
     });
-    showToast('审校与联网配置已保存并生效', 'ok');
+    showToast('决策与联网配置已保存并生效', 'ok');
     await refreshAll({ silent: true });
     await loadModelsConfig();
     petReact('guardrail_saved', { targetEl: btn });
   } catch (e) {
-    showToast(`保存审校配置失败：${e.message}`, 'err');
+    showToast(`保存决策与联网配置失败：${e.message}`, 'err');
     petReact('error', { targetEl: btn });
   } finally {
     if (btn) btn.disabled = false;
@@ -2062,16 +2036,11 @@ async function sendSandbox() {
     if (rev && rev.triggered) {
       const wsTag = rev.search_triggered ? '+联网' : '';
       if (rev.rewritten_by_primary) {
-        revNote = ` · 审校(主模型重答${wsTag}: ${rev.issue_reason || '纠正大偏差'})`;
-      } else if (rev.revised) {
-        const tag = rev.decision_used ? `D2→${rev.model_used}` : (rev.model_used || '微调');
-        revNote = ` · 审校(${tag}${wsTag}: 微调-${rev.issue_reason || '优化'})`;
+        revNote = ` · D2自修(${wsTag ? '含联网' : '原主力'}: ${rev.issue_reason || '修正偏差'})`;
       } else if (rev.error) {
-        revNote = ` · 审校(放行${wsTag}: ${rev.error})`;
+        revNote = ` · D2放行(${rev.error}${wsTag})`;
       } else if (rev.decision_used) {
-        revNote = ` · D2直放行${wsTag}(${rev.decision_latency_ms}ms)`;
-      } else {
-        revNote = ` · 审校(${rev.model_used || 'pass'}${wsTag}: 通过)`;
+        revNote = ` · D2放行${wsTag}(${rev.decision_latency_ms}ms)`;
       }
     } else if (res.web_search?.ok) {
       revNote = ` · 已联网(${res.web_search.provider})`;
@@ -2150,7 +2119,7 @@ function bindEvents() {
   });
   $('btn-save-review')?.addEventListener('click', saveReviewConfig);
   $('btn-jump-credentials')?.addEventListener('click', () => switchModelsSubtab('credentials'));
-  ['gr-search-threshold', 'gr-patch-threshold', 'gr-rewrite-threshold'].forEach((id) => {
+  ['gr-search-threshold', 'gr-rewrite-threshold'].forEach((id) => {
     $(id)?.addEventListener('input', updateReviewThresholdSummary);
   });
   let reviewReactTimer = null;

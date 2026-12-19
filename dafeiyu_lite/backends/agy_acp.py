@@ -628,7 +628,7 @@ class AgyAcpBackend(LLMBackend):
         async with self._io_lock:
             t0 = time.perf_counter()
             chosen_model = (model_override or self.model_id).strip()
-            eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else float(self.config.post_review_timeout_sec)
+            eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else min(float(self.config.request_timeout_sec), 25.0)
             last_err: Exception | None = None
             for attempt in range(2):
                 sid: str | None = None

@@ -37,13 +37,9 @@ PERSISTED_FIELDS = (
     "user_location_label",
     "user_timezone",
     "post_review_mode",
-    "post_review_model",
-    "post_review_fallback_model",
-    "post_review_timeout_sec",
     "decision_enabled",
     "decision_model",
     "decision_memory_rerank",
-    "decision_patch_threshold",
     "decision_rewrite_threshold",
     "web_search_enabled",
     "web_search_threshold",
@@ -155,20 +151,14 @@ class AppConfig:
     fallback_model_2: str = field(default_factory=lambda: os.environ.get("DAFEIYU_FALLBACK_MODEL_2", "gemini-4-hydrogen-low"))
     model_cooldown_sec: int = 120
 
-    # 后置记忆复核微调网关配置（off | smart | always）
+    # 后置质检门控配置（off | smart | always）：仅使用 Decision 2 判定，发现问题直接打回原主力模型自修 1 次
     post_review_mode: str = field(default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_MODE", "smart"))
-    post_review_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_MODEL", "claude-sonnet-5-5-low"))
-    post_review_fallback_model: str = field(
-        default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_FALLBACK_MODEL", "gemini-4-hydrogen-low")
-    )
-    post_review_timeout_sec: float = 18.0
 
-    # Gemini Decision 2 专用决策模型与轻量只读联网查证配置（API Key 仅从环境变量读取，绝不落盘）
+    # Gemini Decision 2 专用决策模型与轻量只读联网查证配置（API Key 仅从环境变量或受限密钥文件读取）
     decision_enabled: bool = True
     decision_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_DECISION_MODEL", "gemini-decision-2"))
     decision_memory_rerank: bool = True
-    decision_patch_threshold: float = 0.65
-    decision_rewrite_threshold: float = 0.78
+    decision_rewrite_threshold: float = 0.68
     web_search_enabled: bool = True
     web_search_threshold: float = 0.68
     web_search_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEB_SEARCH_MODEL", "gemini-3.5-flash-lite"))
