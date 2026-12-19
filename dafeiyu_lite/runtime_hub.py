@@ -24,7 +24,6 @@ from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_ti
 from .sticker_seed import seed_stickers_from_manifest
 from .stickers import STICKERS
 from .storage import LiteStore, StickerRecord
-from .web_search import ReadOnlyWebSearch, SearchResult
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +70,6 @@ class RuntimeHub:
         self.backend: LLMBackend = self._build_backend(self.config.backend)
         self.post_reviewer = PostReviewGateway()
         self.decision_client = GeminiDecisionClient(self.config)
-        self.web_searcher = ReadOnlyWebSearch(self.config)
         self.agy_model_catalog: dict[str, str] = {}
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self.qq_ready: bool = False
@@ -364,12 +362,6 @@ class RuntimeHub:
                 setattr(self.config, field_name, round(max(0.1, min(0.99, float(payload[field_name]))), 3))
         if "web_search_enabled" in payload:
             self.config.web_search_enabled = bool(payload["web_search_enabled"])
-        if "web_search_model" in payload:
-            val = str(payload.get("web_search_model") or "").strip()
-            if val:
-                self.config.web_search_model = val[:80]
-        if "web_search_timeout_sec" in payload:
-            self.config.web_search_timeout_sec = max(3.0, min(25.0, float(payload["web_search_timeout_sec"])))
         self.config.save_persisted_settings()
         return self.get_guardrails()
 
@@ -407,11 +399,9 @@ class RuntimeHub:
             "decision_rewrite_threshold": self.config.decision_rewrite_threshold,
             "web_search_enabled": self.config.web_search_enabled,
             "web_search_threshold": self.config.web_search_threshold,
-            "web_search_model": self.config.web_search_model,
-            "web_search_timeout_sec": self.config.web_search_timeout_sec,
+            "native_web_search_supported": self.config.backend == "agy_acp",
             "gemini_api_provider": self.config.gemini_api_provider,
             "gemini_api_key_configured": self.config.has_gemini_api_key(),
-            "tavily_api_key_configured": self.config.has_tavily_api_key(),
         }
 
     # ---------- 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI，严格脱敏） ----------
@@ -466,22 +456,8 @@ class RuntimeHub:
             raise ValueError(f"不支持的 Gemini API 渠道: {target}")
         res = await self.decision_client.test_connection(provider=target)
         if not res.get("ok") and target == "vertex_ai" and "404" in str(res.get("detail") or ""):
-            sr = await self.web_searcher._search_gemini_grounding(
-                query="今天星期几",
-                spacetime_note="",
-                provider="vertex_ai",
-            )
-            if sr.ok:
-                return {
-                    "ok": True,
-                    "provider": target,
-                    "endpoint_mode": res.get("endpoint_mode", "express"),
-                    "latency_ms": round(sr.latency_ms, 1),
-                    "detail": (
-                        f"Vertex AI 联网查证已连通（{sr.provider}），"
-                        "但当前区域的 Decisions API 端点返回 404（可切回 AI Studio 使用 Decision 2）"
-                    ),
-                }
+            detail = str(res.get("detail") or "").strip()
+            res["detail"] = f"{detail}（当前区域暂未开放 Decisions 端点，可尝试切换 global 或使用 AI Studio）"
         return res
 
     # ---------- 三级容灾路由与短熔断管理 ----------
@@ -734,14 +710,14 @@ class RuntimeHub:
                         user_tz=self.config.user_timezone,
                     )
 
-                    # 前置专用决策（Gemini Decision 2）：单次 ~150ms 并行完成「记忆语义重排 + 联网时效判定」
+                    # 前置专用决策（Gemini Decision 2）：单次 ~150ms 并行完成「记忆语义重排 + 原生 search_web 触发建议」
+                    allow_native_search = bool(self.config.web_search_enabled and self.config.backend == "agy_acp")
                     preflight_dec = PreflightDecision(used=False)
-                    web_search_res = SearchResult(ok=False)
-                    web_search_note = ""
+                    suggest_web_search = False
                     search_stage = ""
                     extra_latency_ms = 0.0
                     recalled = fts_recalled
-                    if self.decision_client.is_available() and (self.config.decision_memory_rerank or self.config.web_search_enabled):
+                    if self.decision_client.is_available() and (self.config.decision_memory_rerank or allow_native_search):
                         non_pinned_cands = [
                             m for m in self.store.list_memories(scope_key, status="active")
                             if m.id not in pinned_ids
@@ -768,15 +744,8 @@ class RuntimeHub:
                                     seen_m.add(rec.id)
                                     merged.append(rec)
                             recalled = merged[: self.config.top_k_memories]
-                        if preflight_dec.used and preflight_dec.need_web_search and self.web_searcher.is_available():
-                            web_search_res = await self.web_searcher.search(
-                                user_text=search_query,
-                                spacetime_note=spacetime_note,
-                            )
-                            extra_latency_ms += web_search_res.latency_ms
-                            if web_search_res.ok:
-                                web_search_note = web_search_res.format_prompt_note()
-                                search_stage = "preflight"
+                        if preflight_dec.used and preflight_dec.need_web_search and allow_native_search:
+                            suggest_web_search = True
 
                     # 表情包智能三态节奏控制：
                     # 1) 连续 2 轮已发表情包且开启了间隔限制 -> 第 3 轮硬休息（blocked），防连续刷屏
@@ -835,7 +804,8 @@ class RuntimeHub:
                             runtime_context_note=runtime_note,
                             spacetime_note=spacetime_note,
                             topic_gap_sec=self.config.turn_topic_gap_sec,
-                            web_search_note=web_search_note,
+                            allow_native_web_search=allow_native_search,
+                            suggest_web_search=suggest_web_search,
                         )
                         try:
                             res = await self.backend.generate(
@@ -875,6 +845,12 @@ class RuntimeHub:
                     raise
 
                 # 后置极简质检：Decision 2 毫秒级门控 → pass 直接放行 / rewrite 打回原主力模型自修 1 次
+                first_pass_queries = list(res.web_search_queries)
+                all_search_queries = list(first_pass_queries)
+                has_web_search = bool(first_pass_queries)
+                if has_web_search:
+                    search_stage = "preflight" if suggest_web_search else "native"
+
                 seen_ids = pinned_ids | {m.id for m in recalled}
                 draft_missed = (
                     self.store.search_memories_for_draft(scope_key, res.reply, exclude_ids=seen_ids, limit=6)
@@ -896,28 +872,16 @@ class RuntimeHub:
                     recent_turns=recent_turns[-4:],
                     routed_from=primary_model if routed_reason else "",
                     decision_client=self.decision_client,
-                    has_web_search=bool(web_search_note),
+                    has_web_search=has_web_search,
                     has_images=bool(images),
                 )
-                if web_search_note:
+                if has_web_search:
                     review_res.search_triggered = True
-                    review_res.search_stage = search_stage or "preflight"
+                    review_res.search_stage = search_stage
 
-                # 罕见大错分流：按诊断（可选补做一次只读联网检索）打回主模型重答，硬限最多 1 次防死循环
+                # 罕见大错分流：按诊断（可选要求先调用原生 search_web）打回主模型重答，硬限最多 1 次防死循环
                 rewrite_latency_ms = 0.0
                 if review_res.action == "rewrite":
-                    if review_res.need_search and not web_search_note and self.web_searcher.is_available():
-                        post_search = await self.web_searcher.search(
-                            user_text=search_query,
-                            spacetime_note=spacetime_note,
-                        )
-                        extra_latency_ms += post_search.latency_ms
-                        if post_search.ok:
-                            web_search_res = post_search
-                            web_search_note = post_search.format_prompt_note()
-                            search_stage = "postflight"
-                            review_res.search_triggered = True
-                            review_res.search_stage = "postflight"
                     try:
                         rw_runtime_note = self._format_runtime_note(
                             active_model=res.model_name,
@@ -945,7 +909,8 @@ class RuntimeHub:
                             runtime_context_note=rw_runtime_note,
                             spacetime_note=spacetime_note,
                             topic_gap_sec=self.config.turn_topic_gap_sec,
-                            web_search_note=web_search_note,
+                            allow_native_web_search=allow_native_search,
+                            suggest_web_search=bool(allow_native_search and review_res.need_search),
                             rewrite_feedback=review_res.rewrite_feedback,
                         )
                         rw_res = await self.backend.generate(
@@ -965,6 +930,11 @@ class RuntimeHub:
                         review_res.final_reply = rw_res.reply
                         review_res.revised = True
                         review_res.rewritten_by_primary = True
+                        if rw_res.web_search_queries:
+                            all_search_queries = list(dict.fromkeys([*first_pass_queries, *rw_res.web_search_queries]))
+                            review_res.search_triggered = True
+                            review_res.search_stage = "postflight"
+                            search_stage = "postflight"
                     except Exception as rw_err:
                         review_res.error = f"重答失败:{type(rw_err).__name__}"
 
@@ -1051,7 +1021,16 @@ class RuntimeHub:
                     "candidate_stickers": len(candidates),
                     "review": review_res.to_dict(),
                     "decision": preflight_dec.to_dict(),
-                    "web_search": web_search_res.to_dict() if (web_search_res.ok or web_search_res.error) else None,
+                    "web_search": (
+                        {
+                            "ok": True,
+                            "provider": "agy_native:search_web",
+                            "queries": all_search_queries[:6],
+                            "stage": review_res.search_stage or search_stage,
+                        }
+                        if all_search_queries
+                        else None
+                    ),
                 }
         finally:
             if isinstance(self.backend, AgyAcpBackend):
@@ -1092,8 +1071,8 @@ class RuntimeHub:
                 "decision_key_configured": self.config.has_gemini_api_key(),
                 "gemini_api_provider": self.config.gemini_api_provider,
                 "web_search_enabled": self.config.web_search_enabled,
-                "web_search_model": self.config.web_search_model,
-                "web_search_available": self.web_searcher.is_available(),
+                "web_search_mode": "native_tool",
+                "web_search_available": bool(self.config.web_search_enabled and self.config.backend == "agy_acp"),
             },
             "spacetime": self.get_spacetime_snapshot(),
             "strict_tos_mode": self.config.strict_tos_mode,

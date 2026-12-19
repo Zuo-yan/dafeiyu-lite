@@ -242,7 +242,9 @@ class PostReviewGateway:
                 and not has_web_search
                 and post_dec.stale_risk >= float(config.web_search_threshold)
             )
-            fb_items = d2_risks or ["上版草稿偏离核心诉求、记忆或事实，请结合原图与完整上下文重新作答"]
+            fb_items = list(d2_risks) or ["上版草稿偏离核心诉求、记忆或事实，请结合原图与完整上下文重新作答"]
+            if need_search:
+                fb_items.append("本轮涉及时效或待核实外部事实且上版未联网，请先调用内置 search_web 工具查证最新信息后再重新作答")
             return ReviewOutcome(
                 triggered=True,
                 revised=False,

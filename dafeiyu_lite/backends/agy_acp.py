@@ -341,8 +341,9 @@ class AgyAcpBackend(LLMBackend):
         *,
         timeout: float = 45.0,
         expected_session_id: str | None = None,
+        search_queries_out: list[str] | None = None,
     ) -> tuple[dict, str]:
-        """发送 JSON-RPC 请求并读取响应，同时收集流式文本并拒绝所有工具权限申请。"""
+        """发送 JSON-RPC 请求并读取响应，同时收集流式文本与原生 search_web 调用记录，并拒绝所有工具权限申请。"""
         assert self._proc is not None and self._proc.stdout is not None
         rid = self._alloc_id()
         await self._write_json({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
@@ -379,10 +380,25 @@ class AgyAcpBackend(LLMBackend):
                         if expected_session_id and upd_sid and upd_sid != expected_session_id:
                             continue
                         update = msg_params.get("update") or {}
-                        if update.get("sessionUpdate") == "agent_message_chunk":
+                        su = update.get("sessionUpdate")
+                        if su == "agent_message_chunk":
                             content = update.get("content") or {}
                             if content.get("type") == "text" and isinstance(content.get("text"), str):
                                 chunks.append(content["text"])
+                        elif (
+                            su == "tool_call"
+                            and search_queries_out is not None
+                            and str(update.get("name") or "").strip().lower() == "search_web"
+                        ):
+                            raw_in = update.get("args") or update.get("rawInput") or {}
+                            q = ""
+                            if isinstance(raw_in, dict):
+                                q = str(raw_in.get("query") or "").strip()
+                            if not q:
+                                q = str(update.get("title") or "search_web").strip()
+                            q = q[:80]
+                            if q and q not in search_queries_out:
+                                search_queries_out.append(q)
                         continue
 
                     if msg.get("id") == rid:
@@ -555,11 +571,13 @@ class AgyAcpBackend(LLMBackend):
                     for img_path in req.images:
                         prompt_blocks.append(self._encode_image_block(Path(img_path)))
 
+                    search_queries: list[str] = []
                     result, raw_text = await self._rpc_call(
                         "session/prompt",
                         {"sessionId": sid, "prompt": prompt_blocks},
                         timeout=self.config.request_timeout_sec,
                         expected_session_id=sid,
+                        search_queries_out=search_queries,
                     )
                     usage = result.get("usage") or {}
                     if isinstance(usage.get("totalTokens"), int):
@@ -579,6 +597,7 @@ class AgyAcpBackend(LLMBackend):
                         model_name=chosen_model,
                         raw_text=raw_text,
                         usage=usage,
+                        web_search_queries=tuple(dict.fromkeys(search_queries))[:6],
                     )
                 except TimeoutError as err:
                     self._sessions.pop(req.scope_key, None)

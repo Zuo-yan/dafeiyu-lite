@@ -13,8 +13,7 @@ from .api_secrets import ApiSecretStore, GeminiApiCredentials, VALID_GEMINI_PROV
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
-# 决策与只读联网查证推荐默认参数
-DEFAULT_WEB_SEARCH_MODEL = "gemini-3.5-flash-lite"
+# 决策与主力原生联网查证推荐默认参数
 DEFAULT_WEB_SEARCH_THRESHOLD = 0.68
 DEFAULT_DECISION_REWRITE_THRESHOLD = 0.72
 
@@ -48,8 +47,6 @@ PERSISTED_FIELDS = (
     "decision_rewrite_threshold",
     "web_search_enabled",
     "web_search_threshold",
-    "web_search_model",
-    "web_search_timeout_sec",
     "gemini_api_provider",
 )
 
@@ -159,15 +156,13 @@ class AppConfig:
     # 后置质检门控配置（off | smart | always）：仅使用 Decision 2 判定，发现问题直接打回原主力模型自修 1 次
     post_review_mode: str = field(default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_MODE", "smart"))
 
-    # Gemini Decision 2 专用决策模型与轻量只读联网查证配置（API Key 仅从环境变量或受限密钥文件读取）
+    # Gemini Decision 2 专用决策模型与主力原生 search_web 联网提示配置（API Key 仅从环境变量或受限密钥文件读取）
     decision_enabled: bool = True
     decision_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_DECISION_MODEL", "gemini-decision-2"))
     decision_memory_rerank: bool = True
     decision_rewrite_threshold: float = DEFAULT_DECISION_REWRITE_THRESHOLD
     web_search_enabled: bool = True
     web_search_threshold: float = DEFAULT_WEB_SEARCH_THRESHOLD
-    web_search_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEB_SEARCH_MODEL", DEFAULT_WEB_SEARCH_MODEL))
-    web_search_timeout_sec: float = 8.0
     gemini_api_provider: str = field(
         default_factory=lambda: os.environ.get("DAFEIYU_GEMINI_PROVIDER", "ai_studio")
     )
@@ -309,13 +304,5 @@ class AppConfig:
         """返回当前激活渠道解析出的 Gemini API Key（仅内存使用）。"""
         return self.resolve_gemini_credentials().api_key
 
-    @staticmethod
-    def get_tavily_api_key() -> str:
-        """仅从环境变量读取可选的 Tavily 只读搜索 API Key。"""
-        return (os.environ.get("TAVILY_API_KEY") or "").strip()
-
     def has_gemini_api_key(self) -> bool:
         return bool(self.get_gemini_api_key())
-
-    def has_tavily_api_key(self) -> bool:
-        return bool(self.get_tavily_api_key())

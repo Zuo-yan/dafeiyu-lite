@@ -1557,7 +1557,6 @@ function renderTosBanner(enabled) {
 }
 
 const REVIEW_DEFAULTS = {
-  web_search_model: 'gemini-3.5-flash-lite',
   web_search_threshold: 0.68,
   decision_rewrite_threshold: 0.72,
 };
@@ -1573,7 +1572,6 @@ function updateReviewThresholdSummary() {
 function resetReviewDefaults() {
   if ($('gr-search-threshold')) $('gr-search-threshold').value = REVIEW_DEFAULTS.web_search_threshold;
   if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = REVIEW_DEFAULTS.decision_rewrite_threshold;
-  if ($('gr-web-search-model')) $('gr-web-search-model').value = REVIEW_DEFAULTS.web_search_model;
   updateReviewThresholdSummary();
   showToast('已填入推荐默认值（联网 0.68 · 自修 0.72），点击右上角「保存决策与联网配置」即可生效', 'ok');
 }
@@ -1649,7 +1647,6 @@ function applyReviewFields(g) {
   if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
   if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
   if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
-  if ($('gr-web-search-model')) $('gr-web-search-model').value = g.web_search_model || REVIEW_DEFAULTS.web_search_model;
   if ($('gr-search-threshold')) $('gr-search-threshold').value = g.web_search_threshold ?? REVIEW_DEFAULTS.web_search_threshold;
   if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? REVIEW_DEFAULTS.decision_rewrite_threshold;
   updateReviewThresholdSummary();
@@ -1916,7 +1913,6 @@ async function saveReviewConfig() {
         decision_enabled: !!$('gr-decision-enabled')?.checked,
         decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
         web_search_enabled: !!$('gr-web-search-enabled')?.checked,
-        web_search_model: $('gr-web-search-model')?.value.trim() || REVIEW_DEFAULTS.web_search_model,
         web_search_threshold: Number($('gr-search-threshold')?.value || REVIEW_DEFAULTS.web_search_threshold),
         decision_rewrite_threshold: Number($('gr-rewrite-threshold')?.value || REVIEW_DEFAULTS.decision_rewrite_threshold),
       }),
@@ -2057,7 +2053,7 @@ async function sendSandbox() {
         revNote = ` · D2放行${wsTag}(${rev.decision_latency_ms}ms)`;
       }
     } else if (res.web_search?.ok) {
-      revNote = ` · 已联网(${res.web_search.provider})`;
+      revNote = ` · 原生联网(${res.web_search.queries?.length || 1}次)`;
     }
     thinking.innerHTML = `
       <div>${esc(res.reply || (res.sticker ? `[发送了表情包：${res.sticker}]` : '（空回复）'))}</div>

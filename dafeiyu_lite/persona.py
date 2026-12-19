@@ -51,7 +51,8 @@ def build_turn_prompt(
     spacetime_note: str = "",
     topic_gap_sec: int = 900,
     pinned_memories: Iterable[MemoryRecord] = (),
-    web_search_note: str = "",
+    allow_native_web_search: bool = False,
+    suggest_web_search: bool = False,
     rewrite_feedback: str = "",
 ) -> PromptBundle:
     """将人设、隔离边界、记忆、短期上下文、引用和图片状态组装为高可读 Prompt。"""
@@ -132,10 +133,23 @@ def build_turn_prompt(
         )
     sections.append("## 引用与图片状态\n" + "\n".join(ref_parts))
 
-    if web_search_note and web_search_note.strip():
+    if allow_native_web_search:
+        if suggest_web_search:
+            sections.append(
+                "## 联网工具指引\n"
+                "本轮涉及较强的实时或最新外部信息需求：请先调用内置 search_web 工具查证最新事实后再用大肥鱼口吻自然回答，"
+                "切勿只凭旧记忆猜测；严禁调用除 search_web 之外的任何文件、终端或代理工具，也不要向对方报幕“我刚搜了一下”。"
+            )
+        else:
+            sections.append(
+                "## 联网工具指引\n"
+                "若对方询问最新新闻、新发布版本、实时价格、天气、赛果或你不确定的外部事实时，"
+                "可直接调用内置 search_web 工具核实后再自然回答；普通闲聊无需搜索。"
+                "严禁调用除 search_web 之外的任何文件、终端或代理工具。"
+            )
+    else:
         sections.append(
-            "## 实时联网检索参考（仅供核实最新事实，请自然融入大肥鱼口吻回答，勿生硬照搬或主动报幕）\n"
-            + web_search_note.strip()
+            "## 工具边界\n当前已关闭联网与全部工具调用，请直接基于上下文与记忆作答，切勿调用任何工具。"
         )
 
     if rewrite_feedback and rewrite_feedback.strip():

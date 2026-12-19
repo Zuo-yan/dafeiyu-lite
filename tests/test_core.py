@@ -826,7 +826,14 @@ class CoreTests(unittest.TestCase):
                         raise _RpcTimeoutError("session/new", 12.0)
                     return "sid-ok"
 
-                async def fake_rpc_prompt(method: str, params: dict, *, timeout: float = 45.0, expected_session_id: str | None = None):
+                async def fake_rpc_prompt(
+                    method: str,
+                    params: dict,
+                    *,
+                    timeout: float = 45.0,
+                    expected_session_id: str | None = None,
+                    search_queries_out: list[str] | None = None,
+                ):
                     if params.get("prompt") and "触发推理超时" in str(params):
                         raise _RpcTimeoutError("session/prompt", timeout)
                     return {"usage": {"totalTokens": 10}}, '{"reply":"自愈成功","sticker":"","memory_op":{"action":"none","target_id":null,"content":""}}'
@@ -1606,12 +1613,100 @@ class CoreTests(unittest.TestCase):
 
             asyncio.run(_run())
 
+    def test_agy_acp_rpc_collects_native_search_web_and_cancels_permission(self) -> None:
+        from dafeiyu_lite.backends.agy_acp import AgyAcpBackend
+
+        class _FakeWriter:
+            def __init__(self) -> None:
+                self.lines: list[dict] = []
+
+            def write(self, data: bytes) -> None:
+                self.lines.append(json.loads(data.decode("utf-8")))
+
+            async def drain(self) -> None:
+                return None
+
+        class _FakeReader:
+            def __init__(self, messages: list[dict]) -> None:
+                self._queue = [(json.dumps(m, ensure_ascii=False) + "\n").encode("utf-8") for m in messages]
+
+            async def readline(self) -> bytes:
+                return self._queue.pop(0) if self._queue else b""
+
+        class _FakeProc:
+            def __init__(self, messages: list[dict]) -> None:
+                self.stdin = _FakeWriter()
+                self.stdout = _FakeReader(messages)
+                self.returncode = None
+
+        async def _run() -> None:
+            backend = AgyAcpBackend(AppConfig())
+            fake_proc = _FakeProc(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "session/request_permission",
+                        "params": {"toolCall": {"name": "run_command"}},
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "name": "search_web",
+                                "args": {"query": "Python latest version"},
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "name": "search_web",
+                                "args": {"query": "Python latest version"},
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "{\"reply\":\"ok\"}"},
+                            },
+                        },
+                    },
+                    {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}},
+                ]
+            )
+            backend._proc = fake_proc  # type: ignore[assignment]
+            queries: list[str] = []
+            _res, txt = await backend._rpc_call(
+                "session/prompt",
+                {"sessionId": "s1", "prompt": []},
+                expected_session_id="s1",
+                search_queries_out=queries,
+            )
+            self.assertEqual(queries, ["Python latest version"])
+            self.assertEqual(txt, '{"reply":"ok"}')
+            perm_reply = next(msg for msg in fake_proc.stdin.lines if msg.get("id") == 99)
+            self.assertEqual(perm_reply["result"]["outcome"]["outcome"], "cancelled")
+
+        asyncio.run(_run())
+
     def test_decision2_preflight_rerank_search_and_three_state_gateway(self) -> None:
         import os
         from unittest.mock import patch
         from dafeiyu_lite.backends.base import LLMBackend
         from dafeiyu_lite.decision_client import GeminiDecisionClient, PostflightDecision, PreflightDecision
-        from dafeiyu_lite.web_search import SearchResult
 
         class _FakeD2Client:
             def __init__(self, pre: PreflightDecision, post: PostflightDecision) -> None:
@@ -1619,6 +1714,7 @@ class CoreTests(unittest.TestCase):
                 self._post = post
                 self.pre_calls = 0
                 self.post_calls = 0
+                self.post_has_web_search: list[bool] = []
 
             def is_available(self) -> bool:
                 return True
@@ -1627,26 +1723,15 @@ class CoreTests(unittest.TestCase):
                 self.pre_calls += 1
                 return self._pre
 
-            async def postflight(self, **_kwargs) -> PostflightDecision:
+            async def postflight(self, **kwargs) -> PostflightDecision:
                 self.post_calls += 1
+                self.post_has_web_search.append(bool(kwargs.get("has_web_search")))
                 return self._post
-
-        class _FakeSearcher:
-            def __init__(self, result: SearchResult) -> None:
-                self._result = result
-                self.queries: list[str] = []
-
-            def is_available(self) -> bool:
-                return True
-
-            async def search(self, *, user_text: str, spacetime_note: str = "") -> SearchResult:
-                self.queries.append(user_text)
-                return self._result
 
         class _FakeGenBackend(LLMBackend):
             backend_name = "agy_acp"
 
-            def __init__(self) -> None:
+            def __init__(self, queries_seq: list[tuple[str, ...]] | None = None) -> None:
                 self.quota_guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=10.0)
                 self.model_catalog = {
                     "gemini-4-carbon-low": "Gemini 4 Carbon (Low)",
@@ -1663,6 +1748,7 @@ class CoreTests(unittest.TestCase):
                         QuotaPool("claude", "Claude & GPT 模型池", 85.0, 85.0),
                     ),
                 )
+                self.queries_seq = list(queries_seq or [])
                 self.gen_calls: list[dict] = []
                 self.patch_calls: list[dict] = []
 
@@ -1680,6 +1766,7 @@ class CoreTests(unittest.TestCase):
 
             async def generate(self, req: ReplyRequest) -> ReplyResult:
                 self.gen_calls.append({"model": req.model_override, "prompt": req.prompt_text})
+                ws_queries = self.queries_seq.pop(0) if self.queries_seq else ()
                 if "本轮内部纠偏指令" in req.prompt_text:
                     reply = "刚查了最新消息，新版本前天已经正式发布啦！"
                 else:
@@ -1692,6 +1779,7 @@ class CoreTests(unittest.TestCase):
                     backend_name="agy_acp",
                     model_name=req.model_override or "gemini-4-carbon-low",
                     raw_text="{}",
+                    web_search_queries=ws_queries,
                 )
 
             async def complete_text(
@@ -1743,17 +1831,15 @@ class CoreTests(unittest.TestCase):
                 m_voice = hub.store.add_memory("group:g_d2", "佐言偏好无糖冰美式", source="manual", now=10.0)
                 self.assertIsNotNone(m_voice)
 
-                # 场景 1：前置记忆重排 + 前置联网查证 + 后置 D2 直接 pass（0 次额外生成模型审校调用）
-                fake_be = _FakeGenBackend()
-                hub.backend = fake_be
-                hub.agy_model_catalog = dict(fake_be.model_catalog)
-                hub.decision_client = _FakeD2Client(
+                # 场景 1：前置记忆重排 + 建议原生 search_web + 主力已调用 search_web + 后置 D2 直接 pass
+                fake_be = _FakeGenBackend(queries_seq=[("新版本发布",)])
+                fake_d2 = _FakeD2Client(
                     PreflightDecision(used=True, need_web_search=True, search_prob=0.91, reranked_memory_ids=(m_voice,), latency_ms=140.0),
                     PostflightDecision(used=True, action="pass", severity_choice="pass", severity_confidence=0.92, latency_ms=130.0),
                 )
-                hub.web_searcher = _FakeSearcher(
-                    SearchResult(ok=True, summary="最新消息：版本 v2.0 已于本周发布。", sources=("官方博客",), provider="google_search:gemini-3.5-flash-lite", latency_ms=520.0)
-                )
+                hub.backend = fake_be
+                hub.agy_model_catalog = dict(fake_be.model_catalog)
+                hub.decision_client = fake_d2
 
                 r_pass = await hub.chat_turn(
                     channel="qq_group",
@@ -1768,24 +1854,26 @@ class CoreTests(unittest.TestCase):
                     persist_turns=False,
                 )
                 self.assertIn("佐言偏好无糖冰美式", fake_be.gen_calls[0]["prompt"])
-                self.assertIn("版本 v2.0 已于本周发布", fake_be.gen_calls[0]["prompt"])
+                self.assertIn("联网工具指引", fake_be.gen_calls[0]["prompt"])
+                self.assertIn("先调用内置 search_web 工具查证最新事实", fake_be.gen_calls[0]["prompt"])
+                self.assertEqual(fake_d2.post_has_web_search, [True])
                 self.assertEqual(len(fake_be.patch_calls), 0)
                 self.assertEqual(r_pass["review"]["action"], "pass")
                 self.assertTrue(r_pass["review"]["decision_used"])
                 self.assertTrue(r_pass["review"]["search_triggered"])
+                self.assertEqual(r_pass["review"]["search_stage"], "preflight")
+                self.assertEqual(r_pass["web_search"]["provider"], "agy_native:search_web")
+                self.assertEqual(r_pass["web_search"]["queries"], ["新版本发布"])
                 self.assertEqual(hub.metrics[-1].review_status, "放行(D2+联网)")
 
-                # 场景 2：后置 D2 判 needs_revision（含 stale_risk）-> 补做联网检索并打回原主力模型自修 1 次，零独立微调调用
-                fake_be3 = _FakeGenBackend()
-                hub.backend = fake_be3
-                hub.decision_client = _FakeD2Client(
+                # 场景 2：首轮未搜索 -> 后置 D2 判 needs_revision（含 stale_risk）-> 要求先 search_web 并打回原主力自修 1 次
+                fake_be3 = _FakeGenBackend(queries_seq=[(), ("新版本发布时间",)])
+                fake_d2_rw = _FakeD2Client(
                     PreflightDecision(used=True, need_web_search=False, search_prob=0.3, latency_ms=120.0),
                     PostflightDecision(used=True, action="rewrite", stale_risk=0.91, severity_choice="needs_revision", severity_confidence=0.88, latency_ms=130.0),
                 )
-                post_searcher = _FakeSearcher(
-                    SearchResult(ok=True, summary="最新公告：前天已正式发布。", sources=("官方新闻",), provider="google_search:gemini-3.5-flash-lite", latency_ms=480.0)
-                )
-                hub.web_searcher = post_searcher
+                hub.backend = fake_be3
+                hub.decision_client = fake_d2_rw
                 r_rw = await hub.chat_turn(
                     channel="qq_group",
                     scope_key="group:g_d2",
@@ -1798,16 +1886,17 @@ class CoreTests(unittest.TestCase):
                     allow_memory=False,
                     persist_turns=False,
                 )
-                self.assertEqual(len(post_searcher.queries), 1)
+                self.assertEqual(fake_d2_rw.post_has_web_search, [False])
                 self.assertEqual(len(fake_be3.gen_calls), 2)
                 self.assertEqual(len(fake_be3.patch_calls), 0)
                 self.assertIn("本轮内部纠偏指令", fake_be3.gen_calls[1]["prompt"])
-                self.assertIn("前天已正式发布", fake_be3.gen_calls[1]["prompt"])
+                self.assertIn("search_web", fake_be3.gen_calls[1]["prompt"])
                 self.assertTrue(r_rw["review"]["rewritten_by_primary"])
                 self.assertEqual(r_rw["review"]["search_stage"], "postflight")
+                self.assertEqual(r_rw["web_search"]["queries"], ["新版本发布时间"])
                 self.assertIn("自修(主力+联网)", hub.metrics[-1].review_status)
 
-                # 场景 3：无 GEMINI_API_KEY 优雅降级 -> 零额外延迟直接放行原稿，不再拉起独立微调模型
+                # 场景 3：无 GEMINI_API_KEY 优雅降级 -> 仍含原生联网指引，0 次额外审校调用
                 fake_be4 = _FakeGenBackend()
                 hub.backend = fake_be4
                 with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=False):
@@ -1825,10 +1914,11 @@ class CoreTests(unittest.TestCase):
                         persist_turns=False,
                     )
                 self.assertEqual(len(fake_be4.gen_calls), 1)
+                self.assertIn("联网工具指引", fake_be4.gen_calls[0]["prompt"])
                 self.assertEqual(len(fake_be4.patch_calls), 0)
                 self.assertFalse(r_no_key["review"]["triggered"])
 
-                # 场景 4：WebUI /api/guardrails 持久化新字段、忽略旧废弃字段且绝不泄露真实 Key
+                # 场景 4：WebUI /api/guardrails 持久化新字段、不含废弃外接联网模型字段且绝不泄露真实 Key
                 with patch.dict(os.environ, {"GEMINI_API_KEY": "secret-test-key-never-leak"}, clear=False):
                     ui = WebUIServer(hub)
                     async with TestClient(TestServer(ui.app)) as client:
@@ -1840,7 +1930,6 @@ class CoreTests(unittest.TestCase):
                                 "decision_rewrite_threshold": 0.72,
                                 "web_search_enabled": True,
                                 "web_search_threshold": 0.7,
-                                "web_search_model": "gemini-3.5-flash-lite",
                             },
                         )
                         self.assertEqual(res_save.status, 200)
@@ -1848,9 +1937,12 @@ class CoreTests(unittest.TestCase):
                         self.assertNotIn("secret-test-key-never-leak", raw_text)
                         g = json.loads(raw_text)["guardrails"]
                         self.assertTrue(g["gemini_api_key_configured"])
+                        self.assertTrue(g["native_web_search_supported"])
                         self.assertFalse(g["decision_memory_rerank"])
                         self.assertEqual(g["decision_rewrite_threshold"], 0.72)
                         self.assertNotIn("decision_patch_threshold", g)
+                        self.assertNotIn("web_search_model", g)
+                        self.assertNotIn("tavily_api_key_configured", g)
 
         asyncio.run(_run())
 
@@ -1859,7 +1951,6 @@ class CoreTests(unittest.TestCase):
         from unittest.mock import patch
         from dafeiyu_lite.api_secrets import ApiSecretStore, mask_secret
         from dafeiyu_lite.decision_client import _decision_endpoints
-        from dafeiyu_lite.web_search import _grounding_urls
 
         self.assertEqual(mask_secret(""), "")
         self.assertEqual(mask_secret("short"), "****")
@@ -1899,10 +1990,6 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(
                     _decision_endpoints(ai_c),
                     ["https://generativelanguage.googleapis.com/v1beta/decisions"],
-                )
-                self.assertEqual(
-                    _grounding_urls(ai_c, "gemini-3.5-flash-lite"),
-                    ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"],
                 )
 
                 # 2) WebUI API 保存 Vertex AI Express Key，绝不写入 settings.json，也不回显明文
@@ -1944,10 +2031,6 @@ class CoreTests(unittest.TestCase):
                             _decision_endpoints(vx_exp),
                             ["https://aiplatform.googleapis.com/v1beta1/decisions"],
                         )
-                        self.assertEqual(
-                            _grounding_urls(vx_exp, "gemini-3.5-flash-lite")[0],
-                            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent",
-                        )
 
                         # 标准项目模式端点检查（us-central1）
                         await client.post(
@@ -1962,10 +2045,6 @@ class CoreTests(unittest.TestCase):
                         self.assertEqual(
                             _decision_endpoints(vx_proj)[0],
                             "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/demo-proj/locations/us-central1/decisions",
-                        )
-                        self.assertEqual(
-                            _grounding_urls(vx_proj, "gemini-3.5-flash-lite")[0],
-                            "https://us-central1-aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite:generateContent",
                         )
 
                         # 清除 Vertex AI 控制台保存密钥后不再命中 webui 凭据

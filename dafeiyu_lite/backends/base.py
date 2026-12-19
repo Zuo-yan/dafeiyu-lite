@@ -36,6 +36,7 @@ class ReplyResult:
     model_name: str
     raw_text: str
     usage: dict = field(default_factory=dict)
+    web_search_queries: tuple[str, ...] = ()
 
 
 class LLMBackend(ABC):

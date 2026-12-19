@@ -1,10 +1,22 @@
 {
-  "current_version": "0.7.1",
+  "current_version": "0.8.0",
   "releases": [
+    {
+      "version": "0.8.0",
+      "date": "2026-12-19",
+      "tag": "最新",
+      "title": "移除外接联网模型，全面改用主力原生 search_web 并锁死 CLI 权限",
+      "highlights": [
+        "删除独立的外部联网搜索模块 web_search.py（不再依赖 gemini-3.5-flash-lite 或 Tavily API Key），全面改由主力模型 agy_acp 原生调用内置只读 search_web 工具查证",
+        "保留 Gemini Decision 2 前置建议搜与后置漏搜打回自修联动；agy_acp 实时采集 search_web 调用记录并同步展示于控制台与沙箱",
+        "精简「决策与联网」配置面板，移除联网查证载体模型输入框，仅保留两个推荐阈值与一键恢复默认值",
+        "同步为线上 agy CLI 配置细粒度 deny 规则锁死文件、终端、URL 与 MCP 工具，仅放行 Google 服务端只读搜索"
+      ]
+    },
     {
       "version": "0.7.1",
       "date": "2026-12-19",
-      "tag": "最新",
+      "tag": "优化",
       "title": "决策与联网阈值支持一键恢复推荐默认值",
       "highlights": [
         "固化推荐最优默认参数（联网触发阈值 0.68、自修触发阈值 0.72、检索载体模型 gemini-3.5-flash-lite）",

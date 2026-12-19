@@ -418,7 +418,7 @@
           <div class="models-hub-top">
             <div>
               <h2 class="card-title">模型分配与外部接口</h2>
-              <div class="card-desc">统一管理主对话引擎、跨池容灾路由、审校与联网查证模型，以及外部 Gemini API 凭据</div>
+              <div class="card-desc">统一管理主对话引擎、跨池容灾路由、Decision 2 质检、主力原生联网及外部 Gemini API 凭据</div>
             </div>
             <div class="models-summary-pills">
               <span class="models-summary-chip">
@@ -535,8 +535,8 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title">Decision 2 质检与只读联网查证</h2>
-                <div class="card-desc">毫秒级检出问题后直接打回原主力模型带原图与上下文自修 1 次，零低改高</div>
+                <h2 class="card-title">Decision 2 质检与主力原生联网</h2>
+                <div class="card-desc">主力模型原生调用 search_web 只读查证（无需外接联网模型），D2 毫秒级把关并按需打回原主力自修 1 次</div>
               </div>
               <button id="btn-save-review" class="btn btn-primary" type="button">保存决策与联网配置</button>
             </div>
@@ -579,35 +579,30 @@
                 <label class="feature-toggle-card">
                   <div class="ftc-head">
                     <input id="gr-web-search-enabled" type="checkbox" checked />
-                    <strong>时效性自动只读联网查证</strong>
+                    <strong>允许主力模型原生联网查证（search_web）</strong>
                   </div>
-                  <span class="ftc-desc">仅走只读 HTTPS 检索，100% 禁用文件与终端权限</span>
+                  <span class="ftc-desc">仅放行 Google 服务端只读搜索，文件、终端与任意 URL 访问全面锁死</span>
                 </label>
               </div>
             </div>
 
             <details class="advanced-fold">
               <summary class="advanced-fold-summary">
-                <span>高级阈值与检索参数调优（默认已设为推荐最优值）</span>
+                <span>高级阈值调优（默认已设为推荐最优值）</span>
                 <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 自修 0.72</span>
               </summary>
               <div class="advanced-fold-body">
                 <div class="spacetime-form-grid">
                   <div>
-                    <label class="field-label" for="gr-search-threshold">联网触发阈值（0.10 ~ 0.99）</label>
+                    <label class="field-label" for="gr-search-threshold">联网建议触发阈值（0.10 ~ 0.99）</label>
                     <input id="gr-search-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
-                    <div class="field-hint">推荐 0.68 · 调低更勤快上网核实，调高只在明确问实时新闻/价格/版本时才搜</div>
+                    <div class="field-hint">推荐 0.68 · 调低更勤快提示主力模型用 search_web 核实，调高只在明确问实时新闻/价格/版本时提示</div>
                   </div>
                   <div>
                     <label class="field-label" for="gr-rewrite-threshold">自修触发阈值（0.10 ~ 0.99）</label>
                     <input id="gr-rewrite-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
                     <div class="field-hint">推荐 0.72 · 调低质检更严，调高仅在明显记忆冲突、瞎编或 AI 腔时打回原主力自修</div>
                   </div>
-                </div>
-                <div style="margin-top:12px; max-width:460px;">
-                  <label class="field-label" for="gr-web-search-model">联网查证载体模型（Google Search Grounding）</label>
-                  <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
-                  <div class="field-hint">推荐 gemini-3.5-flash-lite · 仅作纯只读搜索引擎抓取客观摘要，最终回复始终由主力模型写</div>
                 </div>
                 <div class="advanced-fold-actions">
                   <button id="btn-reset-review-defaults" class="btn btn-secondary btn-sm" type="button">恢复推荐默认值</button>

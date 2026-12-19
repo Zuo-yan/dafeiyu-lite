@@ -259,7 +259,7 @@ class GeminiDecisionClient:
         candidate_memories: Iterable[MemoryRecord],
         top_k: int = 8,
     ) -> PreflightDecision:
-        """前置决策：单次请求并行评估时效联网需求 + 候选用记忆语义重排。"""
+        """前置决策：单次请求并行评估是否建议主力模型调用原生 search_web + 候选记忆语义重排。"""
         if not self.is_available():
             return PreflightDecision(used=False)
 
@@ -347,9 +347,9 @@ class GeminiDecisionClient:
         mem_block = "\n".join(mem_lines) if mem_lines else "（当前作用域暂无持久化记忆）"
         scope_desc = "主人私聊" if scope_type == "private" else "群聊"
         stale_instruction = (
-            "草稿是否与已附带的实时联网信息产生矛盾，或仍存在未核实的最新外部事实错误？"
+            "主力模型本轮已调用联网搜索，草稿是否仍存在明显的事实/时效错误？"
             if has_web_search
-            else "草稿是否可能因未查最新信息而出现时效过期、过时认知或编造外部事实的风险？"
+            else "草稿是否可能因未调用联网搜索而出现时效过期、过时认知或编造外部事实的风险？"
         )
         questions = {
             "memory_conflict": {
@@ -383,7 +383,7 @@ class GeminiDecisionClient:
             },
         }
         input_text = (
-            f"当前会话：{scope_desc} · 已附实时联网资料：{'是' if has_web_search else '否'} · "
+            f"当前会话：{scope_desc} · 本轮已调用原生联网搜索：{'是' if has_web_search else '否'} · "
             f"已附原图：{'是' if has_images else '否'}\n"
             f"{spacetime_note}\n\n"
             "## 角色人设\n"
