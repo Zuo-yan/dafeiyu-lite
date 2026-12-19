@@ -13,6 +13,11 @@ from .api_secrets import ApiSecretStore, GeminiApiCredentials, VALID_GEMINI_PROV
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
+# 决策与只读联网查证推荐默认参数
+DEFAULT_WEB_SEARCH_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_WEB_SEARCH_THRESHOLD = 0.68
+DEFAULT_DECISION_REWRITE_THRESHOLD = 0.72
+
 # 仅持久化非敏感运行选项，严禁保存任何密钥或 OpenID
 PERSISTED_FIELDS = (
     "backend",
@@ -158,10 +163,10 @@ class AppConfig:
     decision_enabled: bool = True
     decision_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_DECISION_MODEL", "gemini-decision-2"))
     decision_memory_rerank: bool = True
-    decision_rewrite_threshold: float = 0.68
+    decision_rewrite_threshold: float = DEFAULT_DECISION_REWRITE_THRESHOLD
     web_search_enabled: bool = True
-    web_search_threshold: float = 0.68
-    web_search_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEB_SEARCH_MODEL", "gemini-3.5-flash-lite"))
+    web_search_threshold: float = DEFAULT_WEB_SEARCH_THRESHOLD
+    web_search_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_WEB_SEARCH_MODEL", DEFAULT_WEB_SEARCH_MODEL))
     web_search_timeout_sec: float = 8.0
     gemini_api_provider: str = field(
         default_factory=lambda: os.environ.get("DAFEIYU_GEMINI_PROVIDER", "ai_studio")

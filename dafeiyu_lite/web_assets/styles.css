@@ -3123,6 +3123,23 @@ tbody tr:hover td {
   border-top: 1px dashed var(--border);
 }
 
+.field-hint {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.advanced-fold-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
 .provider-section {
   display: flex;
   flex-direction: column;

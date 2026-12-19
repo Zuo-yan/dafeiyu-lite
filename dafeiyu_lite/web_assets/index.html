@@ -542,19 +542,13 @@
             </div>
 
             <div class="guardrail-group">
-              <div class="spacetime-form-grid">
-                <div>
-                  <label class="field-label" for="gr-review-mode">后置质检策略</label>
-                  <select id="gr-review-mode" class="select">
-                    <option value="smart">智能质检（推荐：跳过极简应声，其余经 D2 门控）</option>
-                    <option value="always">全量质检（每条非空草稿都经 D2 毫秒级把关）</option>
-                    <option value="off">关闭后置质检（仅保留置顶核心记忆与时空防线）</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="field-label" for="gr-web-search-model">联网查证模型（Google Search Grounding API）</label>
-                  <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
-                </div>
+              <div style="max-width:440px;">
+                <label class="field-label" for="gr-review-mode">后置质检策略</label>
+                <select id="gr-review-mode" class="select">
+                  <option value="smart">智能质检（推荐：跳过极简应声，其余经 D2 门控）</option>
+                  <option value="always">全量质检（每条非空草稿都经 D2 毫秒级把关）</option>
+                  <option value="off">关闭后置质检（仅保留置顶核心记忆与时空防线）</option>
+                </select>
               </div>
             </div>
 
@@ -594,19 +588,30 @@
 
             <details class="advanced-fold">
               <summary class="advanced-fold-summary">
-                <span>高级概率阈值调优（仅在需要细调灵敏度时展开）</span>
-                <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 自修 0.68</span>
+                <span>高级阈值与检索参数调优（默认已设为推荐最优值）</span>
+                <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 自修 0.72</span>
               </summary>
               <div class="advanced-fold-body">
                 <div class="spacetime-form-grid">
                   <div>
                     <label class="field-label" for="gr-search-threshold">联网触发阈值（0.10 ~ 0.99）</label>
                     <input id="gr-search-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+                    <div class="field-hint">推荐 0.68 · 调低更勤快上网核实，调高只在明确问实时新闻/价格/版本时才搜</div>
                   </div>
                   <div>
                     <label class="field-label" for="gr-rewrite-threshold">自修触发阈值（0.10 ~ 0.99）</label>
                     <input id="gr-rewrite-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+                    <div class="field-hint">推荐 0.72 · 调低质检更严，调高仅在明显记忆冲突、瞎编或 AI 腔时打回原主力自修</div>
                   </div>
+                </div>
+                <div style="margin-top:12px; max-width:460px;">
+                  <label class="field-label" for="gr-web-search-model">联网查证载体模型（Google Search Grounding）</label>
+                  <input id="gr-web-search-model" class="input tabular" type="text" maxlength="80" placeholder="gemini-3.5-flash-lite" />
+                  <div class="field-hint">推荐 gemini-3.5-flash-lite · 仅作纯只读搜索引擎抓取客观摘要，最终回复始终由主力模型写</div>
+                </div>
+                <div class="advanced-fold-actions">
+                  <button id="btn-reset-review-defaults" class="btn btn-secondary btn-sm" type="button">恢复推荐默认值</button>
+                  <span class="muted" style="font-size:12px;">点击后填入推荐值，再点右上角保存即可生效</span>
                 </div>
               </div>
             </details>
