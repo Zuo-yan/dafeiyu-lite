@@ -22,11 +22,7 @@ class CodexAppServerBackend(LLMBackend):
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.effort = config.codex_effort
-        self.quota_guard = QuotaGuard(
-            ttl_sec=config.quota_cache_ttl_sec,
-            min_five_hour_pct=config.min_five_hour_remaining_pct,
-            min_weekly_pct=config.min_weekly_remaining_pct,
-        )
+        self.quota_guard = QuotaGuard(ttl_sec=config.quota_cache_ttl_sec)
         self._proc: asyncio.subprocess.Process | None = None
         self._io_lock = asyncio.Lock()
         self._next_id = 1

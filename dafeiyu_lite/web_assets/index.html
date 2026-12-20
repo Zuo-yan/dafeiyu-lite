@@ -849,6 +849,38 @@
           </div>
         </div>
 
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 class="card-title">长窗口上下文与定期记忆整理</h2>
+                <span id="mem-window-badge" class="badge tabular">窗口：待同步</span>
+                <span id="mem-volume-badge" class="badge tabular">容量：—</span>
+              </div>
+              <div class="card-desc">同窗口增量瘦身发送 · 闲时/容量/48h 自动压缩提炼 · 超限向量聚类整理（严密保护置顶记忆）</div>
+            </div>
+            <div class="row" style="gap:8px; flex-wrap:wrap;">
+              <button id="btn-mem-compact" class="btn btn-secondary btn-sm" type="button">立即压缩窗口</button>
+              <button id="btn-mem-consolidate" class="btn btn-secondary btn-sm" type="button">立即整理归纳</button>
+            </div>
+          </div>
+          <div class="spacetime-preview-box" style="margin-bottom:10px;">
+            <strong style="font-size:12px; color:var(--accent-hover);">上一段前情提要</strong>
+            <div id="mem-rolling-summary" class="spacetime-preview-text" style="margin-top:4px;">暂无滚动压缩摘要</div>
+          </div>
+          <details class="advanced-fold">
+            <summary class="advanced-fold-summary">
+              <span>记忆整理留痕与一键撤销</span>
+              <span id="mem-logs-count" class="badge tabular">0</span>
+            </summary>
+            <div class="advanced-fold-body">
+              <div id="consolidation-logs-list" class="backup-list">
+                <div class="empty-state">暂无整理记录</div>
+              </div>
+            </div>
+          </details>
+        </div>
+
         <div class="grid-2">
           <div class="card">
             <div class="card-header">
@@ -907,7 +939,7 @@
             </p>
           </div>
 
-          <div class="grid-3">
+          <div class="grid-2">
             <div class="guardrail-group">
               <h3>流量与并发控制</h3>
               <div>
@@ -921,18 +953,6 @@
               <div>
                 <label class="field-label" for="gr-model-cooldown">单模型故障短熔断冷却（秒，0 ~ 600）</label>
                 <input id="gr-model-cooldown" class="input tabular" type="number" min="0" max="600" />
-              </div>
-            </div>
-
-            <div class="guardrail-group">
-              <h3>订阅配额熔断阈值</h3>
-              <div>
-                <label class="field-label" for="gr-min-5h">5 小时剩余熔断阈值（%，1 ~ 90）</label>
-                <input id="gr-min-5h" class="input tabular" type="number" min="1" max="90" />
-              </div>
-              <div>
-                <label class="field-label" for="gr-min-wk">周额度剩余熔断阈值（%，1 ~ 90）</label>
-                <input id="gr-min-wk" class="input tabular" type="number" min="1" max="90" />
               </div>
             </div>
 
@@ -953,6 +973,63 @@
               <div>
                 <label class="field-label" for="gr-stk-gap">表情包软冷却间隔轮数（0 ~ 10，绝佳时机可破例）</label>
                 <input id="gr-stk-gap" class="input tabular" type="number" min="0" max="10" />
+              </div>
+            </div>
+          </div>
+
+          <div class="guardrail-group spacetime-group">
+            <div class="row-between" style="flex-wrap:wrap; gap:8px;">
+              <h3>长窗口增量、自动压缩与定期记忆整理</h3>
+              <span class="muted" style="font-size:12px;">已移除模型 10% 配额强制熔断，仅在 0% 耗尽时优先跨池容灾</span>
+            </div>
+            <div class="feature-toggle-grid">
+              <label class="feature-toggle-card">
+                <div class="ftc-head">
+                  <input id="gr-incremental-window" type="checkbox" checked />
+                  <strong>启用长寿命窗口增量瘦身</strong>
+                </div>
+                <span class="ftc-desc">同窗口第 2 轮起只发动态变化量，重启/容灾自动回退完整首轮</span>
+              </label>
+              <label class="feature-toggle-card">
+                <div class="ftc-head">
+                  <input id="gr-consolidation-enabled" type="checkbox" checked />
+                  <strong>启用容量触发定期记忆整理归纳</strong>
+                </div>
+                <span class="ftc-desc">超限后用向量聚类合并碎片、软归档过期项并保留撤销日志</span>
+              </label>
+            </div>
+            <div class="spacetime-form-grid">
+              <div>
+                <label class="field-label" for="gr-window-max-tokens">窗口容量安全阀（Tokens，5000 ~ 60000）</label>
+                <input id="gr-window-max-tokens" class="input tabular" type="number" min="5000" max="60000" step="1000" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-window-max-turns">单窗口最大轮次（4 ~ 100，刚发图宽限+2）</label>
+                <input id="gr-window-max-turns" class="input tabular" type="number" min="4" max="100" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-window-max-age">大换窗周期（小时，1 ~ 168，默认 48）</label>
+                <input id="gr-window-max-age" class="input tabular" type="number" min="1" max="168" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-compact-idle-min">闲时热压缩静默时长（分钟，5 ~ 360）</label>
+                <input id="gr-compact-idle-min" class="input tabular" type="number" min="5" max="360" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-compact-min-turns">热压缩最少新增轮次（2 ~ 40）</label>
+                <input id="gr-compact-min-turns" class="input tabular" type="number" min="2" max="40" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-consolidate-min-mem">整理触发记忆条数（20 ~ 2000）</label>
+                <input id="gr-consolidate-min-mem" class="input tabular" type="number" min="20" max="2000" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-consolidate-min-chars">整理触发总字数（1000 ~ 100000）</label>
+                <input id="gr-consolidate-min-chars" class="input tabular" type="number" min="1000" max="100000" step="500" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-consolidation-model">指定整理模型（留空则随当前主模型）</label>
+                <input id="gr-consolidation-model" class="input tabular" type="text" placeholder="留空默认跟随主模型" />
               </div>
             </div>
           </div>

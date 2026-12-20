@@ -18,7 +18,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from dafeiyu_lite import __version__  # noqa: E402
-from dafeiyu_lite.backends import AgyAcpBackend, ReplyRequest, ReplyResult  # noqa: E402
+from dafeiyu_lite.backends import AgyAcpBackend, LLMBackend, ReplyRequest, ReplyResult  # noqa: E402
 from dafeiyu_lite.backends.agy_acp import filter_and_sort_models, parse_usage  # noqa: E402
 from dafeiyu_lite.config import AppConfig  # noqa: E402
 from dafeiyu_lite.guardrails import QuotaGuard, QuotaPool, QuotaSnapshot, RateLimiter  # noqa: E402
@@ -638,11 +638,11 @@ class CoreTests(unittest.TestCase):
             }
             hub.store.upsert_sticker(alias="肥鱼心虚", file_name="x.jpg", fmt="jpg", tags="心虚", scene="尴尬")
 
-            class _RoutingMockBackend:
+            class _RoutingMockBackend(LLMBackend):
                 backend_name = "agy_acp"
 
                 def __init__(self) -> None:
-                    self.quota_guard = QuotaGuard(min_five_hour_pct=10.0, min_weekly_pct=15.0)
+                    self.quota_guard = QuotaGuard()
                     self.fail_models: set[str] = set()
                     self.quota = QuotaSnapshot(
                         five_hour_remaining_pct=90.0,
@@ -655,6 +655,12 @@ class CoreTests(unittest.TestCase):
                         ),
                     )
                     self.seen_calls: list[tuple[str, str]] = []
+
+                async def start(self) -> None:
+                    pass
+
+                async def reset_scope(self, scope_key: str) -> None:
+                    pass
 
                 async def check_quota(self, *, force: bool = False):
                     return True, self.quota
@@ -712,7 +718,7 @@ class CoreTests(unittest.TestCase):
                 active_pool="gemini",
                 pools=(
                     QuotaPool("gemini", "Gemini 模型池", 90.0, 80.0),
-                    QuotaPool("claude", "Claude & GPT 模型池", 5.0, 5.0),
+                    QuotaPool("claude", "Claude & GPT 模型池", 0.0, 0.0),
                 ),
             )
             mock.seen_calls.clear()
@@ -900,12 +906,12 @@ class CoreTests(unittest.TestCase):
                 async def fake_try_cancel(sid: str) -> None:
                     cancel_sids.append(sid)
 
-                async def fake_get_or_create(scope_key: str, *, target_model: str | None = None, force_new: bool = False) -> str:
+                async def fake_get_or_create(scope_key: str, *, target_model: str | None = None, force_new: bool = False) -> tuple[str, bool]:
                     nonlocal session_attempts
                     session_attempts += 1
                     if session_attempts == 1:
                         raise _RpcTimeoutError("session/new", 12.0)
-                    return "sid-ok"
+                    return "sid-ok", True
 
                 async def fake_rpc_prompt(
                     method: str,
@@ -1226,7 +1232,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(learned_only[0].id, m_lrn)
 
             counts = store.count_memories_by_source("group:g1")
-            self.assertEqual(counts, {"all": 3, "learned": 1, "manual": 1, "legacy": 1})
+            self.assertEqual(counts, {"all": 3, "learned": 1, "manual": 1, "legacy": 1, "consolidated": 0})
 
             # 2) 近重复写入应被自动拦截，但完全不同的事实可正常写入
             dup_id = store.add_memory("group:g1", "小王最近换了一副开放式平板大耳机", source="learned", now=310.0)
@@ -1325,7 +1331,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(listed[0].trigger_tags, "聚餐,点菜,美食")
             self.assertEqual(store.count_pinned_memories("group:g1"), 1)
             # count_memories_by_source 保持严格 4 键结构
-            self.assertEqual(store.count_memories_by_source("group:g1"), {"all": 2, "learned": 1, "manual": 1, "legacy": 0})
+            self.assertEqual(store.count_memories_by_source("group:g1"), {"all": 2, "learned": 1, "manual": 1, "legacy": 0, "consolidated": 0})
 
             # 原地切换置顶与更新内容继承置顶状态
             pinned_only = store.list_pinned_memories("group:g1")
@@ -2390,6 +2396,271 @@ class CoreTests(unittest.TestCase):
                         d_mem2 = await r_mem2.json()
                         self.assertEqual(d_mem2["search_mode"], "hybrid")
                         self.assertTrue(any(m["id"] == mid for m in d_mem2["items"]))
+
+        asyncio.run(_run())
+
+    def test_no_10pct_quota_breaker_and_depleted_pool_deprioritized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "rt"
+            cfg = AppConfig(runtime_dir=rt, db_path=rt / "db.sqlite3", settings_path=rt / "s.json")
+            self.assertFalse(hasattr(cfg, "min_five_hour_remaining_pct"))
+            self.assertFalse(hasattr(cfg, "min_weekly_remaining_pct"))
+            guard = QuotaGuard()
+            # 剩余 5% / 8% 仍视为健康放行，不再按 10% 强行熔断
+            snap_low = QuotaSnapshot(
+                five_hour_remaining_pct=5.0,
+                weekly_remaining_pct=8.0,
+                checked_at=0.0,
+                active_pool="gemini",
+                pools=(
+                    QuotaPool("gemini", "Gemini 模型池", 5.0, 8.0),
+                    QuotaPool("claude", "Claude & GPT 模型池", 50.0, 50.0),
+                ),
+            )
+            self.assertTrue(guard.is_healthy(snap_low))
+            self.assertTrue(guard.is_pool_healthy(snap_low, "gemini"))
+
+            # 当某池 0% 耗尽时仅后置优先切他池；全部 0% 时仍保留候选兜底不抛异常
+            hub = RuntimeHub(cfg, load_persisted=False)
+            hub.agy_model_catalog = {
+                "gemini-4-neon-low": "Gemini 4 Neon (Low)",
+                "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
+            }
+            cfg.agy_model = "gemini-4-neon-low"
+            cfg.fallback_model_1 = "claude-sonnet-5-5-low"
+            cfg.fallback_model_2 = ""
+            snap_zero_one = QuotaSnapshot(
+                five_hour_remaining_pct=0.0,
+                weekly_remaining_pct=0.0,
+                checked_at=0.0,
+                active_pool="gemini",
+                pools=(
+                    QuotaPool("gemini", "Gemini 模型池", 0.0, 0.0),
+                    QuotaPool("claude", "Claude & GPT 模型池", 40.0, 40.0),
+                ),
+            )
+            cands, _ = hub._build_candidate_models(snap_zero_one)
+            self.assertEqual(cands, ["claude-sonnet-5-5-low", "gemini-4-neon-low"])
+
+            snap_all_zero = QuotaSnapshot(
+                five_hour_remaining_pct=0.0,
+                weekly_remaining_pct=0.0,
+                checked_at=0.0,
+                active_pool="gemini",
+                pools=(
+                    QuotaPool("gemini", "Gemini 模型池", 0.0, 0.0),
+                    QuotaPool("claude", "Claude & GPT 模型池", 0.0, 0.0),
+                ),
+            )
+            cands_all, _ = hub._build_candidate_models(snap_all_zero)
+            self.assertEqual(cands_all, ["gemini-4-neon-low", "claude-sonnet-5-5-low"])
+
+    def test_delta_window_fallback_and_warm_session_limits(self) -> None:
+        from dafeiyu_lite.backends.agy_acp import _SessionMeta
+        from dafeiyu_lite.persona import build_delta_turn_prompt
+        import time as _t
+
+        # 1) 增量 Prompt 不重复发送人设、置顶记忆、前情摘要和已注入记忆
+        schema = load_reply_schema(AppConfig().schema_path)
+        full = build_turn_prompt(
+            persona_text="UNIQUE_PERSONA_MARKER",
+            schema=schema,
+            scope_type="group",
+            scope_name="测试群",
+            sender_label="佐言",
+            is_owner=True,
+            current_text="第二句你好",
+            recent_turns=[],
+            recalled_memories=[],
+            quoted_ref=None,
+            quoted_raw_text="",
+            image_status="none",
+            available_stickers=[],
+            allow_memory_write=True,
+            rolling_summary="PREV_SUMMARY_MARKER",
+        )
+        self.assertIn("UNIQUE_PERSONA_MARKER", full.prompt_text)
+        self.assertIn("PREV_SUMMARY_MARKER", full.prompt_text)
+
+        delta = build_delta_turn_prompt(
+            schema=schema,
+            scope_type="group",
+            sender_label="佐言",
+            is_owner=True,
+            current_text="第二句你好",
+            new_memories=[],
+            available_stickers=[],
+            allow_memory_write=True,
+        )
+        self.assertNotIn("UNIQUE_PERSONA_MARKER", delta.prompt_text)
+        self.assertNotIn("PREV_SUMMARY_MARKER", delta.prompt_text)
+        self.assertLess(len(delta.prompt_text), len(full.prompt_text))
+
+        # 2) has_warm_session 校验 48h / 30k / 25轮 / 3分钟看图宽限 / 人设变更
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(runtime_dir=Path(tmp) / "rt", db_path=Path(tmp) / "db.sqlite3")
+            b = AgyAcpBackend(cfg)
+
+            class _AliveProc:
+                returncode = None
+
+            b._proc = _AliveProc()  # type: ignore[assignment]
+            now_ts = _t.time()
+            b._sessions["g:1"] = "sid-1"
+            b._session_models["g:1"] = "gemini-4-neon-low"
+            b._session_tokens["g:1"] = 5000
+            b._session_meta["g:1"] = _SessionMeta(
+                session_id="sid-1",
+                model_id="gemini-4-neon-low",
+                tokens=5000,
+                turns_in_window=25,
+                created_at=now_ts - 60,
+                last_used_at=now_ts,
+                last_image_at=0.0,
+                persona_hash="h1",
+            )
+            # 已达 25 轮且无看图 -> 不再复用
+            self.assertFalse(
+                b.has_warm_session("g:1", target_model="gemini-4-neon-low", persona_hash="h1", max_age_sec=172800, max_tokens=30000, max_turns=25)
+            )
+            # 3 分钟内刚发图 -> 宽限 +2 轮，允许继续复用
+            b._session_meta["g:1"].last_image_at = now_ts - 30
+            self.assertTrue(
+                b.has_warm_session("g:1", target_model="gemini-4-neon-low", persona_hash="h1", max_age_sec=172800, max_tokens=30000, max_turns=25)
+            )
+            # 人设哈希变动 -> 强制切新窗
+            self.assertFalse(
+                b.has_warm_session("g:1", target_model="gemini-4-neon-low", persona_hash="h2", max_age_sec=172800, max_tokens=30000, max_turns=25)
+            )
+
+    def test_compactor_consolidator_pin_protection_and_webui_lifecycle(self) -> None:
+        from dafeiyu_lite.backends.base import LLMBackend
+        from dafeiyu_lite.embedding_client import content_sha1, normalize_vector
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(
+                    runtime_dir=rt,
+                    db_path=rt / "db.sqlite3",
+                    settings_path=rt / "settings.json",
+                    backend="agy_acp",
+                    compact_min_new_turns=2,
+                    consolidate_min_memories=2,
+                    consolidate_min_chars=10,
+                    consolidate_min_delta=1,
+                    embedding_dim=4,
+                )
+                hub = RuntimeHub(cfg, load_persisted=False)
+
+                class _LifecycleMockBackend(LLMBackend):
+                    backend_name = "agy_acp"
+
+                    def __init__(self) -> None:
+                        self.reset_scopes: list[str] = []
+                        self.prompts: list[tuple[str, str]] = []
+                        self.m1_id = 0
+                        self.m2_id = 0
+
+                    async def start(self) -> None:
+                        pass
+
+                    async def close(self) -> None:
+                        pass
+
+                    async def check_quota(self, *, force: bool = False):
+                        return True, QuotaSnapshot(90.0, 90.0, 0.0, "ok")
+
+                    async def reset_scope(self, scope_key: str) -> None:
+                        self.reset_scopes.append(scope_key)
+
+                    async def generate(self, req: ReplyRequest) -> ReplyResult:
+                        return ReplyResult("ok", "", {"action": "none"}, 10.0, "agy_acp", "m", "{}")
+
+                    async def complete_text(self, *, scope_key: str, prompt_text: str, schema=None, model_override="", timeout_sec=None, reset_scope=False):
+                        self.prompts.append((scope_key, prompt_text))
+                        if scope_key.startswith("compact:"):
+                            return (
+                                json.dumps(
+                                    {
+                                        "rolling_summary": "用户正在讨论显卡驱动和夜班作息安排。",
+                                        "memories": [{"action": "add", "target_id": None, "content": "用户最近把主力机换成了RX 9060 XT"}],
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                                "gemini-4-neon-low",
+                                15.0,
+                                {},
+                            )
+                        return (
+                            json.dumps(
+                                {
+                                    "merges": [{"source_ids": [self.m1_id, self.m2_id], "content": "主人上夜班、白天补觉且晚上活动", "reason": "合并作息碎片"}],
+                                    "archives": [],
+                                },
+                                ensure_ascii=False,
+                            ),
+                            "gemini-4-neon-low",
+                            20.0,
+                            {},
+                        )
+
+                mock_b = _LifecycleMockBackend()
+                hub.backend = mock_b
+
+                # 准备 1 条置顶记忆 + 2 条相似非置顶记忆 + 4 轮对话
+                pin_id = hub.store.add_memory("group:lc", "绝不可动的核心置顶规则", source="manual", pinned=True)
+                m1 = hub.store.add_memory("group:lc", "主人平时上夜班", source="legacy")
+                m2 = hub.store.add_memory("group:lc", "用户白天睡觉晚上比较活跃", source="legacy")
+                assert pin_id and m1 and m2
+                mock_b.m1_id = m1
+                mock_b.m2_id = m2
+                v = normalize_vector([1.0, 0.0, 0.0, 0.0])
+                for mid in (m1, m2):
+                    hub.store.upsert_memory_vector(mid, model=hub.embedding_client.model, dim=4, content_hash=content_sha1(str(mid)), vec=v)
+                for i in range(4):
+                    hub.store.append_turn("group:lc", role="user" if i % 2 == 0 else "assistant", sender_label="佐言", content=f"关于显卡驱动的第 {i} 轮讨论")
+
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    # 1) 立即压缩窗口（一鱼两吃）
+                    r_cmp = await client.post("/api/memory/compact", json={"scope_key": "group:lc"})
+                    self.assertEqual(r_cmp.status, 200)
+                    d_cmp = await r_cmp.json()
+                    self.assertTrue(d_cmp["ok"])
+                    self.assertEqual(d_cmp["memories_added"], 1)
+                    self.assertIn("显卡驱动", d_cmp["lifecycle"]["summary"]["text"])
+                    self.assertIn("group:lc", mock_b.reset_scopes)
+
+                    # 2) 立即整理归纳（保护置顶，合并 m1 + m2，写入可撤销日志）
+                    r_con = await client.post("/api/memory/consolidate", json={"scope_key": "group:lc"})
+                    self.assertEqual(r_con.status, 200)
+                    d_con = await r_con.json()
+                    self.assertEqual(d_con["merges"], 1)
+                    logs = d_con["lifecycle"]["logs"]
+                    self.assertEqual(len(logs), 1)
+                    log_id = logs[0]["id"]
+                    # 确认置顶记忆仍完好活跃
+                    active_ids = {m.id for m in hub.store.list_memories("group:lc", status="active")}
+                    self.assertIn(pin_id, active_ids)
+                    self.assertNotIn(m1, active_ids)
+                    self.assertNotIn(m2, active_ids)
+
+                    # 3) 一键撤销还原
+                    r_rev = await client.post(f"/api/memory/consolidation-logs/{log_id}/revert", json={"scope_key": "group:lc"})
+                    self.assertEqual(r_rev.status, 200)
+                    d_rev = await r_rev.json()
+                    self.assertTrue(d_rev["ok"])
+                    restored_ids = {m.id for m in hub.store.list_memories("group:lc", status="active")}
+                    self.assertIn(m1, restored_ids)
+                    self.assertIn(m2, restored_ids)
+                    self.assertIn(pin_id, restored_ids)
+
+                    # 4) 生命周期查询接口与 48h 冷换窗降温
+                    r_lc = await client.get("/api/memory/lifecycle?scope=group%3Alc")
+                    self.assertEqual(r_lc.status, 200)
+                    await hub.compactor.cold_rollover_scope(hub, "group:lc")
+                    self.assertTrue(hub.store.get_session_summary("group:lc").cooled)
 
         asyncio.run(_run())
 

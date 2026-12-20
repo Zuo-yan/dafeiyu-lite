@@ -20,7 +20,8 @@ from .config import AppConfig
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .embedding_client import GeminiEmbeddingClient, content_sha1
 from .guardrails import QuotaSnapshot, RateLimiter
-from .persona import build_turn_prompt, load_persona_text, load_reply_schema
+from .memory_lifecycle import ContextCompactor, MemoryConsolidator
+from .persona import build_delta_turn_prompt, build_turn_prompt, load_persona_text, load_reply_schema
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone
 from .sticker_seed import seed_stickers_from_manifest
@@ -84,6 +85,11 @@ class RuntimeHub:
         self._startup_quota_retry_task: asyncio.Task[None] | None = None
         self._vector_sync_task: asyncio.Task[None] | None = None
         self._vector_sync_lock = asyncio.Lock()
+        self.compactor = ContextCompactor()
+        self.consolidator = MemoryConsolidator()
+        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_task: asyncio.Task[None] | None = None
+        self._compact_pending_tasks: dict[str, asyncio.Task[None]] = {}
 
     def _build_backend(self, name: str) -> LLMBackend:
         if name == "agy_acp":
@@ -182,6 +188,7 @@ class RuntimeHub:
             except Exception as err:
                 print(f"Backend warmup deferred ({self.config.backend}): {err}", flush=True)
                 self._schedule_startup_quota_retry(delays=quota_retry_delays)
+            self._start_lifecycle_watcher()
 
     async def close(self) -> None:
         self._started = False
@@ -189,7 +196,197 @@ class RuntimeHub:
         if self._vector_sync_task is not None and not self._vector_sync_task.done():
             self._vector_sync_task.cancel()
             self._vector_sync_task = None
+        if self._lifecycle_task is not None and not self._lifecycle_task.done():
+            self._lifecycle_task.cancel()
+            self._lifecycle_task = None
+        for task in list(self._compact_pending_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._compact_pending_tasks.clear()
         await self.backend.close()
+
+    # ---------- 长寿命窗口生命周期、自动压缩与定期记忆整理 ----------
+
+    def _start_lifecycle_watcher(self) -> None:
+        if self._lifecycle_task is not None and not self._lifecycle_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _watcher() -> None:
+            try:
+                while self._started:
+                    await asyncio.sleep(120.0)
+                    if not self._started or self.limiter.lock.locked() or self._lifecycle_lock.locked():
+                        continue
+                    if self.config.backend != "agy_acp":
+                        continue
+                    await self._run_lifecycle_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                logger.warning("后台窗口生命周期巡检异常（已忽略）: %s", err)
+            finally:
+                self._lifecycle_task = None
+
+        self._lifecycle_task = loop.create_task(_watcher())
+
+    async def _run_lifecycle_tick(self, *, now: float | None = None) -> None:
+        """巡检各作用域：48h 空闲大换窗 -> 闲时热压缩提炼 -> 容量触发整理归纳（全程避让聊天锁）。"""
+        ts = time.time() if now is None else float(now)
+        max_age_sec = max(1, int(self.config.window_max_age_hours)) * 3600.0
+        idle_sec = max(1, int(self.config.compact_idle_minutes)) * 60.0
+        async with self._lifecycle_lock:
+            for sc in self.store.list_scopes():
+                if not self._started or self.limiter.lock.locked():
+                    return
+                sk = str(sc.get("scope_key") or "").strip()
+                if not sk:
+                    continue
+                latest_turn_ts = self.store.latest_turn_time(sk)
+                summary = self.store.get_session_summary(sk)
+                idle_elapsed = (ts - latest_turn_ts) if latest_turn_ts > 0 else 0.0
+                win_start = summary.window_started_at if (summary and summary.window_started_at > 0) else 0.0
+                win_age = (ts - win_start) if win_start > 0 else 0.0
+
+                try:
+                    # 1) 48h 空闲大换窗
+                    if (
+                        summary is not None
+                        and not summary.cooled
+                        and win_start > 0
+                        and win_age >= max_age_sec
+                        and idle_elapsed >= idle_sec
+                    ):
+                        await self.compactor.cold_rollover_scope(self, sk)
+                        continue
+
+                    # 2) 定时闲时热压缩（有足够新对话且静默超过 compact_idle_minutes）
+                    last_tid = summary.last_turn_id if summary is not None else 0
+                    new_cnt = self.store.count_turns_since(sk, last_tid)
+                    if (
+                        new_cnt >= int(self.config.compact_min_new_turns)
+                        and idle_elapsed >= idle_sec
+                    ):
+                        await self.compactor.compact_scope(self, sk, force=False, reason="idle")
+                        continue
+
+                    # 3) 容量限额触发定期记忆整理归纳
+                    if self.config.consolidation_enabled:
+                        vol = self.store.scope_memory_volume(sk, exclude_pinned=True)
+                        over_cap = (
+                            vol["count"] >= int(self.config.consolidate_min_memories)
+                            or vol["total_chars"] >= int(self.config.consolidate_min_chars)
+                        )
+                        if over_cap and vol["new_since_last"] >= int(self.config.consolidate_min_delta) and idle_elapsed >= 300.0:
+                            await self.consolidator.consolidate_scope(self, sk, force=False)
+                except Exception as err:
+                    logger.warning("作用域 %s 生命周期维护跳过: %s", sk, err)
+
+    def schedule_scope_compaction(self, scope_key: str, *, delay_sec: float = 4.0, reason: str = "capacity") -> bool:
+        """当窗口触达容量安全阀时错峰异步热压缩，不阻塞当轮回复。"""
+        existing = self._compact_pending_tasks.get(scope_key)
+        if existing is not None and not existing.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _runner() -> None:
+            try:
+                if delay_sec > 0:
+                    await asyncio.sleep(delay_sec)
+                if not self._started or self.limiter.lock.locked() or self._lifecycle_lock.locked():
+                    return
+                async with self._lifecycle_lock:
+                    await self.compactor.compact_scope(self, scope_key, force=True, reason=reason)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                logger.warning("异步窗口压缩跳过 (%s): %s", scope_key, err)
+            finally:
+                self._compact_pending_tasks.pop(scope_key, None)
+
+        self._compact_pending_tasks[scope_key] = loop.create_task(_runner())
+        return True
+
+    def get_memory_lifecycle_status(self, scope_key: str) -> dict:
+        summary = self.store.get_session_summary(scope_key)
+        vol = self.store.scope_memory_volume(scope_key, exclude_pinned=True)
+        logs = self.store.list_consolidation_logs(scope_key, limit=25)
+        last_tid = summary.last_turn_id if summary is not None else 0
+        pending_turns = self.store.count_turns_since(scope_key, last_tid)
+        sess_snap = self.backend.get_session_snapshot(scope_key)
+        return {
+            "scope_key": scope_key,
+            "window": {
+                **sess_snap,
+                "max_tokens": self.config.window_max_tokens,
+                "max_turns": self.config.window_max_turns,
+                "max_age_hours": self.config.window_max_age_hours,
+                "incremental_enabled": self.config.incremental_window_enabled,
+            },
+            "summary": (
+                {
+                    "text": summary.summary,
+                    "last_turn_id": summary.last_turn_id,
+                    "turns_compacted": summary.turns_compacted,
+                    "pending_turns": pending_turns,
+                    "window_started_at": summary.window_started_at,
+                    "compacted_at": summary.compacted_at,
+                    "cooled": summary.cooled,
+                }
+                if summary is not None
+                else {
+                    "text": "",
+                    "last_turn_id": 0,
+                    "turns_compacted": 0,
+                    "pending_turns": pending_turns,
+                    "window_started_at": 0.0,
+                    "compacted_at": 0.0,
+                    "cooled": False,
+                }
+            ),
+            "volume": {
+                **vol,
+                "min_memories": self.config.consolidate_min_memories,
+                "min_chars": self.config.consolidate_min_chars,
+                "min_delta": self.config.consolidate_min_delta,
+                "consolidation_enabled": self.config.consolidation_enabled,
+                "consolidation_model": self.config.consolidation_model,
+            },
+            "logs": [
+                {
+                    "id": lg.id,
+                    "action": lg.action,
+                    "source_ids": list(lg.source_ids),
+                    "new_memory_id": lg.new_memory_id,
+                    "reason": lg.reason,
+                    "reverted": lg.reverted,
+                    "created_at": lg.created_at,
+                }
+                for lg in logs
+            ],
+        }
+
+    async def trigger_scope_compaction(self, scope_key: str) -> dict:
+        async with self.limiter.lock, self._lifecycle_lock:
+            res = await self.compactor.compact_scope(self, scope_key, force=True, reason="manual")
+            return {**res, "lifecycle": self.get_memory_lifecycle_status(scope_key)}
+
+    async def trigger_scope_consolidation(self, scope_key: str) -> dict:
+        async with self.limiter.lock, self._lifecycle_lock:
+            res = await self.consolidator.consolidate_scope(self, scope_key, force=True)
+            return {**res, "lifecycle": self.get_memory_lifecycle_status(scope_key)}
+
+    def revert_consolidation(self, scope_key: str, log_id: int) -> dict:
+        ok = self.store.revert_consolidation_log(scope_key, int(log_id))
+        if ok:
+            self.schedule_vector_sync(delay_sec=0.5)
+        return {"ok": ok, "lifecycle": self.get_memory_lifecycle_status(scope_key)}
 
     # ---------- 多模态向量索引同步与熔断状态 ----------
 
@@ -490,10 +687,6 @@ class RuntimeHub:
         if "media_link_window_sec" in payload:
             self.config.media_link_window_sec = max(5, min(120, int(payload["media_link_window_sec"])))
             self.store.media_window_sec = self.config.media_link_window_sec
-        if "min_five_hour_remaining_pct" in payload:
-            self.config.min_five_hour_remaining_pct = max(1.0, min(90.0, float(payload["min_five_hour_remaining_pct"])))
-        if "min_weekly_remaining_pct" in payload:
-            self.config.min_weekly_remaining_pct = max(1.0, min(90.0, float(payload["min_weekly_remaining_pct"])))
         if "max_sticker_candidates" in payload:
             self.config.max_sticker_candidates = max(3, min(30, int(payload["max_sticker_candidates"])))
         if "sticker_min_gap_turns" in payload:
@@ -549,6 +742,28 @@ class RuntimeHub:
         for field_name in ("episode_min_score", "memory_dedup_threshold"):
             if field_name in payload:
                 setattr(self.config, field_name, round(max(0.1, min(0.99, float(payload[field_name]))), 3))
+        if "incremental_window_enabled" in payload:
+            self.config.incremental_window_enabled = bool(payload["incremental_window_enabled"])
+        if "window_max_tokens" in payload:
+            self.config.window_max_tokens = max(5000, min(60000, int(payload["window_max_tokens"])))
+        if "window_max_turns" in payload:
+            self.config.window_max_turns = max(4, min(100, int(payload["window_max_turns"])))
+        if "window_max_age_hours" in payload:
+            self.config.window_max_age_hours = max(1, min(168, int(payload["window_max_age_hours"])))
+        if "compact_idle_minutes" in payload:
+            self.config.compact_idle_minutes = max(5, min(360, int(payload["compact_idle_minutes"])))
+        if "compact_min_new_turns" in payload:
+            self.config.compact_min_new_turns = max(2, min(40, int(payload["compact_min_new_turns"])))
+        if "consolidation_enabled" in payload:
+            self.config.consolidation_enabled = bool(payload["consolidation_enabled"])
+        if "consolidate_min_memories" in payload:
+            self.config.consolidate_min_memories = max(20, min(2000, int(payload["consolidate_min_memories"])))
+        if "consolidate_min_chars" in payload:
+            self.config.consolidate_min_chars = max(1000, min(100000, int(payload["consolidate_min_chars"])))
+        if "consolidate_min_delta" in payload:
+            self.config.consolidate_min_delta = max(5, min(200, int(payload["consolidate_min_delta"])))
+        if "consolidation_model" in payload:
+            self.config.consolidation_model = str(payload.get("consolidation_model") or "").strip()[:80]
         self.config.save_persisted_settings()
         return self.get_guardrails()
 
@@ -569,8 +784,6 @@ class RuntimeHub:
             "max_turns": self.config.max_turns,
             "top_k_memories": self.config.top_k_memories,
             "media_link_window_sec": self.config.media_link_window_sec,
-            "min_five_hour_remaining_pct": self.config.min_five_hour_remaining_pct,
-            "min_weekly_remaining_pct": self.config.min_weekly_remaining_pct,
             "max_sticker_candidates": self.config.max_sticker_candidates,
             "sticker_cooldown_turns": self.config.sticker_cooldown_turns,
             "sticker_min_gap_turns": self.config.sticker_min_gap_turns,
@@ -597,6 +810,17 @@ class RuntimeHub:
             "memory_dedup_threshold": self.config.memory_dedup_threshold,
             "sticker_vector_enabled": self.config.sticker_vector_enabled,
             "api_failover_enabled": self.config.api_failover_enabled,
+            "incremental_window_enabled": self.config.incremental_window_enabled,
+            "window_max_tokens": self.config.window_max_tokens,
+            "window_max_turns": self.config.window_max_turns,
+            "window_max_age_hours": self.config.window_max_age_hours,
+            "compact_idle_minutes": self.config.compact_idle_minutes,
+            "compact_min_new_turns": self.config.compact_min_new_turns,
+            "consolidation_enabled": self.config.consolidation_enabled,
+            "consolidate_min_memories": self.config.consolidate_min_memories,
+            "consolidate_min_chars": self.config.consolidate_min_chars,
+            "consolidate_min_delta": self.config.consolidate_min_delta,
+            "consolidation_model": self.config.consolidation_model,
         }
 
     # ---------- 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI，严格脱敏） ----------
@@ -747,20 +971,24 @@ class RuntimeHub:
         guard = getattr(self.backend, "quota_guard", None)
         skip_reasons: dict[str, str] = {}
         healthy_models: list[str] = []
+        depleted_models: list[str] = []
         for mid in raw_chain:
             pool_key = pool_key_for_model(mid)
             if guard is not None and hasattr(guard, "is_pool_healthy"):
                 if not guard.is_pool_healthy(quota_snap, pool_key):
-                    skip_reasons[mid] = f"{pool_key} 额度池低于熔断线"
+                    skip_reasons[mid] = f"{pool_key} 额度池已耗尽"
+                    depleted_models.append(mid)
                     continue
             healthy_models.append(mid)
 
-        if not healthy_models:
-            raise RuntimeError(f"订阅配额低于熔断阈值（所有候选模型池均不足）: {quota_snap.raw_summary}")
+        # 不再强制按 10% 熔断阻断对话：若某池 0% 则优先尝试有余量的池子，全部 0% 时仍保留候选兜底
+        ordered_pool = healthy_models + depleted_models
+        if not ordered_pool:
+            ordered_pool = [primary]
 
         ready: list[str] = []
         cooling: list[str] = []
-        for mid in healthy_models:
+        for mid in ordered_pool:
             if mid in self._model_cooldowns:
                 _, reason = self._model_cooldowns[mid]
                 skip_reasons[mid] = f"短熔断冷却中({reason})"
@@ -886,8 +1114,6 @@ class RuntimeHub:
                     if self.config.backend == "agy_acp" and self.config.model_routing_enabled:
                         candidates_models, skip_reasons = self._build_candidate_models(snap)
                     else:
-                        if not healthy:
-                            raise RuntimeError(f"订阅配额低于熔断阈值: {snap.raw_summary}")
                         candidates_models, skip_reasons = [self.current_model_label()], {}
 
                     persona_text = self.get_persona()
@@ -1043,7 +1269,19 @@ class RuntimeHub:
 
                     res = None
                     routed_reason = ""
+                    used_delta_window = False
                     attempt_errors: list[str] = []
+                    persona_hash = content_sha1(persona_text)
+                    summary_rec = self.store.get_session_summary(scope_key)
+                    latest_turn_ts = self.store.latest_turn_time(scope_key)
+                    active_summary = ""
+                    if (
+                        summary_rec is not None
+                        and not summary_rec.cooled
+                        and summary_rec.summary
+                        and (latest_turn_ts <= 0 or (time.time() - latest_turn_ts) < 12 * 3600)
+                    ):
+                        active_summary = summary_rec.summary
 
                     for idx, cand_model in enumerate(candidates_models):
                         cur_reason = ""
@@ -1054,7 +1292,7 @@ class RuntimeHub:
                             primary_model=primary_model,
                             routed_reason=cur_reason,
                         )
-                        bundle = build_turn_prompt(
+                        full_bundle = build_turn_prompt(
                             persona_text=persona_text,
                             schema=self.schema,
                             scope_type=scope_type,
@@ -1067,6 +1305,7 @@ class RuntimeHub:
                             pinned_memories=pinned_memories,
                             recalled_episodes=recalled_episodes,
                             user_tz=self.config.user_timezone,
+                            rolling_summary=active_summary,
                             quoted_ref=quoted_ref,
                             quoted_raw_text=ref_raw_text,
                             image_status=image_status,
@@ -1080,18 +1319,66 @@ class RuntimeHub:
                             allow_native_web_search=allow_native_search,
                             suggest_web_search=suggest_web_search,
                         )
+                        is_warm = bool(
+                            self.config.incremental_window_enabled
+                            and self.backend.has_warm_session(
+                                scope_key,
+                                target_model=cand_model,
+                                persona_hash=persona_hash,
+                                max_age_sec=float(self.config.window_max_age_hours) * 3600.0,
+                                max_tokens=int(self.config.window_max_tokens),
+                                max_turns=int(self.config.window_max_turns),
+                            )
+                        )
+                        if is_warm:
+                            inj_mem_ids, inj_ep_ids = self.backend.get_session_injected_ids(scope_key)
+                            delta_bundle = build_delta_turn_prompt(
+                                schema=self.schema,
+                                scope_type=scope_type,
+                                sender_label=sender_label,
+                                is_owner=is_owner,
+                                current_text=text,
+                                new_memories=[m for m in recalled if m.id not in inj_mem_ids and m.id not in pinned_ids],
+                                new_episodes=[ep for ep in recalled_episodes if ep.id not in inj_ep_ids],
+                                user_tz=self.config.user_timezone,
+                                quoted_ref=quoted_ref,
+                                quoted_raw_text=ref_raw_text,
+                                image_status=image_status,
+                                available_stickers=candidates,
+                                allow_memory_write=allow_memory,
+                                allow_sticker=allow_sticker,
+                                sticker_mode=sticker_mode,
+                                runtime_context_note=runtime_note,
+                                spacetime_note=spacetime_note,
+                                allow_native_web_search=allow_native_search,
+                                suggest_web_search=suggest_web_search,
+                            )
+                            send_prompt = delta_bundle.prompt_text
+                            fallback_prompt = full_bundle.prompt_text
+                        else:
+                            send_prompt = full_bundle.prompt_text
+                            fallback_prompt = ""
                         try:
                             res = await self.backend.generate(
                                 ReplyRequest(
                                     scope_key=scope_key,
-                                    prompt_text=bundle.prompt_text,
-                                    schema=bundle.schema,
+                                    prompt_text=send_prompt,
+                                    full_prompt_fallback=fallback_prompt,
+                                    schema=full_bundle.schema,
                                     images=images,
                                     valid_stickers=valid_aliases,
                                     allow_memory=allow_memory,
                                     allow_sticker_hint=allow_sticker,
                                     model_override=cand_model if self.config.backend == "agy_acp" else "",
                                 )
+                            )
+                            used_delta_window = is_warm
+                            self.backend.record_session_injection(
+                                scope_key,
+                                persona_hash=persona_hash,
+                                memory_ids=[m.id for m in pinned_memories] + [m.id for m in recalled],
+                                episode_ids=[ep.id for ep in recalled_episodes],
+                                has_images=bool(images),
                             )
                             self._model_cooldowns.pop(cand_model, None)
                             routed_reason = cur_reason if cand_model != primary_model else ""
@@ -1338,6 +1625,11 @@ class RuntimeHub:
                         "recalled_episodes": len(recalled_episodes),
                         "sticker_vector_used": sticker_vector_used,
                     },
+                    "window": {
+                        "mode": "delta" if used_delta_window else "full",
+                        "turns_in_window": self.backend.get_session_snapshot(scope_key).get("turns_in_window", 1),
+                        "tokens": self.backend.get_session_snapshot(scope_key).get("tokens", 0),
+                    },
                     "web_search": (
                         {
                             "ok": True,
@@ -1357,6 +1649,16 @@ class RuntimeHub:
                 )
             if persist_turns:
                 self.schedule_vector_sync(delay_sec=3.0)
+                if self.config.backend == "agy_acp" and hasattr(self.backend, "get_session_snapshot"):
+                    ws = self.backend.get_session_snapshot(scope_key)
+                    if (
+                        not ws.get("in_image_grace")
+                        and (
+                            int(ws.get("tokens") or 0) >= int(self.config.window_max_tokens)
+                            or int(ws.get("turns_in_window") or 0) >= int(self.config.window_max_turns)
+                        )
+                    ):
+                        self.schedule_scope_compaction(scope_key, delay_sec=4.0, reason="capacity")
 
     def get_status_snapshot(self) -> dict:
         stickers_all = self.store.list_stickers()

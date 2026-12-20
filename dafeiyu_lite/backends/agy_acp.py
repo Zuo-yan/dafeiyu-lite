@@ -8,8 +8,9 @@ import json
 import mimetypes
 import re
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .. import __version__
 from ..config import AppConfig
@@ -238,6 +239,22 @@ class _RpcTimeoutError(TimeoutError):
         super().__init__(f"agy acp {method} 超时（>{timeout_sec:g}s）")
 
 
+@dataclass(slots=True)
+class _SessionMeta:
+    """单作用域活跃 ACP 会话窗口元数据，支撑增量瘦身与 48h/30k/25 轮平滑轮换。"""
+
+    session_id: str
+    model_id: str
+    tokens: int = 0
+    turns_in_window: int = 0
+    created_at: float = field(default_factory=time.time)
+    last_used_at: float = field(default_factory=time.time)
+    last_image_at: float = 0.0
+    persona_hash: str = ""
+    injected_memory_ids: set[int] = field(default_factory=set)
+    injected_episode_ids: set[int] = field(default_factory=set)
+
+
 class AgyAcpBackend(LLMBackend):
     """常驻未修改官方 `agy acp --stdio` 进程，通过 JSON-RPC 2.0 驱动对话。"""
 
@@ -246,17 +263,14 @@ class AgyAcpBackend(LLMBackend):
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.model_id = config.agy_model
-        self.quota_guard = QuotaGuard(
-            ttl_sec=config.quota_cache_ttl_sec,
-            min_five_hour_pct=config.min_five_hour_remaining_pct,
-            min_weekly_pct=config.min_weekly_remaining_pct,
-        )
+        self.quota_guard = QuotaGuard(ttl_sec=config.quota_cache_ttl_sec)
         self._proc: asyncio.subprocess.Process | None = None
         self._io_lock = asyncio.Lock()
         self._next_id = 1
         self._sessions: dict[str, str] = {}
         self._session_models: dict[str, str] = {}
         self._session_tokens: dict[str, int] = {}
+        self._session_meta: dict[str, _SessionMeta] = {}
         self.model_catalog: dict[str, str] = {}
 
     def _alloc_id(self) -> int:
@@ -279,6 +293,7 @@ class AgyAcpBackend(LLMBackend):
         self._sessions.clear()
         self._session_models.clear()
         self._session_tokens.clear()
+        self._session_meta.clear()
         self._proc = await asyncio.create_subprocess_exec(
             self.config.agy_bin,
             "acp",
@@ -312,6 +327,7 @@ class AgyAcpBackend(LLMBackend):
         self._sessions.clear()
         self._session_models.clear()
         self._session_tokens.clear()
+        self._session_meta.clear()
         if proc is None:
             return
         if proc.returncode is None:
@@ -453,16 +469,130 @@ class AgyAcpBackend(LLMBackend):
         )
         return sid
 
+    def _within_window_budget(
+        self,
+        meta: _SessionMeta | None,
+        tokens: int,
+        *,
+        max_age_sec: float,
+        max_tokens: int,
+        max_turns: int,
+        now_ts: float | None = None,
+    ) -> bool:
+        ts = time.time() if now_ts is None else float(now_ts)
+        token_cap = min(max_tokens, self.config.max_session_tokens) if max_tokens > 0 else self.config.max_session_tokens
+        if tokens >= token_cap:
+            return False
+        if meta is None:
+            return True
+        if max_age_sec > 0 and (ts - meta.created_at) >= max_age_sec:
+            return False
+        # 3 分钟内刚发过图片时宽限 +2 轮再切窗，避免追问图面细节丢原图
+        in_image_grace = meta.last_image_at > 0 and (ts - meta.last_image_at) < 180.0
+        eff_max_turns = max_turns + (2 if in_image_grace else 0)
+        if max_turns > 0 and meta.turns_in_window >= eff_max_turns:
+            return False
+        return True
+
+    def has_warm_session(
+        self,
+        scope_key: str,
+        *,
+        target_model: str,
+        persona_hash: str,
+        max_age_sec: float,
+        max_tokens: int,
+        max_turns: int,
+    ) -> bool:
+        if self._proc is None or self._proc.returncode is not None:
+            return False
+        sid = self._sessions.get(scope_key)
+        meta = self._session_meta.get(scope_key)
+        if not sid or meta is None or meta.session_id != sid:
+            return False
+        chosen_model = (target_model or self.model_id).strip()
+        if self._session_models.get(scope_key) != chosen_model or meta.model_id != chosen_model:
+            return False
+        if not persona_hash or meta.persona_hash != persona_hash:
+            return False
+        if meta.turns_in_window <= 0:
+            return False
+        tokens = self._session_tokens.get(scope_key, meta.tokens)
+        return self._within_window_budget(
+            meta,
+            tokens,
+            max_age_sec=max_age_sec,
+            max_tokens=max_tokens,
+            max_turns=max_turns,
+        )
+
+    def get_session_snapshot(self, scope_key: str) -> dict:
+        sid = self._sessions.get(scope_key)
+        meta = self._session_meta.get(scope_key)
+        if not sid or meta is None:
+            return {"warm": False, "turns_in_window": 0, "tokens": 0, "age_sec": 0.0, "in_image_grace": False}
+        now_ts = time.time()
+        return {
+            "warm": bool(self._proc is not None and self._proc.returncode is None),
+            "model_id": meta.model_id,
+            "turns_in_window": meta.turns_in_window,
+            "tokens": self._session_tokens.get(scope_key, meta.tokens),
+            "created_at": meta.created_at,
+            "last_used_at": meta.last_used_at,
+            "age_sec": round(max(0.0, now_ts - meta.created_at), 1),
+            "in_image_grace": bool(meta.last_image_at > 0 and (now_ts - meta.last_image_at) < 180.0),
+        }
+
+    def record_session_injection(
+        self,
+        scope_key: str,
+        *,
+        persona_hash: str,
+        memory_ids: Iterable[int] = (),
+        episode_ids: Iterable[int] = (),
+        has_images: bool = False,
+    ) -> None:
+        meta = self._session_meta.get(scope_key)
+        if meta is None:
+            return
+        if persona_hash:
+            meta.persona_hash = persona_hash
+        meta.injected_memory_ids.update(int(mid) for mid in memory_ids)
+        meta.injected_episode_ids.update(int(eid) for eid in episode_ids)
+        if has_images:
+            meta.last_image_at = time.time()
+
+    def get_session_injected_ids(self, scope_key: str) -> tuple[set[int], set[int]]:
+        meta = self._session_meta.get(scope_key)
+        if meta is None:
+            return set(), set()
+        return set(meta.injected_memory_ids), set(meta.injected_episode_ids)
+
     async def _get_or_create_session(
         self,
         scope_key: str,
         *,
         target_model: str | None = None,
         force_new: bool = False,
-    ) -> str:
+    ) -> tuple[str, bool]:
         chosen_model = (target_model or self.model_id).strip()
         tokens = self._session_tokens.get(scope_key, 0)
-        if not force_new and scope_key in self._sessions and tokens < self.config.max_session_tokens:
+        meta = self._session_meta.get(scope_key)
+        max_age_sec = float(getattr(self.config, "window_max_age_hours", 48)) * 3600.0
+        max_tokens = int(getattr(self.config, "window_max_tokens", self.config.max_session_tokens))
+        max_turns = int(getattr(self.config, "window_max_turns", 25))
+        can_reuse = (
+            not force_new
+            and scope_key in self._sessions
+            and self._within_window_budget(
+                meta,
+                tokens,
+                max_age_sec=max_age_sec,
+                max_tokens=max_tokens,
+                max_turns=max_turns,
+            )
+        )
+        if can_reuse:
             sid = self._sessions[scope_key]
             if self._session_models.get(scope_key) != chosen_model:
                 if is_excluded_model(chosen_model):
@@ -475,18 +605,28 @@ class AgyAcpBackend(LLMBackend):
                     timeout=12.0,
                 )
                 self._session_models[scope_key] = chosen_model
-            return sid
+                if meta is not None:
+                    meta.model_id = chosen_model
+            return sid, False
         sid = await self._open_session(target_model=chosen_model)
+        now_ts = time.time()
         self._sessions[scope_key] = sid
         self._session_models[scope_key] = chosen_model
         self._session_tokens[scope_key] = 0
-        return sid
+        self._session_meta[scope_key] = _SessionMeta(
+            session_id=sid,
+            model_id=chosen_model,
+            created_at=now_ts,
+            last_used_at=now_ts,
+        )
+        return sid, True
 
     async def reset_scope(self, scope_key: str) -> None:
         async with self._io_lock:
             self._sessions.pop(scope_key, None)
             self._session_models.pop(scope_key, None)
             self._session_tokens.pop(scope_key, None)
+            self._session_meta.pop(scope_key, None)
 
     async def _fetch_quota_snapshot(self) -> QuotaSnapshot:
         """执行 `agy usage --json` 查询配额；若超时直接止损，不叠加第二次进程卡顿。"""
@@ -526,8 +666,6 @@ class AgyAcpBackend(LLMBackend):
         raise last_err or RuntimeError("agy usage 查询失败")
 
     async def check_quota(self, *, force: bool = False, defer_refresh: bool = False) -> tuple[bool, QuotaSnapshot]:
-        self.quota_guard.min_five_hour_pct = self.config.min_five_hour_remaining_pct
-        self.quota_guard.min_weekly_pct = self.config.min_weekly_remaining_pct
         return await self.quota_guard.check(self._fetch_quota_snapshot, force=force, defer_refresh=defer_refresh)
 
     def schedule_deferred_quota_refresh(
@@ -537,8 +675,6 @@ class AgyAcpBackend(LLMBackend):
         is_busy: Callable[[], bool] | None = None,
     ) -> bool:
         """在推理空档期触发挂起的配额后台刷新。"""
-        self.quota_guard.min_five_hour_pct = self.config.min_five_hour_remaining_pct
-        self.quota_guard.min_weekly_pct = self.config.min_weekly_remaining_pct
         return self.quota_guard.schedule_deferred_refresh(
             self._fetch_quota_snapshot,
             delay_sec=delay_sec,
@@ -562,12 +698,13 @@ class AgyAcpBackend(LLMBackend):
                 sid: str | None = None
                 try:
                     await self._ensure_started()
-                    sid = await self._get_or_create_session(
+                    sid, opened_new = await self._get_or_create_session(
                         req.scope_key,
                         target_model=chosen_model,
                         force_new=(req.reset_scope or attempt > 0),
                     )
-                    prompt_blocks: list[dict] = [{"type": "text", "text": req.prompt_text}]
+                    effective_prompt = (req.full_prompt_fallback or req.prompt_text) if opened_new else req.prompt_text
+                    prompt_blocks: list[dict] = [{"type": "text", "text": effective_prompt}]
                     for img_path in req.images:
                         prompt_blocks.append(self._encode_image_block(Path(img_path)))
 
@@ -580,8 +717,16 @@ class AgyAcpBackend(LLMBackend):
                         search_queries_out=search_queries,
                     )
                     usage = result.get("usage") or {}
+                    meta = self._session_meta.get(req.scope_key)
                     if isinstance(usage.get("totalTokens"), int):
                         self._session_tokens[req.scope_key] = int(usage["totalTokens"])
+                        if meta is not None:
+                            meta.tokens = int(usage["totalTokens"])
+                    if meta is not None:
+                        meta.turns_in_window += 1
+                        meta.last_used_at = time.time()
+                        if req.images:
+                            meta.last_image_at = meta.last_used_at
                     reply, reply_bubbles, sticker, memory_op = parse_model_output_bubbles(
                         raw_text,
                         valid_stickers=req.valid_stickers,
@@ -603,6 +748,7 @@ class AgyAcpBackend(LLMBackend):
                 except TimeoutError as err:
                     self._sessions.pop(req.scope_key, None)
                     self._session_models.pop(req.scope_key, None)
+                    self._session_meta.pop(req.scope_key, None)
                     method = err.method if isinstance(err, _RpcTimeoutError) else "session/prompt"
                     timeout_sec = err.timeout_sec if isinstance(err, _RpcTimeoutError) else self.config.request_timeout_sec
                     if method in ("initialize", "session/new", "session/set_model"):
@@ -630,6 +776,7 @@ class AgyAcpBackend(LLMBackend):
                     if attempt == 0:
                         self._sessions.pop(req.scope_key, None)
                         self._session_models.pop(req.scope_key, None)
+                        self._session_meta.pop(req.scope_key, None)
                         continue
                     raise
             raise RuntimeError(f"agy acp 生成失败: {last_err}")
@@ -655,7 +802,7 @@ class AgyAcpBackend(LLMBackend):
                 try:
                     await self._ensure_started()
                     over_review_budget = self._session_tokens.get(scope_key, 0) >= 12000
-                    sid = await self._get_or_create_session(
+                    sid, _opened = await self._get_or_create_session(
                         scope_key,
                         target_model=chosen_model,
                         force_new=(reset_scope or over_review_budget or attempt > 0),
@@ -674,6 +821,7 @@ class AgyAcpBackend(LLMBackend):
                 except TimeoutError as err:
                     self._sessions.pop(scope_key, None)
                     self._session_models.pop(scope_key, None)
+                    self._session_meta.pop(scope_key, None)
                     method = err.method if isinstance(err, _RpcTimeoutError) else "session/prompt"
                     t_sec = err.timeout_sec if isinstance(err, _RpcTimeoutError) else eff_timeout
                     if method in ("initialize", "session/new", "session/set_model"):

@@ -64,8 +64,8 @@ class QuotaGuard:
         *,
         ttl_sec: int = 300,
         stale_max_sec: int = 3600,
-        min_five_hour_pct: float = 10.0,
-        min_weekly_pct: float = 15.0,
+        min_five_hour_pct: float = 0.0,
+        min_weekly_pct: float = 0.0,
         failure_cooldown_sec: int = 300,
     ) -> None:
         self.ttl_sec = ttl_sec
@@ -97,16 +97,20 @@ class QuotaGuard:
             task.cancel()
 
     def is_healthy(self, snapshot: QuotaSnapshot) -> bool:
+        if self.min_five_hour_pct <= 0.0 and self.min_weekly_pct <= 0.0:
+            return True
         return (
             snapshot.five_hour_remaining_pct >= self.min_five_hour_pct
             and snapshot.weekly_remaining_pct >= self.min_weekly_pct
         )
 
     def is_pool_healthy(self, snapshot: QuotaSnapshot, pool_key: str) -> bool:
-        """按指定模型池（如 gemini / claude）判断是否高于熔断线。"""
+        """按指定模型池判断是否有余量（默认仅在 0% 耗尽时返回 False 供跨池容灾优先切换）。"""
         if snapshot.pools:
             for pool in snapshot.pools:
                 if pool.key == pool_key:
+                    if self.min_five_hour_pct <= 0.0 and self.min_weekly_pct <= 0.0:
+                        return pool.five_hour_remaining_pct > 0.0 and pool.weekly_remaining_pct > 0.0
                     return (
                         pool.five_hour_remaining_pct >= self.min_five_hour_pct
                         and pool.weekly_remaining_pct >= self.min_weekly_pct

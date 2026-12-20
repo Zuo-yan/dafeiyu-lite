@@ -55,6 +55,7 @@ def build_turn_prompt(
     pinned_memories: Iterable[MemoryRecord] = (),
     recalled_episodes: Iterable[EpisodeRecord] = (),
     user_tz: str = "Asia/Shanghai",
+    rolling_summary: str = "",
     allow_native_web_search: bool = False,
     suggest_web_search: bool = False,
     rewrite_feedback: str = "",
@@ -129,6 +130,14 @@ def build_turn_prompt(
                 "## 相关过往对话片段（仅高相关旧事参考，自然衔接勿生硬背诵）\n"
                 + "\n\n".join(ep_blocks)
             )
+
+    # 2.8 上一窗口滚动前情提要（长话题无缝接棒）
+    clean_summary = (rolling_summary or "").strip()
+    if clean_summary:
+        sections.append(
+            "## 上一段对话前情提要（滚动压缩摘要，用于无缝衔接话题，勿逐字复读）\n"
+            + clean_summary[:600]
+        )
 
     # 3. 短期对话轮次（含时间戳与话题断档标记）
     if recent_turns:
@@ -254,6 +263,122 @@ def build_turn_prompt(
     )
 
     return PromptBundle(prompt_text="\n\n".join(sections), schema=schema)
+
+
+def build_delta_turn_prompt(
+    *,
+    schema: dict,
+    scope_type: str,
+    sender_label: str,
+    is_owner: bool,
+    current_text: str,
+    new_memories: Iterable[MemoryRecord] = (),
+    new_episodes: Iterable[EpisodeRecord] = (),
+    user_tz: str = "Asia/Shanghai",
+    quoted_ref: RefEntry | None = None,
+    quoted_raw_text: str = "",
+    image_status: str = "none",
+    available_stickers: Iterable[str | StickerRecord] = (),
+    allow_memory_write: bool = True,
+    allow_sticker: bool = True,
+    sticker_mode: str = "normal",
+    runtime_context_note: str = "",
+    spacetime_note: str = "",
+    allow_native_web_search: bool = False,
+    suggest_web_search: bool = False,
+    rewrite_feedback: str = "",
+) -> PromptBundle:
+    """同热窗口第 2~N 轮增量瘦身提示词：只发动态变化量，避免人设与历史对话叠罗汉。"""
+    lines: list[str] = []
+
+    meta_parts: list[str] = []
+    if spacetime_note:
+        meta_parts.append(spacetime_note.strip())
+    if runtime_context_note:
+        meta_parts.append(runtime_context_note.strip())
+    if scope_type == "group":
+        role_desc = "主人" if is_owner else "群友"
+        meta_parts.append(f"发言人：{sender_label}（{role_desc}）")
+    if meta_parts:
+        lines.append("【本轮状态】" + " | ".join(meta_parts))
+
+    mem_list = list(new_memories)
+    if mem_list:
+        lines.append("【本轮新增相关记忆】\n" + "\n".join(f"- [#{m.id}] {m.content}" for m in mem_list))
+
+    ep_list = list(new_episodes)
+    if ep_list:
+        try:
+            tz_obj = ZoneInfo(user_tz or "Asia/Shanghai")
+        except Exception:
+            tz_obj = ZoneInfo("Asia/Shanghai")
+        ep_parts: list[str] = []
+        used = 0
+        for ep in ep_list[:2]:
+            ts_label = ""
+            if ep.ended_at or ep.started_at:
+                ts_label = datetime.datetime.fromtimestamp(ep.ended_at or ep.started_at, tz=tz_obj).strftime("%m-%d %H:%M")
+            body = (ep.content or "").strip()
+            if len(body) > 350:
+                body = body[:349].rstrip() + "…"
+            blk = f"[{ts_label}] {body}" if ts_label else body
+            if ep_parts and used + len(blk) > 700:
+                break
+            ep_parts.append(blk)
+            used += len(blk)
+        if ep_parts:
+            lines.append("【本轮新增过往片段（仅高相关参考）】\n" + "\n".join(ep_parts))
+
+    ref_bits: list[str] = []
+    if quoted_ref is not None:
+        q_img = f" [图注: {quoted_ref.image_note}]" if quoted_ref.image_note else ""
+        ref_bits.append(f"引用（{quoted_ref.sender_label}）：{quoted_ref.content}{q_img}")
+    elif quoted_raw_text:
+        ref_bits.append(f"引用：{quoted_raw_text}")
+    if image_status.startswith("available:"):
+        ref_bits.append(f"新附原图 {image_status}，请按画面回答。")
+    elif image_status == "unavailable":
+        ref_bits.append("引用/附带的新图未拿到原图，若非已看过的图请明确说没看到勿猜图。")
+    if ref_bits:
+        lines.append("【引用与图片】" + "；".join(ref_bits))
+
+    if allow_native_web_search:
+        if suggest_web_search:
+            lines.append("【联网】本轮涉最新外部信息，请先调内置 search_web 查证后再自然回答（禁用其他工具）。")
+        else:
+            lines.append("【联网】需核实实时/最新事实时可调 search_web（禁用其他工具）。")
+    else:
+        lines.append("【工具】已关闭全部工具调用。")
+
+    if rewrite_feedback and rewrite_feedback.strip():
+        lines.append(f"【内部纠偏】{rewrite_feedback.strip()}（勿提及刚才说错或审校）")
+
+    eff_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")
+    if eff_mode != "blocked":
+        stk_labels = []
+        for item in available_stickers:
+            if isinstance(item, StickerRecord):
+                hint = "｜".join(p for p in (item.tags, item.scene) if p)
+                stk_labels.append(f"{item.alias}（{hint}）" if hint else item.alias)
+            else:
+                stk_labels.append(str(item))
+        stk_str = "、".join(stk_labels) if stk_labels else "（无）"
+        if eff_mode == "soft_cooldown":
+            lines.append(f"【表情包·软冷却】默认留空\"\"，仅绝佳名场面破例选1张：{stk_str}")
+        else:
+            lines.append(f"【表情包】默认留空\"\"，情绪贴合时选1张：{stk_str}")
+    else:
+        lines.append("【表情包·硬休息】本轮 sticker 必须为 \"\"。")
+
+    mem_hint = "有长期价值可 add/update，否则 action=\"none\"" if allow_memory_write else "本轮禁写记忆，action 必须为 \"none\""
+    lines.append(f"【当前消息（{sender_label}）】{current_text}")
+    lines.append(
+        "沿用人设与前文约定，仅输出合法 JSON："
+        "{\"reply\": [\"气泡（闲聊自然分1~3条或单条饱满，正经问答仅1条完整长文）\"], "
+        "\"sticker\": \"\", \"memory_op\": {\"action\": \"none|add|update\", \"target_id\": null, \"content\": \"\"}}"
+        f"（记忆：{mem_hint}）。"
+    )
+    return PromptBundle(prompt_text="\n".join(lines), schema=schema)
 
 
 def _extract_json_object(raw_text: str) -> dict:

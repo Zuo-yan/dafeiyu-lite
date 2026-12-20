@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 from ..guardrails import QuotaSnapshot
 
@@ -22,6 +23,7 @@ class ReplyRequest:
     allow_sticker_hint: bool = False
     reset_scope: bool = False
     model_override: str = ""
+    full_prompt_fallback: str = ""
 
 
 @dataclass(slots=True)
@@ -77,3 +79,36 @@ class LLMBackend(ABC):
     ) -> tuple[str, str, float, dict]:
         """执行独立轻量文本补全（供后置复核等旁路任务复用常驻后端，默认未实现）。"""
         raise NotImplementedError(f"{type(self).__name__} 未实现 complete_text")
+
+    def has_warm_session(
+        self,
+        scope_key: str,
+        *,
+        target_model: str,
+        persona_hash: str,
+        max_age_sec: float,
+        max_tokens: int,
+        max_turns: int,
+    ) -> bool:
+        """判断指定作用域是否已存在可安全复用的热窗口（默认不支持增量模式）。"""
+        return False
+
+    def get_session_snapshot(self, scope_key: str) -> dict:
+        """返回指定作用域当前会话窗口的非敏感状态快照。"""
+        return {"warm": False}
+
+    def record_session_injection(
+        self,
+        scope_key: str,
+        *,
+        persona_hash: str,
+        memory_ids: Iterable[int] = (),
+        episode_ids: Iterable[int] = (),
+        has_images: bool = False,
+    ) -> None:
+        """记录本轮已成功注入热窗口的记忆/情景 ID，供后续增量去重。"""
+        return None
+
+    def get_session_injected_ids(self, scope_key: str) -> tuple[set[int], set[int]]:
+        """返回指定作用域当前热窗口已注入过的 (memory_ids, episode_ids)。"""
+        return set(), set()

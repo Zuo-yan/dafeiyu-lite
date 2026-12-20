@@ -102,6 +102,10 @@ class WebUIServer:
         app.router.add_post("/api/memories", self._handle_add_memory)
         app.router.add_patch("/api/memories/{mid}", self._handle_update_memory)
         app.router.add_delete("/api/memories/{mid}", self._handle_delete_memory)
+        app.router.add_get("/api/memory/lifecycle", self._handle_get_memory_lifecycle)
+        app.router.add_post("/api/memory/compact", self._handle_compact_memory)
+        app.router.add_post("/api/memory/consolidate", self._handle_consolidate_memory)
+        app.router.add_post("/api/memory/consolidation-logs/{log_id}/revert", self._handle_revert_consolidation)
 
         app.router.add_get("/api/turns", self._handle_list_turns)
         app.router.add_delete("/api/turns", self._handle_clear_turns)
@@ -444,6 +448,44 @@ class WebUIServer:
         scope_key = request.query.get("scope", "").strip()
         ok = self.hub.store.archive_memory(scope_key, mid)
         return web.json_response({"ok": ok})
+
+    async def _handle_get_memory_lifecycle(self, request: web.Request) -> web.Response:
+        scope_key = request.query.get("scope", "").strip()
+        if not scope_key:
+            scopes = self.hub.store.list_scopes()
+            scope_key = scopes[0]["scope_key"] if scopes else "group:guowang_fuxian"
+        return web.json_response(self.hub.get_memory_lifecycle_status(scope_key))
+
+    async def _handle_compact_memory(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        scope_key = str((body or {}).get("scope_key") or "").strip()
+        if not scope_key:
+            return web.json_response({"ok": False, "error": "缺少 scope_key"}, status=400)
+        try:
+            res = await self.hub.trigger_scope_compaction(scope_key)
+            return web.json_response(res)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_consolidate_memory(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        scope_key = str((body or {}).get("scope_key") or "").strip()
+        if not scope_key:
+            return web.json_response({"ok": False, "error": "缺少 scope_key"}, status=400)
+        try:
+            res = await self.hub.trigger_scope_consolidation(scope_key)
+            return web.json_response(res)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_revert_consolidation(self, request: web.Request) -> web.Response:
+        log_id = int(request.match_info["log_id"])
+        body = await request.json() if request.can_read_body else {}
+        scope_key = str((body or {}).get("scope_key") or request.query.get("scope", "") or "").strip()
+        if not scope_key:
+            return web.json_response({"ok": False, "error": "缺少 scope_key"}, status=400)
+        res = self.hub.revert_consolidation(scope_key, log_id)
+        return web.json_response(res, status=200 if res.get("ok") else 404)
 
     async def _handle_list_turns(self, request: web.Request) -> web.Response:
         scope_key = request.query.get("scope", "").strip()

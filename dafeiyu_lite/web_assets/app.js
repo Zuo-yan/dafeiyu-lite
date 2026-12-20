@@ -292,29 +292,26 @@ function quotaRing(radius, percent, threshold, style) {
   const track = `<circle cx="64" cy="64" r="${radius}" class="dial-track"/>`;
   if (percent === null) return track;
   const arc = percent > 0 ? `<circle cx="64" cy="64" r="${radius}" class="${style}" pathLength="100" stroke-dasharray="${percent} 100"/>` : '';
-  return `${track}${arc}<path d="M${64 + radius - 4} 64h8" transform="rotate(${threshold * 3.6} 64 64)" class="dial-mark"/>`;
+  return `${track}${arc}`;
 }
 
-function quotaWindow(label, percent, threshold, reset, theme) {
-  const color = getBarColorClass(percent ?? 100, threshold, theme);
+function quotaWindow(label, percent, reset, theme) {
+  const color = getBarColorClass(percent ?? 100, 0, theme);
   return `<div class="pool-metric">
     <div class="pool-metric-row"><span>${label}</span><strong>${percent === null ? '—' : percent + '%'}</strong></div>
-    <div class="progress-track"><div class="progress-fill ${color}" style="width:${percent ?? 0}%"></div>
-      <i class="progress-threshold" style="left:${threshold}%" title="熔断阈值 ${threshold}%"></i></div>
+    <div class="progress-track"><div class="progress-fill ${color}" style="width:${percent ?? 0}%"></div></div>
     <div class="pool-reset">${reset ? esc(formatResetTime(reset)) : percent === null ? '等待配额数据' : '暂无重置时间'}</div>
   </div>`;
 }
 
 function renderQuota(quota) {
   const s = state.status;
-  const min5h = Number(s?.guardrails?.min_five_hour_remaining_pct ?? 10);
-  const minWk = Number(s?.guardrails?.min_weekly_remaining_pct ?? 15);
-  $('ov-threshold-tip').textContent = `熔断线　5 小时 < ${min5h}%　·　本周 < ${minWk}%`;
+  $('ov-threshold-tip').textContent = '双池配额实时观测（已移除 10% 强制熔断，0% 耗尽优先跨池容灾）';
 
   const liveKey = s?.backend === 'codex_app_server' ? 'claude' : quota?.active_pool || getPoolKeyForModel(s?.model);
   const previewKey = state.selectedModel && (state.selectedBackend === 'codex_app_server' ? 'claude' : getPoolKeyForModel(state.selectedModel));
   const pools = quota?.pools?.length ? quota.pools : quota ? [{ ...quota, key: liveKey }] : [];
-  window.DafeiyuPet?.syncQuota?.(quota, { min5h, minWk, liveKey });
+  window.DafeiyuPet?.syncQuota?.(quota, { min5h: 0, minWk: 0, liveKey });
   $('quota-pools').innerHTML = ['gemini', 'claude'].map((key) => {
     const data = pools.find((p) => p.key === key);
     const five = quotaPercent(data?.five_hour_remaining_pct);
@@ -328,10 +325,10 @@ function renderQuota(quota) {
       <div class="pool-head"><h3 class="pool-title-line">${poolLogo}<span>${name}</span> <small>模型池</small></h3><span class="pool-state"><i></i>${status}</span></div>
       <div class="pool-body"><div class="dial">
         <svg viewBox="0 0 128 128" aria-hidden="true"><circle class="dial-ticks" cx="64" cy="64" r="60" pathLength="120" stroke-dasharray=".5 1.5"/>
-        <g transform="rotate(-90 64 64)">${quotaRing(52, five, min5h, 'dial-five')}${quotaRing(44, week, minWk, 'dial-week')}</g></svg>
+        <g transform="rotate(-90 64 64)">${quotaRing(52, five, 0, 'dial-five')}${quotaRing(44, week, 0, 'dial-week')}</g></svg>
         <div class="dial-readout"><b>${five ?? '—'}${five === null ? '' : '<small>%</small>'}</b><span>5h 剩余</span></div>
-      </div><div class="pool-windows">${quotaWindow('5 小时剩余', five, min5h, data?.five_hour_reset_at, key)}
-        ${quotaWindow('本周剩余', week, minWk, data?.weekly_reset_at, key)}</div></div>
+      </div><div class="pool-windows">${quotaWindow('5 小时剩余', five, data?.five_hour_reset_at, key)}
+        ${quotaWindow('本周剩余', week, data?.weekly_reset_at, key)}</div></div>
     </article>`;
   }).join('');
 }
@@ -1277,6 +1274,7 @@ async function deleteEditingSticker() {
 const MEMORY_SOURCE_META = {
   learned: { label: '自主学习', cls: 'learned' },
   manual: { label: '手动添加', cls: 'manual' },
+  consolidated: { label: '整理归纳', cls: 'gemini' },
   legacy: { label: '历史导入', cls: '' },
 };
 
@@ -1301,7 +1299,138 @@ function renderScopes(scopes) {
 
 async function loadScopeData() {
   if (!state.selectedScope) return;
-  await Promise.all([loadMemories(), loadTurns()]);
+  await Promise.all([loadMemories(), loadTurns(), loadMemoryLifecycle()]);
+}
+
+function renderMemoryLifecycle(data) {
+  if (!data) return;
+  const w = data.window || {};
+  const sm = data.summary || {};
+  const vol = data.volume || {};
+  const logs = Array.isArray(data.logs) ? data.logs : [];
+  if ($('mem-window-badge')) {
+    const stateText = w.warm ? `热窗 · ${w.turns_in_window || 0}/${w.max_turns || 25}轮 · ${w.tokens || 0}tok` : `冷窗 · 待压缩 ${sm.pending_turns || 0} 轮`;
+    $('mem-window-badge').textContent = stateText;
+    $('mem-window-badge').className = `badge tabular ${w.warm ? 'ok' : 'gemini'}`;
+  }
+  if ($('mem-volume-badge')) {
+    const over = vol.count >= vol.min_memories || vol.total_chars >= vol.min_chars;
+    $('mem-volume-badge').textContent = `非置顶 ${vol.count ?? 0}/${vol.min_memories ?? 100} 条 · ${vol.total_chars ?? 0}/${vol.min_chars ?? 8000} 字`;
+    $('mem-volume-badge').className = `badge tabular ${over ? 'warn' : ''}`;
+  }
+  if ($('mem-rolling-summary')) {
+    if (sm.text) {
+      const coolTag = sm.cooled ? '（已降温归档，新窗不再常驻注入）' : `（已压缩 ${sm.turns_compacted || 0} 轮，待压缩 ${sm.pending_turns || 0} 轮）`;
+      $('mem-rolling-summary').textContent = `${sm.text} ${coolTag}`;
+    } else {
+      $('mem-rolling-summary').textContent = `暂无滚动压缩摘要（当前待压缩 ${sm.pending_turns || 0} 轮）`;
+    }
+  }
+  if ($('mem-logs-count')) $('mem-logs-count').textContent = logs.length;
+  const box = $('consolidation-logs-list');
+  if (!box) return;
+  if (!logs.length) {
+    box.innerHTML = '<div class="empty-state">暂无整理记录</div>';
+    return;
+  }
+  box.innerHTML = logs.map((lg) => {
+    const actText = lg.action === 'merge' ? `合并 ${lg.source_ids.map((id) => `#${id}`).join(',')} → #${lg.new_memory_id}` : `归档 ${lg.source_ids.map((id) => `#${id}`).join(',')}`;
+    const btnHtml = lg.reverted
+      ? '<span class="badge">已撤销</span>'
+      : `<button type="button" class="btn btn-secondary btn-sm" data-log-revert="${lg.id}">撤销还原</button>`;
+    return `
+      <div class="backup-item">
+        <div>
+          <div class="backup-time tabular">${esc(actText)}</div>
+          <div class="backup-meta tabular">${esc(formatEpoch(lg.created_at))} · ${esc(lg.reason || '定期整理')}</div>
+        </div>
+        ${btnHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+async function loadMemoryLifecycle() {
+  const scope = state.selectedScope;
+  if (!scope) return;
+  try {
+    const d = await api(`/api/memory/lifecycle?scope=${encodeURIComponent(scope)}`);
+    if (state.selectedScope !== scope) return;
+    renderMemoryLifecycle(d);
+  } catch {
+    if ($('mem-window-badge')) $('mem-window-badge').textContent = '窗口：读取失败';
+  }
+}
+
+async function triggerCompactScope() {
+  const scope = state.selectedScope;
+  const btn = $('btn-mem-compact');
+  if (!scope || !btn) return;
+  btn.disabled = true;
+  btn.textContent = '正在压缩…';
+  try {
+    const res = await api('/api/memory/compact', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope_key: scope }),
+    });
+    if (res.lifecycle) renderMemoryLifecycle(res.lifecycle);
+    if (res.skipped) {
+      showToast(`已跳过压缩：${res.reason || '无新对话'}`, 'ok');
+    } else {
+      showToast(`压缩完成：${res.turns_compacted || 0} 轮 → ${res.summary_chars || 0} 字（新学 ${res.memories_added || 0} · 更新 ${res.memories_updated || 0} · 去重 ${res.memories_deduped || 0}）`, 'ok');
+      await loadMemories();
+    }
+  } catch (e) {
+    showToast(`压缩失败：${e.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '立即压缩窗口';
+  }
+}
+
+async function triggerConsolidateScope() {
+  const scope = state.selectedScope;
+  const btn = $('btn-mem-consolidate');
+  if (!scope || !btn) return;
+  btn.disabled = true;
+  btn.textContent = '正在整理…';
+  try {
+    const res = await api('/api/memory/consolidate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope_key: scope }),
+    });
+    if (res.lifecycle) renderMemoryLifecycle(res.lifecycle);
+    if (res.skipped) {
+      showToast(`已跳过整理：${res.reason || '数量不足'}`, 'ok');
+    } else {
+      showToast(`整理完成：合并 ${res.merges || 0} 组 · 归档 ${res.archives || 0} 条（可在下方随时撤销）`, 'ok');
+      await loadMemories();
+    }
+  } catch (e) {
+    showToast(`整理失败：${e.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '立即整理归纳';
+  }
+}
+
+async function revertConsolidationLog(logId) {
+  const scope = state.selectedScope;
+  if (!scope || !logId) return;
+  try {
+    const res = await api(`/api/memory/consolidation-logs/${logId}/revert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope_key: scope }),
+    });
+    if (res.lifecycle) renderMemoryLifecycle(res.lifecycle);
+    showToast(res.ok ? `已撤销整理记录 #${logId} 并还原原记忆` : '未找到可撤销记录', res.ok ? 'ok' : 'err');
+    if (res.ok) await loadMemories();
+  } catch (e) {
+    showToast(`撤销失败：${e.message}`, 'err');
+  }
 }
 
 function updateMemorySourceCounts(counts, pinnedCount) {
@@ -1634,10 +1763,18 @@ function applyGuardrailFields(g) {
   $('gr-top-k').value = g.top_k_memories;
   $('gr-media-win').value = g.media_link_window_sec;
   $('gr-model-cooldown').value = g.model_cooldown_sec ?? 120;
-  $('gr-min-5h').value = g.min_five_hour_remaining_pct;
-  $('gr-min-wk').value = g.min_weekly_remaining_pct;
   $('gr-max-stk').value = g.max_sticker_candidates;
   $('gr-stk-gap').value = g.sticker_min_gap_turns ?? 2;
+  if ($('gr-incremental-window')) $('gr-incremental-window').checked = g.incremental_window_enabled !== false;
+  if ($('gr-consolidation-enabled')) $('gr-consolidation-enabled').checked = g.consolidation_enabled !== false;
+  if ($('gr-window-max-tokens')) $('gr-window-max-tokens').value = g.window_max_tokens ?? 30000;
+  if ($('gr-window-max-turns')) $('gr-window-max-turns').value = g.window_max_turns ?? 25;
+  if ($('gr-window-max-age')) $('gr-window-max-age').value = g.window_max_age_hours ?? 48;
+  if ($('gr-compact-idle-min')) $('gr-compact-idle-min').value = g.compact_idle_minutes ?? 30;
+  if ($('gr-compact-min-turns')) $('gr-compact-min-turns').value = g.compact_min_new_turns ?? 8;
+  if ($('gr-consolidate-min-mem')) $('gr-consolidate-min-mem').value = g.consolidate_min_memories ?? 100;
+  if ($('gr-consolidate-min-chars')) $('gr-consolidate-min-chars').value = g.consolidate_min_chars ?? 8000;
+  if ($('gr-consolidation-model')) $('gr-consolidation-model').value = g.consolidation_model || '';
   $('gr-bot-loc').value = g.bot_location_label || '';
   $('gr-bot-tz').value = g.bot_timezone || 'America/Los_Angeles';
   $('gr-user-loc').value = g.user_location_label || '';
@@ -2017,10 +2154,18 @@ async function saveGuardrails() {
         top_k_memories: Number($('gr-top-k').value),
         media_link_window_sec: Number($('gr-media-win').value),
         model_cooldown_sec: Number($('gr-model-cooldown').value),
-        min_five_hour_remaining_pct: Number($('gr-min-5h').value),
-        min_weekly_remaining_pct: Number($('gr-min-wk').value),
         max_sticker_candidates: Number($('gr-max-stk').value),
         sticker_min_gap_turns: Number($('gr-stk-gap').value),
+        incremental_window_enabled: !!$('gr-incremental-window')?.checked,
+        consolidation_enabled: !!$('gr-consolidation-enabled')?.checked,
+        window_max_tokens: Number($('gr-window-max-tokens')?.value || 30000),
+        window_max_turns: Number($('gr-window-max-turns')?.value || 25),
+        window_max_age_hours: Number($('gr-window-max-age')?.value || 48),
+        compact_idle_minutes: Number($('gr-compact-idle-min')?.value || 30),
+        compact_min_new_turns: Number($('gr-compact-min-turns')?.value || 8),
+        consolidate_min_memories: Number($('gr-consolidate-min-mem')?.value || 100),
+        consolidate_min_chars: Number($('gr-consolidate-min-chars')?.value || 8000),
+        consolidation_model: $('gr-consolidation-model')?.value.trim() || '',
         bot_location_label: $('gr-bot-loc').value.trim(),
         bot_timezone: $('gr-bot-tz').value.trim(),
         user_location_label: $('gr-user-loc').value.trim(),
@@ -2144,7 +2289,9 @@ async function sendSandbox() {
     } else if (vs && vs.skipped_by_breaker) {
       vecNote = ' · 向量冷却(FTS5)';
     }
-    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(bubbleNote)}${esc(vecNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    const win = res.window;
+    const winNote = win ? (win.mode === 'delta' ? ` · 增量窗#${win.turns_in_window || 2}` : ' · 新窗首轮') : '';
+    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(revNote)}${esc(memNote)}</div>`;
     if (bubbles.length > 1) {
       thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
       bubbles.slice(1).forEach((textItem, idx) => {
@@ -2338,6 +2485,12 @@ function bindEvents() {
     loadMemories();
   });
   $('btn-mem-refresh').addEventListener('click', () => loadScopeData());
+  $('btn-mem-compact')?.addEventListener('click', triggerCompactScope);
+  $('btn-mem-consolidate')?.addEventListener('click', triggerConsolidateScope);
+  $('consolidation-logs-list')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-log-revert]');
+    if (btn) revertConsolidationLog(Number(btn.dataset.logRevert));
+  });
   $('btn-mem-search').addEventListener('click', loadMemories);
   $('mem-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadMemories(); });
   $('btn-mem-add').addEventListener('click', addMemory);

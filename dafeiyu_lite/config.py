@@ -21,6 +21,16 @@ DEFAULT_EMBEDDING_DIM = 768
 DEFAULT_EPISODE_MIN_SCORE = 0.65
 DEFAULT_MEMORY_DEDUP_THRESHOLD = 0.88
 
+# 长寿命 ACP 窗口、后台热压缩与定期记忆整理默认参数
+DEFAULT_WINDOW_MAX_TOKENS = 30000
+DEFAULT_WINDOW_MAX_TURNS = 25
+DEFAULT_WINDOW_MAX_AGE_HOURS = 48
+DEFAULT_COMPACT_IDLE_MINUTES = 30
+DEFAULT_COMPACT_MIN_NEW_TURNS = 8
+DEFAULT_CONSOLIDATE_MIN_MEMORIES = 100
+DEFAULT_CONSOLIDATE_MIN_CHARS = 8000
+DEFAULT_CONSOLIDATE_MIN_DELTA = 20
+
 # 仅持久化非敏感运行选项，严禁保存任何密钥或 OpenID
 PERSISTED_FIELDS = (
     "backend",
@@ -35,8 +45,6 @@ PERSISTED_FIELDS = (
     "top_k_memories",
     "media_link_window_sec",
     "max_requests_per_hour",
-    "min_five_hour_remaining_pct",
-    "min_weekly_remaining_pct",
     "max_sticker_candidates",
     "sticker_cooldown_turns",
     "sticker_min_gap_turns",
@@ -60,6 +68,17 @@ PERSISTED_FIELDS = (
     "memory_dedup_threshold",
     "sticker_vector_enabled",
     "api_failover_enabled",
+    "incremental_window_enabled",
+    "window_max_tokens",
+    "window_max_turns",
+    "window_max_age_hours",
+    "compact_idle_minutes",
+    "compact_min_new_turns",
+    "consolidation_enabled",
+    "consolidate_min_memories",
+    "consolidate_min_chars",
+    "consolidate_min_delta",
+    "consolidation_model",
 )
 
 
@@ -154,8 +173,6 @@ class AppConfig:
     request_timeout_sec: float = 55.0
 
     quota_cache_ttl_sec: int = 900
-    min_five_hour_remaining_pct: float = 10.0
-    min_weekly_remaining_pct: float = 10.0
     max_requests_per_hour: int = 60
     max_session_tokens: int = 60000
 
@@ -190,6 +207,19 @@ class AppConfig:
     memory_dedup_threshold: float = DEFAULT_MEMORY_DEDUP_THRESHOLD
     sticker_vector_enabled: bool = True
     api_failover_enabled: bool = True
+
+    # 长寿命 ACP 窗口增量瘦身、自动压缩与定期记忆整理配置
+    incremental_window_enabled: bool = True
+    window_max_tokens: int = DEFAULT_WINDOW_MAX_TOKENS
+    window_max_turns: int = DEFAULT_WINDOW_MAX_TURNS
+    window_max_age_hours: int = DEFAULT_WINDOW_MAX_AGE_HOURS
+    compact_idle_minutes: int = DEFAULT_COMPACT_IDLE_MINUTES
+    compact_min_new_turns: int = DEFAULT_COMPACT_MIN_NEW_TURNS
+    consolidation_enabled: bool = True
+    consolidate_min_memories: int = DEFAULT_CONSOLIDATE_MIN_MEMORIES
+    consolidate_min_chars: int = DEFAULT_CONSOLIDATE_MIN_CHARS
+    consolidate_min_delta: int = DEFAULT_CONSOLIDATE_MIN_DELTA
+    consolidation_model: str = ""
 
     # 表情包库筛选与防刷屏频率控制参数
     max_sticker_candidates: int = 12

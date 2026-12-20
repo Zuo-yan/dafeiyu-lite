@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import array
+import json
 import re
 import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from .embedding_client import content_sha1, cosine_dot, pack_vector, unpack_vector
 
@@ -90,6 +91,34 @@ class EpisodeRecord:
     turn_count: int
     content: str
     score: float = 0.0
+
+
+@dataclass(slots=True)
+class SessionSummaryRecord:
+    """单作用域长寿命窗口的滚动压缩前情提要。"""
+
+    scope_key: str
+    summary: str
+    last_turn_id: int
+    turns_compacted: int
+    window_started_at: float
+    compacted_at: float
+    cooled: bool
+    updated_at: float
+
+
+@dataclass(slots=True)
+class ConsolidationLogRecord:
+    """记忆定期整理归纳留痕记录（支持一键撤销恢复）。"""
+
+    id: int
+    scope_key: str
+    action: str  # "merge" | "archive"
+    source_ids: tuple[int, ...]
+    new_memory_id: int | None
+    reason: str
+    reverted: bool
+    created_at: float
 
 
 @dataclass(slots=True)
@@ -279,6 +308,30 @@ class LiteStore:
                     vec BLOB NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS session_summaries (
+                    scope_key TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL DEFAULT '',
+                    last_turn_id INTEGER NOT NULL DEFAULT 0,
+                    turns_compacted INTEGER NOT NULL DEFAULT 0,
+                    window_started_at REAL NOT NULL DEFAULT 0,
+                    compacted_at REAL NOT NULL DEFAULT 0,
+                    cooled INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS consolidation_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    source_ids_json TEXT NOT NULL,
+                    new_memory_id INTEGER,
+                    reason TEXT NOT NULL DEFAULT '',
+                    reverted INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_consolidation_logs_scope
+                    ON consolidation_logs(scope_key, id DESC);
                 """
             )
             cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)").fetchall()}
@@ -893,7 +946,7 @@ class LiteStore:
 
     def count_memories_by_source(self, scope_key: str, *, status: str = "active") -> dict[str, int]:
         """统计指定作用域各来源活跃记忆条数。"""
-        counts = {"all": 0, "learned": 0, "manual": 0, "legacy": 0}
+        counts = {"all": 0, "learned": 0, "manual": 0, "legacy": 0, "consolidated": 0}
         with closing(self._connect()) as db:
             rows = db.execute(
                 "SELECT source, COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = ? GROUP BY source",
@@ -920,10 +973,11 @@ class LiteStore:
             return bool(cur.rowcount)
 
     def clear_turns(self, scope_key: str) -> int:
-        """清空指定作用域的短期对话轮次与对应历史情景切片。"""
+        """清空指定作用域的短期对话轮次、历史情景切片与滚动前情摘要。"""
         with closing(self._connect()) as db, db:
             cur = db.execute("DELETE FROM turns WHERE scope_key = ?", (scope_key,))
             db.execute("DELETE FROM turn_episodes WHERE scope_key = ?", (scope_key,))
+            db.execute("DELETE FROM session_summaries WHERE scope_key = ?", (scope_key,))
             return int(cur.rowcount)
 
     def list_scopes(self) -> list[dict]:
@@ -1907,6 +1961,354 @@ class LiteStore:
             "stickers_total": stk_total,
             "stickers_indexed": stk_indexed,
         }
+
+    # ---------- 长寿命窗口滚动摘要与增量轮次 ----------
+
+    def get_session_summary(self, scope_key: str) -> SessionSummaryRecord | None:
+        with closing(self._connect()) as db:
+            r = db.execute("SELECT * FROM session_summaries WHERE scope_key = ?", (scope_key,)).fetchone()
+        if not r:
+            return None
+        return SessionSummaryRecord(
+            scope_key=str(r["scope_key"]),
+            summary=str(r["summary"] or ""),
+            last_turn_id=int(r["last_turn_id"] or 0),
+            turns_compacted=int(r["turns_compacted"] or 0),
+            window_started_at=float(r["window_started_at"] or 0.0),
+            compacted_at=float(r["compacted_at"] or 0.0),
+            cooled=bool(r["cooled"]),
+            updated_at=float(r["updated_at"] or 0.0),
+        )
+
+    def save_session_summary(
+        self,
+        scope_key: str,
+        *,
+        summary: str,
+        last_turn_id: int,
+        turns_compacted: int,
+        window_started_at: float | None = None,
+        cooled: bool = False,
+        now: float | None = None,
+    ) -> SessionSummaryRecord:
+        ts = time.time() if now is None else float(now)
+        win_start = ts if window_started_at is None else float(window_started_at)
+        clean = (summary or "").strip()[:600]
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """
+                INSERT OR REPLACE INTO session_summaries (
+                    scope_key, summary, last_turn_id, turns_compacted,
+                    window_started_at, compacted_at, cooled, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    scope_key,
+                    clean,
+                    int(last_turn_id),
+                    int(turns_compacted),
+                    win_start,
+                    ts,
+                    int(bool(cooled)),
+                    ts,
+                ),
+            )
+        rec = self.get_session_summary(scope_key)
+        assert rec is not None
+        return rec
+
+    def mark_session_summary_cooled(self, scope_key: str, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """
+                INSERT INTO session_summaries (
+                    scope_key, summary, last_turn_id, turns_compacted,
+                    window_started_at, compacted_at, cooled, updated_at
+                ) VALUES (?, '', 0, 0, ?, ?, 1, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    cooled = 1,
+                    window_started_at = excluded.window_started_at,
+                    updated_at = excluded.updated_at
+                """,
+                (scope_key, ts, ts, ts),
+            )
+
+    def latest_turn_id(self, scope_key: str) -> int:
+        with closing(self._connect()) as db:
+            r = db.execute("SELECT MAX(id) FROM turns WHERE scope_key = ?", (scope_key,)).fetchone()
+        return int(r[0] or 0) if r else 0
+
+    def latest_turn_time(self, scope_key: str) -> float:
+        with closing(self._connect()) as db:
+            r = db.execute("SELECT MAX(created_at) FROM turns WHERE scope_key = ?", (scope_key,)).fetchone()
+        return float(r[0] or 0.0) if r else 0.0
+
+    def count_turns_since(self, scope_key: str, after_turn_id: int) -> int:
+        with closing(self._connect()) as db:
+            r = db.execute(
+                "SELECT COUNT(*) FROM turns WHERE scope_key = ? AND id > ?",
+                (scope_key, int(after_turn_id)),
+            ).fetchone()
+        return int(r[0] or 0) if r else 0
+
+    def turns_after_id(self, scope_key: str, after_turn_id: int, *, limit: int = 60) -> list[tuple[int, TurnRecord]]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
+                       content, image_note, sticker, created_at
+                FROM turns
+                WHERE scope_key = ? AND id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (scope_key, int(after_turn_id), max(1, int(limit))),
+            ).fetchall()
+        return [
+            (
+                int(r["id"]),
+                TurnRecord(
+                    role=r["role"],
+                    sender_id=r["sender_id"],
+                    sender_label=r["sender_label"],
+                    msg_id=r["msg_id"],
+                    reply_to_msg_id=r["reply_to_msg_id"],
+                    content=r["content"],
+                    image_note=r["image_note"],
+                    sticker=r["sticker"],
+                    created_at=r["created_at"],
+                ),
+            )
+            for r in rows
+        ]
+
+    # ---------- 定期记忆整理归纳与一键撤销（严格保护 pinned = 1） ----------
+
+    def scope_memory_volume(self, scope_key: str, *, exclude_pinned: bool = True) -> dict:
+        pin_clause = " AND pinned = 0" if exclude_pinned else ""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM memories WHERE scope_key = ? AND status = 'active'{pin_clause}",
+                (scope_key,),
+            ).fetchone()
+            last_row = db.execute(
+                "SELECT MAX(created_at) FROM consolidation_logs WHERE scope_key = ? AND reverted = 0",
+                (scope_key,),
+            ).fetchone()
+            latest_at = float(last_row[0] or 0.0) if last_row else 0.0
+            new_row = db.execute(
+                f"SELECT COUNT(*) FROM memories WHERE scope_key = ? AND status = 'active' AND created_at > ?{pin_clause}",
+                (scope_key, latest_at),
+            ).fetchone()
+        return {
+            "count": int(row[0] or 0) if row else 0,
+            "total_chars": int(row[1] or 0) if row else 0,
+            "latest_consolidation_at": latest_at,
+            "new_since_last": int(new_row[0] or 0) if new_row else 0,
+        }
+
+    def list_active_memories_with_vectors(
+        self,
+        scope_key: str,
+        *,
+        model: str,
+        dim: int,
+        exclude_pinned: bool = True,
+    ) -> list[tuple[MemoryRecord, array.array]]:
+        pin_clause = " AND m.pinned = 0" if exclude_pinned else ""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                f"""
+                SELECT m.*, v.vec AS v_vec
+                FROM memories m
+                LEFT JOIN memory_vectors v
+                  ON v.memory_id = m.id AND v.model = ? AND v.dim = ?
+                WHERE m.scope_key = ? AND m.status = 'active'{pin_clause}
+                ORDER BY m.updated_at ASC, m.id ASC
+                """,
+                (model, int(dim), scope_key),
+            ).fetchall()
+        out: list[tuple[MemoryRecord, array.array]] = []
+        for r in rows:
+            vec = unpack_vector(r["v_vec"]) if r["v_vec"] is not None else array.array("f")
+            out.append((self._row_to_memory(r), vec))
+        return out
+
+    def apply_consolidation_merge(
+        self,
+        scope_key: str,
+        source_ids: Sequence[int],
+        merged_content: str,
+        *,
+        reason: str = "",
+        now: float | None = None,
+    ) -> tuple[int, int] | None:
+        """事务内将同作用域非置顶的多条活跃记忆合并为 1 条并保留软归档与撤销日志。"""
+        clean_text = (merged_content or "").strip()[:240]
+        uniq_ids = list(dict.fromkeys(int(mid) for mid in source_ids if isinstance(mid, int) and not isinstance(mid, bool)))
+        if not clean_text or len(uniq_ids) < 2:
+            return None
+        ts = time.time() if now is None else float(now)
+        placeholders = ",".join("?" for _ in uniq_ids)
+        with closing(self._connect()) as db, db:
+            rows = db.execute(
+                f"""
+                SELECT id FROM memories
+                WHERE scope_key = ? AND status = 'active' AND pinned = 0 AND id IN ({placeholders})
+                """,
+                (scope_key, *uniq_ids),
+            ).fetchall()
+            valid_ids = sorted(int(r["id"]) for r in rows)
+            if len(valid_ids) < 2:
+                return None
+
+            # 先标记旧条目为 superseded 并移出检索索引（避免与唯一活跃内容索引冲突）
+            vp = ",".join("?" for _ in valid_ids)
+            db.execute(
+                f"UPDATE memories SET status = 'superseded', updated_at = ? WHERE id IN ({vp})",
+                (ts, *valid_ids),
+            )
+            db.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({vp})", valid_ids)
+            db.execute(f"DELETE FROM memory_vectors WHERE memory_id IN ({vp})", valid_ids)
+
+            toks = _tokenize_zh(clean_text)
+            cur = db.execute(
+                """
+                INSERT INTO memories (
+                    scope_key, source, category, content, tokens, status, supersedes_id,
+                    pinned, trigger_tags, created_at, updated_at
+                ) VALUES (?, 'consolidated', 'consolidated', ?, ?, 'active', ?, 0, '', ?, ?)
+                """,
+                (scope_key, clean_text, toks, valid_ids[0], ts, ts),
+            )
+            new_id = int(cur.lastrowid)
+            db.execute(
+                "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
+                (new_id, scope_key, toks),
+            )
+            log_cur = db.execute(
+                """
+                INSERT INTO consolidation_logs (
+                    scope_key, action, source_ids_json, new_memory_id, reason, reverted, created_at
+                ) VALUES (?, 'merge', ?, ?, ?, 0, ?)
+                """,
+                (scope_key, json.dumps(valid_ids), new_id, (reason or "").strip()[:160], ts),
+            )
+            return new_id, int(log_cur.lastrowid)
+
+    def apply_consolidation_archive(
+        self,
+        scope_key: str,
+        memory_id: int,
+        *,
+        reason: str = "",
+        now: float | None = None,
+    ) -> int | None:
+        """事务内软归档同作用域非置顶过期记忆并记录可撤销日志。"""
+        ts = time.time() if now is None else float(now)
+        mid = int(memory_id)
+        with closing(self._connect()) as db, db:
+            row = db.execute(
+                "SELECT id FROM memories WHERE id = ? AND scope_key = ? AND status = 'active' AND pinned = 0",
+                (mid, scope_key),
+            ).fetchone()
+            if not row:
+                return None
+            db.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (ts, mid))
+            db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mid,))
+            db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (mid,))
+            log_cur = db.execute(
+                """
+                INSERT INTO consolidation_logs (
+                    scope_key, action, source_ids_json, new_memory_id, reason, reverted, created_at
+                ) VALUES (?, 'archive', ?, NULL, ?, 0, ?)
+                """,
+                (scope_key, json.dumps([mid]), (reason or "").strip()[:160], ts),
+            )
+            return int(log_cur.lastrowid)
+
+    def list_consolidation_logs(self, scope_key: str, *, limit: int = 30) -> list[ConsolidationLogRecord]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT * FROM consolidation_logs
+                WHERE scope_key = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (scope_key, max(1, int(limit))),
+            ).fetchall()
+        out: list[ConsolidationLogRecord] = []
+        for r in rows:
+            try:
+                raw_ids = json.loads(str(r["source_ids_json"] or "[]"))
+                sids = tuple(int(x) for x in raw_ids if isinstance(x, int))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                sids = ()
+            out.append(
+                ConsolidationLogRecord(
+                    id=int(r["id"]),
+                    scope_key=str(r["scope_key"]),
+                    action=str(r["action"]),
+                    source_ids=sids,
+                    new_memory_id=int(r["new_memory_id"]) if r["new_memory_id"] is not None else None,
+                    reason=str(r["reason"] or ""),
+                    reverted=bool(r["reverted"]),
+                    created_at=float(r["created_at"] or 0.0),
+                )
+            )
+        return out
+
+    def revert_consolidation_log(self, scope_key: str, log_id: int) -> bool:
+        """一键撤销指定整理日志：还原原记忆与 FTS5 索引，软归档合并产出的新记忆。"""
+        ts = time.time()
+        with closing(self._connect()) as db, db:
+            row = db.execute(
+                "SELECT * FROM consolidation_logs WHERE id = ? AND scope_key = ? AND reverted = 0",
+                (int(log_id), scope_key),
+            ).fetchone()
+            if not row:
+                return False
+            action = str(row["action"])
+            new_mid = int(row["new_memory_id"]) if row["new_memory_id"] is not None else None
+            try:
+                sids = [int(x) for x in json.loads(str(row["source_ids_json"] or "[]")) if isinstance(x, int)]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                sids = []
+
+            if action == "merge" and new_mid is not None:
+                db.execute(
+                    "UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND scope_key = ?",
+                    (ts, new_mid, scope_key),
+                )
+                db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (new_mid,))
+                db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (new_mid,))
+
+            for sid in sids:
+                m_row = db.execute(
+                    "SELECT id, content, trigger_tags FROM memories WHERE id = ? AND scope_key = ?",
+                    (sid, scope_key),
+                ).fetchone()
+                if not m_row:
+                    continue
+                toks = _tokenize_zh(f"{m_row['content']} {m_row['trigger_tags'] or ''}".strip())
+                try:
+                    db.execute(
+                        "UPDATE memories SET status = 'active', tokens = ?, updated_at = ? WHERE id = ?",
+                        (toks, ts, sid),
+                    )
+                    db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (sid,))
+                    db.execute(
+                        "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
+                        (sid, scope_key, toks),
+                    )
+                except sqlite3.IntegrityError:
+                    # 极少数已有完全相同内容处于活跃态时跳过冲突恢复
+                    continue
+
+            db.execute("UPDATE consolidation_logs SET reverted = 1 WHERE id = ?", (int(log_id),))
+            return True
 
     @staticmethod
     def _row_to_sticker(row: sqlite3.Row) -> StickerRecord:
