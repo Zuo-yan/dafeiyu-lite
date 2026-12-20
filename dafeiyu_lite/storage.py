@@ -28,6 +28,29 @@ class TurnRecord:
     image_note: str
     sticker: str
     created_at: float
+    id: int = 0
+    media_files: tuple[str, ...] = ()
+
+
+def _parse_media_files(raw: str | None) -> tuple[str, ...]:
+    """解析 turns.media_files JSON 数组并过滤非法路径片段。"""
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    clean: list[str] = []
+    for item in parsed:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or "/" in name or "\\" in name or Path(name).name != name:
+            continue
+        clean.append(name)
+    return tuple(clean)
 
 
 @dataclass(slots=True)
@@ -208,6 +231,7 @@ class LiteStore:
                     reply_to_msg_id TEXT NOT NULL DEFAULT '',
                     content TEXT NOT NULL,
                     image_note TEXT NOT NULL DEFAULT '',
+                    media_files TEXT NOT NULL DEFAULT '',
                     sticker TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL
                 );
@@ -343,6 +367,9 @@ class LiteStore:
                 "CREATE INDEX IF NOT EXISTS idx_memories_scope_pinned "
                 "ON memories(scope_key, status, pinned DESC, updated_at DESC, id DESC)"
             )
+            turn_cols = {row["name"] for row in db.execute("PRAGMA table_info(turns)").fetchall()}
+            if "media_files" not in turn_cols:
+                db.execute("ALTER TABLE turns ADD COLUMN media_files TEXT NOT NULL DEFAULT ''")
 
     # ---------- 绑定与简单键值状态 ----------
 
@@ -377,19 +404,38 @@ class LiteStore:
         msg_id: str = "",
         reply_to_msg_id: str = "",
         image_note: str = "",
+        media_files: Sequence[str] = (),
         sticker: str = "",
         created_at: float | None = None,
     ) -> None:
         ts = time.time() if created_at is None else float(created_at)
+        clean_media = [
+            name
+            for raw in media_files
+            if (name := str(raw or "").strip()) and "/" not in name and "\\" not in name and Path(name).name == name
+        ]
+        media_json = json.dumps(clean_media, ensure_ascii=False) if clean_media else ""
         with closing(self._connect()) as db, db:
             db.execute(
                 """
                 INSERT INTO turns (
                     scope_key, role, sender_id, sender_label, msg_id,
-                    reply_to_msg_id, content, image_note, sticker, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reply_to_msg_id, content, image_note, media_files, sticker, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (scope_key, role, sender_id, sender_label, msg_id, reply_to_msg_id, content, image_note, sticker, ts),
+                (
+                    scope_key,
+                    role,
+                    sender_id,
+                    sender_label,
+                    msg_id,
+                    reply_to_msg_id,
+                    content,
+                    image_note,
+                    media_json,
+                    sticker,
+                    ts,
+                ),
             )
             if msg_id:
                 db.execute(
@@ -405,8 +451,8 @@ class LiteStore:
         with closing(self._connect()) as db:
             rows = db.execute(
                 """
-                SELECT role, sender_id, sender_label, msg_id, reply_to_msg_id,
-                       content, image_note, sticker, created_at
+                SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
+                       content, image_note, media_files, sticker, created_at
                 FROM turns
                 WHERE scope_key = ?
                 ORDER BY id DESC
@@ -425,9 +471,138 @@ class LiteStore:
                 image_note=r["image_note"],
                 sticker=r["sticker"],
                 created_at=r["created_at"],
+                id=int(r["id"]),
+                media_files=_parse_media_files(r["media_files"]),
             )
             for r in reversed(rows)
         ]
+
+    def count_turns(self, scope_key: str) -> int:
+        """返回指定作用域的历史对话总条数。"""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT COUNT(*) AS cnt FROM turns WHERE scope_key = ?", (scope_key,)).fetchone()
+            return int(row["cnt"] or 0) if row else 0
+
+    def query_turns_history(
+        self,
+        scope_key: str,
+        *,
+        q: str = "",
+        media: str = "all",
+        before_id: int | None = None,
+        limit: int = 50,
+    ) -> dict:
+        """按作用域、关键词、图片/表情包筛选并游标分页查询全量历史对话（不输入模型上下文）。"""
+        safe_limit = max(1, min(100, int(limit)))
+        media_mode = media if media in ("all", "any", "user_image", "sticker") else "all"
+        q_text = q.strip()
+
+        with closing(self._connect()) as db:
+            stats = db.execute(
+                """
+                SELECT COUNT(*) AS total_count,
+                       SUM(CASE WHEN media_files != '' OR image_note != '' THEN 1 ELSE 0 END) AS image_turn_count,
+                       SUM(CASE WHEN sticker != '' THEN 1 ELSE 0 END) AS sticker_turn_count
+                FROM turns
+                WHERE scope_key = ?
+                """,
+                (scope_key,),
+            ).fetchone()
+            total_count = int((stats["total_count"] if stats else 0) or 0)
+            image_turn_count = int((stats["image_turn_count"] if stats else 0) or 0)
+            sticker_turn_count = int((stats["sticker_turn_count"] if stats else 0) or 0)
+
+            conds = ["scope_key = ?"]
+            params: list[object] = [scope_key]
+            if media_mode == "any":
+                conds.append("(media_files != '' OR image_note != '' OR sticker != '')")
+            elif media_mode == "user_image":
+                conds.append("(media_files != '' OR image_note != '')")
+            elif media_mode == "sticker":
+                conds.append("sticker != ''")
+            if q_text:
+                like = f"%{q_text}%"
+                conds.append("(content LIKE ? OR sender_label LIKE ? OR sticker LIKE ? OR image_note LIKE ?)")
+                params.extend([like, like, like, like])
+            where_sql = " AND ".join(conds)
+
+            frow = db.execute(f"SELECT COUNT(*) AS cnt FROM turns WHERE {where_sql}", params).fetchone()
+            filtered_count = int((frow["cnt"] if frow else 0) or 0)
+
+            page_conds = list(conds)
+            page_params = list(params)
+            if before_id is not None and int(before_id) > 0:
+                page_conds.append("id < ?")
+                page_params.append(int(before_id))
+            page_where = " AND ".join(page_conds)
+            page_params.append(safe_limit + 1)
+            rows = db.execute(
+                f"""
+                SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
+                       content, image_note, media_files, sticker, created_at
+                FROM turns
+                WHERE {page_where}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                page_params,
+            ).fetchall()
+
+        has_more = len(rows) > safe_limit
+        page_rows = rows[:safe_limit]
+        next_before_id = int(page_rows[-1]["id"]) if (has_more and page_rows) else None
+        items = [
+            TurnRecord(
+                role=r["role"],
+                sender_id=r["sender_id"],
+                sender_label=r["sender_label"],
+                msg_id=r["msg_id"],
+                reply_to_msg_id=r["reply_to_msg_id"],
+                content=r["content"],
+                image_note=r["image_note"],
+                sticker=r["sticker"],
+                created_at=r["created_at"],
+                id=int(r["id"]),
+                media_files=_parse_media_files(r["media_files"]),
+            )
+            for r in page_rows
+        ]
+        return {
+            "items": items,
+            "total_count": total_count,
+            "filtered_count": filtered_count,
+            "image_turn_count": image_turn_count,
+            "sticker_turn_count": sticker_turn_count,
+            "has_more": has_more,
+            "next_before_id": next_before_id,
+        }
+
+    def list_scope_media_files(self, scope_key: str) -> list[str]:
+        """列出指定作用域下历史记录引用的全部本地图片文件名。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT media_files FROM turns WHERE scope_key = ? AND media_files != ''",
+                (scope_key,),
+            ).fetchall()
+        files: set[str] = set()
+        for r in rows:
+            files.update(_parse_media_files(r["media_files"]))
+        return sorted(files)
+
+    def all_referenced_media_files(self) -> set[str]:
+        """返回全库所有轮次仍引用的本地图片文件名集合。"""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT media_files FROM turns WHERE media_files != ''").fetchall()
+        files: set[str] = set()
+        for r in rows:
+            files.update(_parse_media_files(r["media_files"]))
+        return files
+
+    def sticker_file_map(self) -> dict[str, str]:
+        """返回 {alias: file_name} 表情包文件映射（轻量单次查询）。"""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT alias, file_name FROM stickers").fetchall()
+        return {str(r["alias"]): str(r["file_name"]) for r in rows}
 
     def turns_since_last_sticker(self, scope_key: str, *, scan_limit: int = 20) -> int | None:
         """统计该作用域最近连续多少次助手回复未发送表情包（从未发过返回 None）。"""

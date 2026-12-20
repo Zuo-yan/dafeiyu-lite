@@ -962,7 +962,7 @@
     let prefix = '钱袋鼓鼓的！当前双池额度超充裕~';
     if (activeMinPct <= Math.max(min5h, minWk)) {
       clip = 'quota_empty';
-      prefix = '呜哇钱袋快见底啦，已接近熔断线！';
+      prefix = '呜哇钱袋快见底啦，快要切去备用池啦！';
     } else if (activeMinPct < 35) {
       clip = 'quota_low';
       prefix = '数了数额度有点紧张，注意省着点烧哦~';

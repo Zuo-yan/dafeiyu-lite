@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import secrets
 import statistics
 import time
 from collections import deque
@@ -23,6 +24,7 @@ from .guardrails import QuotaSnapshot, RateLimiter
 from .memory_lifecycle import ContextCompactor, MemoryConsolidator
 from .persona import build_delta_turn_prompt, build_turn_prompt, load_persona_text, load_reply_schema
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
+from .qq_media import image_extension
 from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone
 from .sticker_seed import seed_stickers_from_manifest
 from .stickers import STICKERS
@@ -1045,6 +1047,71 @@ class RuntimeHub:
             return list(recs), recent_aliases
         return list(STICKERS.keys()), recent_aliases
 
+    def _archive_turn_images(self, images: tuple[Path, ...]) -> tuple[str, ...]:
+        """将入站图片安全归档至 turn_media_dir 供历史记录查看（失败绝不影响主对话）。"""
+        if not images:
+            return ()
+        saved: list[str] = []
+        media_dir = self.config.turn_media_dir
+        try:
+            media_dir.mkdir(parents=True, exist_ok=True)
+            for src in images:
+                try:
+                    if not src.is_file():
+                        continue
+                    data = src.read_bytes()
+                    if not 0 < len(data) <= 8 * 1024 * 1024:
+                        continue
+                    ext = image_extension(data)
+                    if not ext:
+                        continue
+                    fname = f"{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}{ext}"
+                    (media_dir / fname).write_bytes(data)
+                    saved.append(fname)
+                except OSError as err:
+                    logger.warning("Archive turn image skipped (%s): %s", src.name, err)
+            if saved:
+                self._prune_turn_media()
+        except OSError as err:
+            logger.warning("Archive turn images dir error: %s", err)
+        return tuple(saved)
+
+    def _prune_turn_media(self) -> int:
+        """超出 turn_media_max_bytes 磁盘上限时按最旧优先淘汰归档图片。"""
+        media_dir = self.config.turn_media_dir
+        max_bytes = max(0, int(self.config.turn_media_max_bytes))
+        if not media_dir.is_dir() or max_bytes <= 0:
+            return 0
+        entries: list[tuple[float, str, int, Path]] = []
+        total = 0
+        try:
+            for p in media_dir.iterdir():
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, p.name, st.st_size, p))
+                total += st.st_size
+        except OSError:
+            return 0
+        if total <= max_bytes:
+            return 0
+        target = int(max_bytes * 0.9)
+        entries.sort(key=lambda item: (item[0], item[1]))
+        removed = 0
+        for _mtime, _name, size, path in entries:
+            if total <= target:
+                break
+            try:
+                path.unlink()
+                total -= size
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
     async def chat_turn(
         self,
         *,
@@ -1522,6 +1589,7 @@ class RuntimeHub:
 
                 if persist_turns:
                     image_note = f"附带{len(images)}张图" if images else ""
+                    archived_media = self._archive_turn_images(images) if images else ()
                     self.store.append_turn(
                         scope_key,
                         role="user",
@@ -1531,6 +1599,7 @@ class RuntimeHub:
                         reply_to_msg_id=ref_msg_id,
                         content=text,
                         image_note=image_note,
+                        media_files=archived_media,
                     )
                     self.store.append_turn(
                         scope_key,

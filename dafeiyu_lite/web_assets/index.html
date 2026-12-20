@@ -904,8 +904,9 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">最近短期对话轮次 <span id="turn-count-badge" class="badge tabular">0</span></h2>
-                <span class="card-desc">仅展示当前选中作用域 · 最新对话自动聚焦在底部</span>
+                <span id="turn-preview-desc" class="card-desc">展示最近 35 条 · 历史归档不进入模型上下文</span>
               </div>
+              <button id="btn-open-history" class="btn btn-secondary btn-sm" type="button">历史聊天记录</button>
             </div>
             <div id="turn-list" class="turn-list"></div>
           </div>
@@ -1208,6 +1209,49 @@
       <button id="btn-confirm-cancel" class="btn btn-secondary" type="button">取消</button>
       <button id="btn-confirm-ok" class="btn btn-danger" type="button">确认</button>
     </div>
+  </div>
+</div>
+
+<!-- 历史聊天记录浏览器（全量只读归档，不输入模型上下文） -->
+<div id="history-modal" inert aria-labelledby="history-modal-title" class="modal-wrap history-modal-wrap" role="dialog" aria-modal="true" aria-hidden="true">
+  <div class="modal-box history-modal-box">
+    <div class="history-head">
+      <div class="row" style="gap:8px; flex-wrap:wrap; min-width:0;">
+        <h3 id="history-modal-title" class="modal-title" style="margin:0;">历史聊天记录</h3>
+        <span id="hist-scope-badge" class="badge gemini">当前作用域</span>
+        <span id="hist-stats-badge" class="badge tabular">0 条</span>
+      </div>
+      <button id="btn-close-history" class="btn btn-secondary btn-sm" type="button">关闭</button>
+    </div>
+    <div class="history-banner">全量只读归档 · 仅用于查阅历史消息、用户发图与表情包，不输入模型上下文，不影响推理速度</div>
+    <div class="history-toolbar">
+      <div class="row" style="flex:1; min-width:200px; gap:8px;">
+        <input id="hist-search" class="input" type="text" placeholder="搜索历史消息内容、发送人或表情包别名..." style="flex:1;" />
+        <button id="btn-hist-search" class="btn btn-secondary btn-sm" type="button">搜索</button>
+      </div>
+      <div id="hist-media-pills" class="filter-pills">
+        <button class="filter-pill active" data-hist-media="all" type="button">全部</button>
+        <button class="filter-pill" data-hist-media="any" type="button">含图/表情</button>
+        <button class="filter-pill" data-hist-media="user_image" type="button">用户发图</button>
+        <button class="filter-pill" data-hist-media="sticker" type="button">肥鱼表情包</button>
+      </div>
+    </div>
+    <div id="history-list" class="history-list">
+      <div class="empty-state">点击打开后自动加载历史聊天记录</div>
+    </div>
+    <div class="history-foot">
+      <span id="hist-foot-info" class="muted tabular">—</span>
+      <button id="btn-hist-more" class="btn btn-secondary btn-sm" type="button" hidden>加载更早记录</button>
+    </div>
+  </div>
+</div>
+
+<!-- 历史图片 / 表情包大图灯箱 -->
+<div id="media-lightbox" inert aria-label="图片大图预览" class="modal-wrap lightbox-wrap" role="dialog" aria-modal="true" aria-hidden="true">
+  <div class="lightbox-box">
+    <button id="btn-close-lightbox" class="btn btn-secondary btn-sm lightbox-close" type="button" aria-label="关闭大图预览">关闭</button>
+    <img id="lightbox-img" class="lightbox-img" alt="图片预览" />
+    <div id="lightbox-caption" class="lightbox-caption"></div>
   </div>
 </div>
 

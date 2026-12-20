@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -2661,6 +2662,160 @@ class CoreTests(unittest.TestCase):
                     self.assertEqual(r_lc.status, 200)
                     await hub.compactor.cold_rollover_scope(hub, "group:lc")
                     self.assertTrue(hub.store.get_session_summary("group:lc").cooled)
+
+        asyncio.run(_run())
+
+    def test_turn_history_archive_media_and_35_turn_preview(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(runtime_dir=rt, db_path=rt / "test.sqlite3")
+                cfg.decision_enabled = False
+                cfg.embedding_enabled = False
+                cfg.post_review_mode = "off"
+                cfg.max_turns = 12
+                self.assertEqual(cfg.turn_media_dir, rt / "turn_media")
+                hub = RuntimeHub(cfg, load_persisted=False)
+
+                class _SimpleHistoryBackend(LLMBackend):
+                    backend_name = "agy_acp"
+
+                    async def start(self) -> None:
+                        return None
+
+                    async def close(self) -> None:
+                        return None
+
+                    async def check_quota(self, *, force: bool = False):
+                        return True, QuotaSnapshot(90.0, 90.0, 0.0, "ok")
+
+                    async def reset_scope(self, scope_key: str) -> None:
+                        return None
+
+                    async def generate(self, req: ReplyRequest) -> ReplyResult:
+                        return ReplyResult("收到你的图片啦！", "", {"action": "none"}, 10.0, "agy_acp", "gemini-4-neon-low", "{}")
+
+                hub.backend = _SimpleHistoryBackend()
+
+                # 注册一个测试表情包以便解析 sticker_url
+                hub.store.upsert_sticker(alias="肥鱼点赞", file_name="肥鱼点赞.jpg", fmt="jpg", tags="点赞", scene="夸奖")
+
+                # 准备 1 张真实 PNG 图片，走 chat_turn 持久化归档
+                png_bytes = (
+                    b"\x89PNG\r\n\x1a\n"
+                    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+                    b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+                    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+                )
+                src_img = Path(tmp) / "sample.png"
+                src_img.write_bytes(png_bytes)
+
+                # 先写入 40 条历史消息（含 1 条旧无原图图片标记 + 1 条带表情包）
+                for i in range(38):
+                    hub.store.append_turn(
+                        "group:hist",
+                        role="user" if i % 2 == 0 else "assistant",
+                        sender_label="群友" if i % 2 == 0 else "大肥鱼",
+                        content=f"历史第 {i} 条消息",
+                        created_at=1700000000.0 + i,
+                    )
+                hub.store.append_turn(
+                    "group:hist",
+                    role="user",
+                    sender_label="群友",
+                    content="旧记录发图",
+                    image_note="附带1张图",
+                    created_at=1700000100.0,
+                )
+                hub.store.append_turn(
+                    "group:hist",
+                    role="assistant",
+                    sender_label="大肥鱼",
+                    content="赞一个",
+                    sticker="肥鱼点赞",
+                    created_at=1700000101.0,
+                )
+
+                # 再通过 chat_turn 发送带图片的新消息（+2 条 -> 总计 42 条）
+                await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:hist",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="帮我看看这张图",
+                    images=(src_img,),
+                    image_status="available:1",
+                    allow_memory=False,
+                    persist_turns=True,
+                )
+                self.assertEqual(len(hub.store.recent_turns("group:hist", limit=cfg.max_turns)), 12)
+                archived_files = list(cfg.turn_media_dir.glob("*.png"))
+                self.assertEqual(len(archived_files), 1)
+                archived_name = archived_files[0].name
+
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    # 1) /api/turns 默认返回最近 35 条，且带上 total_count=42 与 context_max_turns=12
+                    r_turns = await client.get("/api/turns?scope=group%3Ahist")
+                    self.assertEqual(r_turns.status, 200)
+                    d_turns = await r_turns.json()
+                    self.assertEqual(len(d_turns["items"]), 35)
+                    self.assertEqual(d_turns["total_count"], 42)
+                    self.assertEqual(d_turns["preview_limit"], 35)
+                    self.assertEqual(d_turns["context_max_turns"], 12)
+
+                    # 2) /api/turns/history 分页 + 搜索 + 筛选
+                    r_h1 = await client.get("/api/turns/history?scope=group%3Ahist&limit=10")
+                    self.assertEqual(r_h1.status, 200)
+                    d_h1 = await r_h1.json()
+                    self.assertEqual(len(d_h1["items"]), 10)
+                    self.assertTrue(d_h1["has_more"])
+                    self.assertEqual(d_h1["total_count"], 42)
+                    self.assertEqual(d_h1["image_turn_count"], 2)
+                    self.assertEqual(d_h1["sticker_turn_count"], 1)
+
+                    r_h2 = await client.get(
+                        f"/api/turns/history?scope=group%3Ahist&limit=10&before_id={d_h1['next_before_id']}"
+                    )
+                    d_h2 = await r_h2.json()
+                    self.assertEqual(len(d_h2["items"]), 10)
+                    self.assertLess(d_h2["items"][0]["id"], d_h1["items"][-1]["id"])
+
+                    r_img_filter = await client.get("/api/turns/history?scope=group%3Ahist&media=user_image")
+                    d_img = await r_img_filter.json()
+                    self.assertEqual(d_img["filtered_count"], 2)
+                    self.assertTrue(d_img["items"][0]["media_files"][0]["exists"])
+                    self.assertIn(archived_name, d_img["items"][0]["media_files"][0]["url"])
+
+                    r_stk = await client.get("/api/turns/history?scope=group%3Ahist&media=sticker")
+                    d_stk = await r_stk.json()
+                    self.assertEqual(d_stk["filtered_count"], 1)
+                    self.assertTrue(d_stk["items"][0]["sticker_url"].startswith("/stickers/"))
+
+                    r_q = await client.get("/api/turns/history?scope=group%3Ahist&q=%E5%8E%86%E5%8F%B2%E7%AC%AC%205")
+                    d_q = await r_q.json()
+                    self.assertEqual(d_q["filtered_count"], 1)
+                    self.assertIn("历史第 5 条", d_q["items"][0]["content"])
+
+                    # 3) /api/turn-media/{file_name} 正常读取与非法路径拦截
+                    r_media = await client.get(f"/api/turn-media/{archived_name}")
+                    self.assertEqual(r_media.status, 200)
+                    self.assertEqual(await r_media.read(), png_bytes)
+
+                    r_bad = await client.get("/api/turn-media/secret.txt")
+                    self.assertEqual(r_bad.status, 400)
+
+                    # 4) 超限磁盘淘汰按最旧优先清理
+                    old_f = cfg.turn_media_dir / "old_test.png"
+                    old_f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"a" * 200)
+                    os.utime(old_f, (1000, 1000))
+                    cfg.turn_media_max_bytes = 150
+                    removed = hub._prune_turn_media()
+                    self.assertGreaterEqual(removed, 1)
+                    self.assertFalse(old_f.exists())
 
         asyncio.run(_run())
 

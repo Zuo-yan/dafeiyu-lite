@@ -157,6 +157,8 @@ class AppConfig:
     schema_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "group_reply_schema.json")
     stickers_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "stickers")
     stickers_manifest_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "stickers_manifest.json")
+    turn_media_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "turn_media")
+    turn_media_max_bytes: int = 512 * 1024 * 1024
 
     agy_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "agy-sandbox")
     codex_sandbox_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "codex-sandbox")
@@ -241,14 +243,18 @@ class AppConfig:
         """当调用方自定义 runtime_dir 且未显式覆盖 api_secrets_path 时，自动隔离到该 runtime_dir 内。"""
         default_runtime = PACKAGE_ROOT / "runtime"
         default_secrets = default_runtime / "api_secrets.json"
+        default_turn_media = default_runtime / "turn_media"
         if self.runtime_dir != default_runtime and self.api_secrets_path == default_secrets:
             self.api_secrets_path = self.runtime_dir / "api_secrets.json"
+        if self.runtime_dir != default_runtime and self.turn_media_dir == default_turn_media:
+            self.turn_media_dir = self.runtime_dir / "turn_media"
 
     def ensure_dirs(self) -> None:
         """确保运行时、备份目录与持久化沙箱目录存在（Windows 下避免临时目录被占用）。"""
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.persona_backup_dir.mkdir(parents=True, exist_ok=True)
         self.stickers_dir.mkdir(parents=True, exist_ok=True)
+        self.turn_media_dir.mkdir(parents=True, exist_ok=True)
         self.agy_sandbox_dir.mkdir(parents=True, exist_ok=True)
         self.codex_sandbox_dir.mkdir(parents=True, exist_ok=True)
 

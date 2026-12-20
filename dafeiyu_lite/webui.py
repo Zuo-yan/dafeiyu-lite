@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 from aiohttp import web
 
@@ -15,6 +16,7 @@ from . import __version__
 from .config import AppConfig, PACKAGE_ROOT
 from .qq_media import image_extension
 from .runtime_hub import RuntimeHub
+from .stickers import STICKERS
 from .storage import MemoryRecord, StickerRecord, TurnRecord
 from .web_auth import ConsoleAuth
 
@@ -54,14 +56,34 @@ def _memory_to_dict(m: MemoryRecord) -> dict:
     }
 
 
-def _turn_to_dict(t: TurnRecord) -> dict:
+def _turn_to_dict(
+    t: TurnRecord,
+    *,
+    sticker_map: dict[str, str] | None = None,
+    media_dir: Path | None = None,
+) -> dict:
+    s_fname = ""
+    if t.sticker:
+        s_fname = (sticker_map or {}).get(t.sticker) or STICKERS.get(t.sticker, "")
+    media_items = [
+        {
+            "file_name": fn,
+            "url": f"/api/turn-media/{quote(fn)}",
+            "exists": bool(media_dir and (media_dir / fn).is_file()),
+        }
+        for fn in t.media_files
+    ]
     return {
+        "id": t.id,
         "role": t.role,
         "sender_id": t.sender_id,
         "sender_label": t.sender_label,
         "content": t.content,
         "image_note": t.image_note,
+        "media_files": media_items,
         "sticker": t.sticker,
+        "sticker_file_name": s_fname,
+        "sticker_url": f"/stickers/{quote(s_fname)}" if s_fname else "",
         "created_at": t.created_at,
     }
 
@@ -108,6 +130,8 @@ class WebUIServer:
         app.router.add_post("/api/memory/consolidation-logs/{log_id}/revert", self._handle_revert_consolidation)
 
         app.router.add_get("/api/turns", self._handle_list_turns)
+        app.router.add_get("/api/turns/history", self._handle_turns_history)
+        app.router.add_get("/api/turn-media/{file_name}", self._handle_turn_media_file)
         app.router.add_delete("/api/turns", self._handle_clear_turns)
 
         app.router.add_get("/api/guardrails", self._handle_get_guardrails)
@@ -490,15 +514,110 @@ class WebUIServer:
     async def _handle_list_turns(self, request: web.Request) -> web.Response:
         scope_key = request.query.get("scope", "").strip()
         if not scope_key:
-            return web.json_response({"items": []})
-        turns = self.hub.store.recent_turns(scope_key, limit=40)
-        return web.json_response({"items": [_turn_to_dict(t) for t in turns]})
+            return web.json_response({"items": [], "total_count": 0, "preview_limit": 35, "context_max_turns": self.hub.config.max_turns})
+        raw_limit = request.query.get("limit", "").strip()
+        try:
+            limit = max(1, min(100, int(raw_limit))) if raw_limit else 35
+        except ValueError:
+            limit = 35
+        turns = self.hub.store.recent_turns(scope_key, limit=limit)
+        total_count = self.hub.store.count_turns(scope_key)
+        smap = self.hub.store.sticker_file_map()
+        media_dir = self.hub.config.turn_media_dir
+        return web.json_response(
+            {
+                "items": [_turn_to_dict(t, sticker_map=smap, media_dir=media_dir) for t in turns],
+                "total_count": total_count,
+                "preview_limit": limit,
+                "context_max_turns": self.hub.config.max_turns,
+            }
+        )
+
+    async def _handle_turns_history(self, request: web.Request) -> web.Response:
+        scope_key = request.query.get("scope", "").strip()
+        if not scope_key:
+            return web.json_response(
+                {
+                    "scope_key": "",
+                    "total_count": 0,
+                    "filtered_count": 0,
+                    "image_turn_count": 0,
+                    "sticker_turn_count": 0,
+                    "has_more": False,
+                    "next_before_id": None,
+                    "context_max_turns": self.hub.config.max_turns,
+                    "items": [],
+                }
+            )
+        q = request.query.get("q", "").strip()
+        media = request.query.get("media", "all").strip()
+        if media not in ("all", "any", "user_image", "sticker"):
+            media = "all"
+        raw_before = request.query.get("before_id", "").strip()
+        before_id: int | None = None
+        if raw_before:
+            try:
+                parsed = int(raw_before)
+                if parsed > 0:
+                    before_id = parsed
+            except ValueError:
+                before_id = None
+        raw_limit = request.query.get("limit", "").strip()
+        try:
+            limit = max(1, min(100, int(raw_limit))) if raw_limit else 50
+        except ValueError:
+            limit = 50
+        res = self.hub.store.query_turns_history(
+            scope_key,
+            q=q,
+            media=media,
+            before_id=before_id,
+            limit=limit,
+        )
+        smap = self.hub.store.sticker_file_map()
+        media_dir = self.hub.config.turn_media_dir
+        return web.json_response(
+            {
+                "scope_key": scope_key,
+                "total_count": res["total_count"],
+                "filtered_count": res["filtered_count"],
+                "image_turn_count": res["image_turn_count"],
+                "sticker_turn_count": res["sticker_turn_count"],
+                "has_more": res["has_more"],
+                "next_before_id": res["next_before_id"],
+                "context_max_turns": self.hub.config.max_turns,
+                "items": [_turn_to_dict(t, sticker_map=smap, media_dir=media_dir) for t in res["items"]],
+            }
+        )
+
+    async def _handle_turn_media_file(self, request: web.Request) -> web.StreamResponse:
+        raw_name = request.match_info["file_name"]
+        clean_name = Path(raw_name).name
+        if clean_name != raw_name or Path(clean_name).suffix.lower() not in ALLOWED_STICKER_EXTS:
+            raise web.HTTPBadRequest(text="非法历史图片文件名")
+        path = self.hub.config.turn_media_dir / clean_name
+        if not path.is_file():
+            raise web.HTTPNotFound(text="历史图片不存在或已清理")
+        return web.FileResponse(path, headers={"Cache-Control": "private, max-age=604800"})
 
     async def _handle_clear_turns(self, request: web.Request) -> web.Response:
         scope_key = request.query.get("scope", "").strip()
         if not scope_key:
             return web.json_response({"ok": False, "error": "缺少 scope"}, status=400)
+        candidate_files = self.hub.store.list_scope_media_files(scope_key)
         deleted = self.hub.store.clear_turns(scope_key)
+        if candidate_files:
+            still_used = self.hub.store.all_referenced_media_files()
+            media_dir = self.hub.config.turn_media_dir
+            for fname in candidate_files:
+                if fname in still_used:
+                    continue
+                target = media_dir / fname
+                if target.is_file():
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
         await self.hub.reset_sessions(scope_key)
         return web.json_response({"ok": True, "deleted": deleted})
 

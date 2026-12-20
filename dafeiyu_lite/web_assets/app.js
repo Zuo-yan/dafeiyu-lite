@@ -40,6 +40,11 @@ const state = {
   statusRequest: 0,
   confirmResolve: null,
   changelogLoaded: false,
+  historyMediaFilter: 'all',
+  historyBeforeId: null,
+  historyHasMore: false,
+  historyItems: [],
+  historyLoading: false,
 };
 
 const SANDBOX_IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
@@ -1614,37 +1619,176 @@ async function archiveMemory(mid) {
   }
 }
 
+function renderTurnBubble(t) {
+  const timeStr = formatEpoch(t.created_at);
+  const mediaFiles = Array.isArray(t.media_files) ? t.media_files : [];
+  let mediaHtml = '';
+  if (mediaFiles.length) {
+    const thumbs = mediaFiles.map((m, idx) => {
+      if (!m || !m.url) return '';
+      if (!m.exists) {
+        return `<span class="badge">图片已清理</span>`;
+      }
+      const cap = `${t.sender_label || t.role} · ${timeStr || ''} · 图片 #${idx + 1}`.trim();
+      return `<button type="button" class="turn-media-thumb-btn" data-lightbox-src="${esc(m.url)}" data-lightbox-caption="${esc(cap)}" title="点击放大查看图片"><img class="turn-media-thumb" src="${esc(m.url)}" loading="lazy" decoding="async" alt="聊天图片" /></button>`;
+    }).filter(Boolean).join('');
+    if (thumbs) {
+      mediaHtml = `<div class="turn-media-grid">${thumbs}</div>`;
+    }
+  } else if (t.image_note) {
+    mediaHtml = `<div class="turn-media-legacy"><span class="badge">${esc(t.image_note)}（旧记录未存原图）</span></div>`;
+  }
+  let stickerHtml = '';
+  if (t.sticker) {
+    if (t.sticker_url) {
+      const cap = `表情包：${t.sticker}`;
+      stickerHtml = `<div class="turn-sticker-wrap"><button type="button" class="turn-sticker-btn" data-lightbox-src="${esc(t.sticker_url)}" data-lightbox-caption="${esc(cap)}" title="点击放大查看表情包"><img class="turn-sticker-thumb" src="${esc(t.sticker_url)}" loading="lazy" decoding="async" alt="${esc(t.sticker)}" /><span>${esc(t.sticker)}</span></button></div>`;
+    } else {
+      stickerHtml = `<div class="turn-sticker-wrap"><span class="badge gemini">表情包：${esc(t.sticker)}</span></div>`;
+    }
+  }
+  return `
+    <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : ''}">
+      <div class="row-between" style="margin-bottom:4px; gap:8px;">
+        <strong style="font-size:12.5px;">${esc(t.sender_label || t.role)}</strong>
+        <div class="row" style="gap:6px;">
+          ${t.image_note && mediaFiles.length ? `<span class="badge">${esc(t.image_note)}</span>` : ''}
+          ${timeStr ? `<span class="muted turn-time tabular">${esc(timeStr)}</span>` : ''}
+        </div>
+      </div>
+      <div class="turn-text">${esc(t.content)}</div>
+      ${mediaHtml}
+      ${stickerHtml}
+    </div>
+  `;
+}
+
 async function loadTurns() {
   try {
     const scope = state.selectedScope;
-    const d = await api(`/api/turns?scope=${encodeURIComponent(scope)}`);
+    const d = await api(`/api/turns?scope=${encodeURIComponent(scope)}&limit=35`);
     if (state.selectedScope !== scope) return;
     const items = d.items || [];
+    const totalCount = d.total_count ?? items.length;
+    const previewLimit = d.preview_limit || 35;
+    const ctxMax = d.context_max_turns ?? 12;
     $('turn-count-badge').textContent = items.length;
+    if ($('turn-preview-desc')) {
+      $('turn-preview-desc').textContent = `最近 ${previewLimit} 条预览 · 历史共 ${totalCount} 条（不进入模型上下文，模型窗口 ${ctxMax} 轮）`;
+    }
+    if ($('btn-open-history')) {
+      $('btn-open-history').textContent = `历史聊天记录 (${totalCount})`;
+    }
     const box = $('turn-list');
     if (!items.length) {
       box.innerHTML = '<div class="empty-state">当前作用域暂无短期对话记录</div>';
       return;
     }
-    box.innerHTML = items.map((t) => {
-      const timeStr = formatEpoch(t.created_at);
-      return `
-        <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : ''}">
-          <div class="row-between" style="margin-bottom:4px;">
-            <strong style="font-size:12.5px;">${esc(t.sender_label || t.role)}</strong>
-            <div class="row" style="gap:6px;">
-              ${t.image_note ? `<span class="badge">${esc(t.image_note)}</span>` : ''}
-              ${timeStr ? `<span class="muted turn-time tabular">${esc(timeStr)}</span>` : ''}
-            </div>
-          </div>
-          <div style="font-size:13px;">${esc(t.content)}</div>
-          ${t.sticker ? `<div style="margin-top:6px;"><span class="badge gemini">表情包：${esc(t.sticker)}</span></div>` : ''}
-        </div>
-      `;
-    }).join('');
+    box.innerHTML = items.map((t) => renderTurnBubble(t)).join('');
     box.scrollTop = box.scrollHeight;
   } catch (e) {
     showToast(`加载对话失败：${e.message}`, 'err');
+  }
+}
+
+function openHistoryModal() {
+  if (!state.selectedScope) {
+    showToast('请先选择一个会话作用域', 'err');
+    return;
+  }
+  const modal = $('history-modal');
+  if (!modal) return;
+  modal.removeAttribute('inert');
+  modal.setAttribute('aria-hidden', 'false');
+  modal.classList.add('open');
+  if ($('hist-scope-badge')) $('hist-scope-badge').textContent = state.selectedScope;
+  loadHistoryTurns({ reset: true });
+  setTimeout(() => $('hist-search')?.focus(), 60);
+}
+
+function closeHistoryModal() {
+  const modal = $('history-modal');
+  if (!modal) return;
+  modal.classList.remove('open');
+  modal.setAttribute('aria-hidden', 'true');
+  modal.setAttribute('inert', '');
+}
+
+function openMediaLightbox(src, caption = '') {
+  const lb = $('media-lightbox');
+  const img = $('lightbox-img');
+  const cap = $('lightbox-caption');
+  if (!lb || !img || !src) return;
+  img.src = src;
+  if (cap) cap.textContent = caption;
+  lb.removeAttribute('inert');
+  lb.setAttribute('aria-hidden', 'false');
+  lb.classList.add('open');
+  setTimeout(() => $('btn-close-lightbox')?.focus(), 40);
+}
+
+function closeMediaLightbox() {
+  const lb = $('media-lightbox');
+  const img = $('lightbox-img');
+  if (!lb) return;
+  lb.classList.remove('open');
+  lb.setAttribute('aria-hidden', 'true');
+  lb.setAttribute('inert', '');
+  if (img) img.removeAttribute('src');
+}
+
+function renderHistoryList() {
+  const box = $('history-list');
+  if (!box) return;
+  const items = state.historyItems || [];
+  if (!items.length) {
+    box.innerHTML = '<div class="empty-state">当前筛选条件下暂无历史聊天记录</div>';
+    return;
+  }
+  box.innerHTML = items.map((t) => renderTurnBubble(t)).join('');
+}
+
+async function loadHistoryTurns({ reset = true } = {}) {
+  if (!state.selectedScope || state.historyLoading) return;
+  const scope = state.selectedScope;
+  const q = $('hist-search')?.value.trim() || '';
+  const media = state.historyMediaFilter || 'all';
+  if (reset) {
+    state.historyBeforeId = null;
+    state.historyHasMore = false;
+    state.historyItems = [];
+    if ($('history-list')) $('history-list').innerHTML = '<div class="empty-state">正在读取历史记录…</div>';
+  }
+  state.historyLoading = true;
+  if ($('btn-hist-more')) $('btn-hist-more').disabled = true;
+  try {
+    const params = new URLSearchParams({ scope, media, limit: '50' });
+    if (q) params.set('q', q);
+    if (!reset && state.historyBeforeId) params.set('before_id', String(state.historyBeforeId));
+    const d = await api(`/api/turns/history?${params.toString()}`);
+    if (state.selectedScope !== scope) return;
+    const batch = d.items || [];
+    state.historyItems = reset ? batch : state.historyItems.concat(batch);
+    state.historyHasMore = !!d.has_more;
+    state.historyBeforeId = d.next_before_id ?? null;
+    renderHistoryList();
+    if ($('hist-stats-badge')) {
+      $('hist-stats-badge').textContent = `总计 ${d.total_count ?? 0} · 发图 ${d.image_turn_count ?? 0} · 表情 ${d.sticker_turn_count ?? 0}`;
+    }
+    if ($('hist-foot-info')) {
+      $('hist-foot-info').textContent = `已加载 ${state.historyItems.length} / 匹配 ${d.filtered_count ?? state.historyItems.length} 条（最新在上）`;
+    }
+    if ($('btn-hist-more')) {
+      $('btn-hist-more').hidden = !state.historyHasMore;
+    }
+  } catch (e) {
+    showToast(`加载历史记录失败：${e.message}`, 'err');
+    if (reset && $('history-list')) {
+      $('history-list').innerHTML = '<div class="empty-state">历史记录加载失败</div>';
+    }
+  } finally {
+    state.historyLoading = false;
+    if ($('btn-hist-more')) $('btn-hist-more').disabled = false;
   }
 }
 
@@ -2496,6 +2640,35 @@ function bindEvents() {
   $('btn-mem-add').addEventListener('click', addMemory);
   $('mem-new-content').addEventListener('keydown', (e) => { if (e.key === 'Enter') addMemory(); });
   $('btn-clear-turns').addEventListener('click', clearTurns);
+  $('btn-open-history')?.addEventListener('click', openHistoryModal);
+  $('btn-close-history')?.addEventListener('click', closeHistoryModal);
+  $('history-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('history-modal')) closeHistoryModal();
+  });
+  $('btn-hist-search')?.addEventListener('click', () => loadHistoryTurns({ reset: true }));
+  $('hist-search')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') loadHistoryTurns({ reset: true });
+  });
+  $('hist-media-pills')?.addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-hist-media]');
+    if (!pill) return;
+    state.historyMediaFilter = pill.dataset.histMedia || 'all';
+    document.querySelectorAll('#hist-media-pills .filter-pill').forEach((p) => {
+      p.classList.toggle('active', p === pill);
+    });
+    loadHistoryTurns({ reset: true });
+  });
+  $('btn-hist-more')?.addEventListener('click', () => loadHistoryTurns({ reset: false }));
+  $('btn-close-lightbox')?.addEventListener('click', closeMediaLightbox);
+  $('media-lightbox')?.addEventListener('click', (e) => {
+    if (e.target === $('media-lightbox')) closeMediaLightbox();
+  });
+  const handleLightboxClick = (e) => {
+    const btn = e.target.closest('[data-lightbox-src]');
+    if (btn) openMediaLightbox(btn.dataset.lightboxSrc, btn.dataset.lightboxCaption || '');
+  };
+  $('turn-list')?.addEventListener('click', handleLightboxClick);
+  $('history-list')?.addEventListener('click', handleLightboxClick);
 
   $('memory-list').addEventListener('click', (e) => {
     const act = e.target.closest('[data-mem-action]');
@@ -2599,7 +2772,9 @@ function bindEvents() {
       }
     }
     if (e.key === 'Escape') {
-      if ($('confirm-modal').classList.contains('open')) closeConfirm(false);
+      if ($('media-lightbox')?.classList.contains('open')) closeMediaLightbox();
+      else if ($('confirm-modal').classList.contains('open')) closeConfirm(false);
+      else if ($('history-modal')?.classList.contains('open')) closeHistoryModal();
       else if ($('sticker-drawer').classList.contains('open')) closeStickerDrawer();
       else setMobileSidebar(false);
     }
