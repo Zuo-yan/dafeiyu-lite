@@ -40,11 +40,11 @@ const state = {
   statusRequest: 0,
   confirmResolve: null,
   changelogLoaded: false,
-  historyMediaFilter: 'all',
   historyBeforeId: null,
   historyHasMore: false,
   historyItems: [],
   historyLoading: false,
+  historyRequestId: 0,
 };
 
 const SANDBOX_IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
@@ -1749,10 +1749,11 @@ function renderHistoryList() {
 }
 
 async function loadHistoryTurns({ reset = true } = {}) {
-  if (!state.selectedScope || state.historyLoading) return;
+  if (!state.selectedScope) return;
+  if (!reset && state.historyLoading) return;
   const scope = state.selectedScope;
   const q = $('hist-search')?.value.trim() || '';
-  const media = state.historyMediaFilter || 'all';
+  const reqId = ++state.historyRequestId;
   if (reset) {
     state.historyBeforeId = null;
     state.historyHasMore = false;
@@ -1762,18 +1763,18 @@ async function loadHistoryTurns({ reset = true } = {}) {
   state.historyLoading = true;
   if ($('btn-hist-more')) $('btn-hist-more').disabled = true;
   try {
-    const params = new URLSearchParams({ scope, media, limit: '50' });
+    const params = new URLSearchParams({ scope, media: 'all', limit: '50' });
     if (q) params.set('q', q);
     if (!reset && state.historyBeforeId) params.set('before_id', String(state.historyBeforeId));
     const d = await api(`/api/turns/history?${params.toString()}`);
-    if (state.selectedScope !== scope) return;
+    if (reqId !== state.historyRequestId || state.selectedScope !== scope) return;
     const batch = d.items || [];
     state.historyItems = reset ? batch : state.historyItems.concat(batch);
     state.historyHasMore = !!d.has_more;
     state.historyBeforeId = d.next_before_id ?? null;
     renderHistoryList();
     if ($('hist-stats-badge')) {
-      $('hist-stats-badge').textContent = `总计 ${d.total_count ?? 0} · 发图 ${d.image_turn_count ?? 0} · 表情 ${d.sticker_turn_count ?? 0}`;
+      $('hist-stats-badge').textContent = `共 ${d.total_count ?? 0} 条 · 图 ${d.image_turn_count ?? 0} · 表情 ${d.sticker_turn_count ?? 0}`;
     }
     if ($('hist-foot-info')) {
       $('hist-foot-info').textContent = `已加载 ${state.historyItems.length} / 匹配 ${d.filtered_count ?? state.historyItems.length} 条（最新在上）`;
@@ -1782,13 +1783,16 @@ async function loadHistoryTurns({ reset = true } = {}) {
       $('btn-hist-more').hidden = !state.historyHasMore;
     }
   } catch (e) {
+    if (reqId !== state.historyRequestId) return;
     showToast(`加载历史记录失败：${e.message}`, 'err');
     if (reset && $('history-list')) {
       $('history-list').innerHTML = '<div class="empty-state">历史记录加载失败</div>';
     }
   } finally {
-    state.historyLoading = false;
-    if ($('btn-hist-more')) $('btn-hist-more').disabled = false;
+    if (reqId === state.historyRequestId) {
+      state.historyLoading = false;
+      if ($('btn-hist-more')) $('btn-hist-more').disabled = false;
+    }
   }
 }
 
@@ -2648,15 +2652,6 @@ function bindEvents() {
   $('btn-hist-search')?.addEventListener('click', () => loadHistoryTurns({ reset: true }));
   $('hist-search')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') loadHistoryTurns({ reset: true });
-  });
-  $('hist-media-pills')?.addEventListener('click', (e) => {
-    const pill = e.target.closest('[data-hist-media]');
-    if (!pill) return;
-    state.historyMediaFilter = pill.dataset.histMedia || 'all';
-    document.querySelectorAll('#hist-media-pills .filter-pill').forEach((p) => {
-      p.classList.toggle('active', p === pill);
-    });
-    loadHistoryTurns({ reset: true });
   });
   $('btn-hist-more')?.addEventListener('click', () => loadHistoryTurns({ reset: false }));
   $('btn-close-lightbox')?.addEventListener('click', closeMediaLightbox);

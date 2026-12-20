@@ -11,6 +11,7 @@ import aiohttp
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGES = 3
 AUTH_CDN = "multimedia.nt.qq.com.cn"
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
 def extract_media_and_ref(data: dict) -> tuple[tuple[str, ...], bool, str, str]:
@@ -29,13 +30,27 @@ def extract_media_and_ref(data: dict) -> tuple[tuple[str, ...], bool, str, str]:
             attachments.extend(reference.get("attachments") or ())
 
     urls: dict[str, None] = {}
+    skipped_meta: list[str] = []
     for attachment in attachments:
         if not isinstance(attachment, dict):
             continue
-        kind = str(attachment.get("content_type") or "").lower()
+        kind = str(attachment.get("content_type") or "").lower().strip()
+        filename = str(attachment.get("filename") or "").strip()
+        ext = Path(filename).suffix.lower() if filename else ""
         url = attachment.get("url")
-        if isinstance(url, str) and (kind == "image" or kind.startswith("image/")):
-            urls[url] = None
+        has_dims = bool(attachment.get("width") and attachment.get("height"))
+        is_image = (
+            kind == "image"
+            or kind.startswith("image/")
+            or ext in IMAGE_EXTS
+            or ((not kind or kind == "application/octet-stream") and has_dims)
+        )
+        if isinstance(url, str) and url.strip() and is_image:
+            urls[url.strip()] = None
+        else:
+            skipped_meta.append(f"ct={kind or 'none'},ext={ext or 'none'}")
+    if attachments and not urls:
+        print(f"QQ attachments skipped (no image detected): {', '.join(skipped_meta[:5])}", flush=True)
     return tuple(urls)[:MAX_IMAGES], quoted, ref_msg_id, ref_raw_text
 
 

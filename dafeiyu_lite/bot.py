@@ -112,11 +112,14 @@ def prepare_qq_bubbles(
 class DafeiyuLiteClient(botpy.Client):
     """大肥鱼轻量单服务 QQ 客户端（内置 WebUI 控制台）。"""
 
+    PURE_IMAGE_DEBOUNCE_SEC = 3.5
+
     def __init__(self, hub: RuntimeHub, **kwargs) -> None:
         super().__init__(**kwargs)
         self.hub = hub
         self.webui = WebUIServer(hub)
         self._webui_started = False
+        self._pending_image_tasks: dict[tuple[str, str], asyncio.Task] = {}
 
         # 身份与白名单仅从环境变量读取，绝不落盘
         self.owner_private_openid = os.environ.get("QQ_OWNER_PRIVATE_OPENID", "").strip()
@@ -142,6 +145,9 @@ class DafeiyuLiteClient(botpy.Client):
         )
 
     async def close(self) -> None:
+        for task in list(self._pending_image_tasks.values()):
+            task.cancel()
+        self._pending_image_tasks.clear()
         self.hub.qq_ready = False
         await self.webui.stop()
         await self.hub.close()
@@ -258,6 +264,11 @@ class DafeiyuLiteClient(botpy.Client):
             ref_raw_text=ref_raw_text,
         )
 
+    def _cancel_pending_image_task(self, key: tuple[str, str]) -> None:
+        old = self._pending_image_tasks.pop(key, None)
+        if old is not None and not old.done():
+            old.cancel()
+
     async def _handle_message(
         self,
         *,
@@ -275,14 +286,86 @@ class DafeiyuLiteClient(botpy.Client):
         ref_msg_id: str,
         ref_raw_text: str,
     ) -> None:
-        private = scope_type == "private"
+        key = (scope_key, sender_id)
 
-        # 1) 同群同人 30 秒图文聚合
+        # 1) 同群同人图文聚合（纯发图先防抖聚合，若超时未补发文字则自动触发看图回复）
         mode, merged_urls, merged_text = self.hub.store.link_pending_media(
             scope_key, sender_id, text=content, image_urls=image_urls
         )
         if mode == "defer_image":
+            self._cancel_pending_image_task(key)
+            wait_sec = float(self.PURE_IMAGE_DEBOUNCE_SEC)
+            print(
+                f"QQ {scope_type} pure image buffered (batch={len(image_urls)}), auto-reply in {wait_sec:.1f}s",
+                flush=True,
+            )
+
+            async def _auto_flush() -> None:
+                try:
+                    await asyncio.sleep(wait_sec)
+                except asyncio.CancelledError:
+                    return
+                cur_task = asyncio.current_task()
+                if self._pending_image_tasks.get(key) is cur_task:
+                    self._pending_image_tasks.pop(key, None)
+                pending_urls = self.hub.store.consume_pending_images(scope_key, sender_id)
+                if not pending_urls:
+                    return
+                print(f"QQ {scope_type} pure image auto-flush (count={len(pending_urls)})", flush=True)
+                await self._process_ready_message(
+                    message=message,
+                    scope_key=scope_key,
+                    scope_type=scope_type,
+                    scope_name=scope_name,
+                    sender_id=sender_id,
+                    sender_label=sender_label,
+                    is_owner=is_owner,
+                    msg_id=msg_id,
+                    merged_text="",
+                    merged_urls=pending_urls,
+                    quoted=quoted,
+                    ref_msg_id=ref_msg_id,
+                    ref_raw_text=ref_raw_text,
+                )
+
+            self._pending_image_tasks[key] = asyncio.create_task(_auto_flush())
             return
+
+        self._cancel_pending_image_task(key)
+        await self._process_ready_message(
+            message=message,
+            scope_key=scope_key,
+            scope_type=scope_type,
+            scope_name=scope_name,
+            sender_id=sender_id,
+            sender_label=sender_label,
+            is_owner=is_owner,
+            msg_id=msg_id,
+            merged_text=merged_text,
+            merged_urls=merged_urls,
+            quoted=quoted,
+            ref_msg_id=ref_msg_id,
+            ref_raw_text=ref_raw_text,
+        )
+
+    async def _process_ready_message(
+        self,
+        *,
+        message: object,
+        scope_key: str,
+        scope_type: str,
+        scope_name: str,
+        sender_id: str,
+        sender_label: str,
+        is_owner: bool,
+        msg_id: str,
+        merged_text: str,
+        merged_urls: tuple[str, ...],
+        quoted: bool,
+        ref_msg_id: str,
+        ref_raw_text: str,
+    ) -> None:
+        private = scope_type == "private"
 
         # 2) 点名表情包短路直发（全库查表，零模型调用）
         if merged_text == "表情包测试" or merged_text.startswith("发表情包 "):

@@ -2819,6 +2819,81 @@ class CoreTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_pure_image_multi_accumulate_and_bot_auto_flush(self) -> None:
+        from dafeiyu_lite.bot import DafeiyuLiteClient
+        from dafeiyu_lite.qq_media import extract_media_and_ref
+
+        # 1) extract_media_and_ref 兼容 image/jpeg 与 octet-stream + 文件名/宽高
+        urls, quoted, _ref_id, _ref_text = extract_media_and_ref(
+            {
+                "attachments": [
+                    {"content_type": "image/jpeg", "url": "https://a.qpic.cn/1.jpg"},
+                    {"content_type": "application/octet-stream", "filename": "photo.png", "url": "https://a.qpic.cn/2.png"},
+                    {"content_type": "application/octet-stream", "width": 640, "height": 480, "url": "https://a.qpic.cn/3.bin"},
+                    {"content_type": "application/pdf", "filename": "doc.pdf", "url": "https://a.qpic.cn/doc.pdf"},
+                ]
+            }
+        )
+        self.assertFalse(quoted)
+        self.assertEqual(urls, ("https://a.qpic.cn/1.jpg", "https://a.qpic.cn/2.png", "https://a.qpic.cn/3.bin"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LiteStore(Path(tmp) / "media_acc.sqlite3", media_window_sec=30)
+            # 2) 连续纯发图累积不覆盖（上限 3 张）
+            m1, _, _ = store.link_pending_media("private:u1", "u1", text="", image_urls=("https://a.qpic.cn/a.jpg",), now=10.0)
+            m2, _, _ = store.link_pending_media("private:u1", "u1", text="", image_urls=("https://a.qpic.cn/b.jpg",), now=11.0)
+            m3, _, _ = store.link_pending_media("private:u1", "u1", text="", image_urls=("https://a.qpic.cn/c.jpg", "https://a.qpic.cn/d.jpg"), now=12.0)
+            self.assertEqual((m1, m2, m3), ("defer_image", "defer_image", "defer_image"))
+            got = store.consume_pending_images("private:u1", "u1", now=14.0)
+            self.assertEqual(got, ("https://a.qpic.cn/a.jpg", "https://a.qpic.cn/b.jpg", "https://a.qpic.cn/c.jpg"))
+            self.assertEqual(store.consume_pending_images("private:u1", "u1", now=14.5), ())
+
+            # 3) bot 防抖自动触发 + 补发文字取消防抖（绝不重复回复）
+            async def _run_bot() -> None:
+                cfg = AppConfig(runtime_dir=Path(tmp) / "rt", db_path=Path(tmp) / "bot.sqlite3")
+                hub = RuntimeHub(cfg, load_persisted=False)
+                client = object.__new__(DafeiyuLiteClient)
+                client.hub = hub
+                client.PURE_IMAGE_DEBOUNCE_SEC = 0.05
+                client._pending_image_tasks = {}
+                processed: list[tuple[str, tuple[str, ...]]] = []
+
+                async def _fake_process(**kwargs) -> None:
+                    processed.append((kwargs["merged_text"], kwargs["merged_urls"]))
+
+                client._process_ready_message = _fake_process  # type: ignore[method-assign]
+
+                # 场景 A：纯发图后无后续文字 -> 防抖结束后自动触发
+                await client._handle_message(
+                    message=object(), scope_key="private:u1", scope_type="private", scope_name="私聊",
+                    sender_id="u1", sender_label="主人", is_owner=True, msg_id="m1",
+                    content="", image_urls=("https://a.qpic.cn/x.jpg",), quoted=False, ref_msg_id="", ref_raw_text="",
+                )
+                await client._handle_message(
+                    message=object(), scope_key="private:u1", scope_type="private", scope_name="私聊",
+                    sender_id="u1", sender_label="主人", is_owner=True, msg_id="m2",
+                    content="", image_urls=("https://a.qpic.cn/y.jpg",), quoted=False, ref_msg_id="", ref_raw_text="",
+                )
+                await asyncio.sleep(0.12)
+                self.assertEqual(processed, [("", ("https://a.qpic.cn/x.jpg", "https://a.qpic.cn/y.jpg"))])
+
+                # 场景 B：纯发图后立刻补发文字 -> 取消定时器，仅触发一次合并回复
+                processed.clear()
+                await client._handle_message(
+                    message=object(), scope_key="private:u1", scope_type="private", scope_name="私聊",
+                    sender_id="u1", sender_label="主人", is_owner=True, msg_id="m3",
+                    content="", image_urls=("https://a.qpic.cn/z.jpg",), quoted=False, ref_msg_id="", ref_raw_text="",
+                )
+                await client._handle_message(
+                    message=object(), scope_key="private:u1", scope_type="private", scope_name="私聊",
+                    sender_id="u1", sender_label="主人", is_owner=True, msg_id="m4",
+                    content="看看这张图", image_urls=(), quoted=False, ref_msg_id="", ref_raw_text="",
+                )
+                await asyncio.sleep(0.12)
+                self.assertEqual(processed, [("看看这张图", ("https://a.qpic.cn/z.jpg",))])
+
+            asyncio.run(_run_bot())
+
 
 if __name__ == "__main__":
     unittest.main()

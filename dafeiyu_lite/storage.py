@@ -750,8 +750,13 @@ class LiteStore:
             if pending and pending.kind == "question":
                 del self._pending_media[key]
                 return "ready", image_urls, pending.text
+            merged = (
+                tuple(dict.fromkeys((*pending.urls, *image_urls)))[:3]
+                if (pending and pending.kind == "images")
+                else tuple(dict.fromkeys(image_urls))[:3]
+            )
             self._pending_media[key] = PendingMediaEntry(
-                kind="images", urls=image_urls, text="", created_at=ts
+                kind="images", urls=merged, text="", created_at=ts
             )
             return "defer_image", (), ""
 
@@ -760,10 +765,15 @@ class LiteStore:
             del self._pending_media[key]
             return "ready", pending.urls, clean_text
 
-        # 情况 3：本条带图片又带文字，直接消费并清理旧挂起项
+        # 情况 3：本条带图片又带文字，合并旧挂起图片并清理挂起项
         if image_urls and clean_text:
             self._pending_media.pop(key, None)
-            return "ready", image_urls, clean_text
+            merged = (
+                tuple(dict.fromkeys((*pending.urls, *image_urls)))[:3]
+                if (pending and pending.kind == "images")
+                else tuple(dict.fromkeys(image_urls))[:3]
+            )
+            return "ready", merged, clean_text
 
         # 情况 4：本条是纯文字提问且有看图请求信号（例如“帮我看看刚才发的图”）但当前无图：
         # 不盲目拿别人的图，仅返回文本；若后续 30 秒内同人补发纯图，可接续。
@@ -772,6 +782,25 @@ class LiteStore:
                 kind="question", urls=(), text=clean_text, created_at=ts
             )
         return "ready", image_urls, clean_text
+
+    def consume_pending_images(
+        self,
+        scope_key: str,
+        sender_id: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[str, ...]:
+        """原子取出并清理指定用户在聚合窗口内挂起的纯图片（过期或不存在则返回空元组）。"""
+        ts = time.monotonic() if now is None else float(now)
+        expired = [k for k, v in self._pending_media.items() if ts - v.created_at > self.media_window_sec]
+        for k in expired:
+            del self._pending_media[k]
+        key = (scope_key, sender_id)
+        pending = self._pending_media.get(key)
+        if not pending or pending.kind != "images":
+            return ()
+        del self._pending_media[key]
+        return pending.urls
 
     # ---------- 长期记忆（FTS5 + 中文 2-gram + 纠错） ----------
 
