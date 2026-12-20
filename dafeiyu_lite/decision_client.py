@@ -8,6 +8,12 @@ from typing import Iterable
 
 import aiohttp
 
+from .api_resilience import (
+    ApiCircuitBreaker,
+    is_retriable_quota_status,
+    ordered_gemini_credentials,
+    parse_retry_after,
+)
 from .api_secrets import GeminiApiCredentials
 from .config import AppConfig
 from .storage import MemoryRecord, TurnRecord
@@ -144,13 +150,20 @@ def _format_recent_turns_brief(recent_turns: Iterable[TurnRecord], *, limit: int
 class GeminiDecisionClient:
     """基于 aiohttp 的轻量 Gemini Decision 2 REST 客户端（零常驻进程，严格 Fail-Open）。"""
 
-    def __init__(self, config: AppConfig, *, endpoint: str | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        endpoint: str | None = None,
+        breaker: ApiCircuitBreaker | None = None,
+    ) -> None:
         self.config = config
         self.endpoint = endpoint
+        self.breaker = breaker or ApiCircuitBreaker("decision")
         self.last_error: str = ""
 
     def is_available(self) -> bool:
-        return bool(self.config.decision_enabled and self.config.has_gemini_api_key())
+        return bool(self.config.decision_enabled and ordered_gemini_credentials(self.config))
 
     async def evaluate(
         self,
@@ -160,12 +173,20 @@ class GeminiDecisionClient:
         timeout_sec: float = 6.0,
         credentials: GeminiApiCredentials | None = None,
     ) -> DecisionResponse | None:
-        """发送单次并行多题判别请求；无 Key、超时或接口异常时安全返回 None。"""
-        creds = credentials or self.config.resolve_gemini_credentials()
-        api_key = creds.api_key
-        if not api_key or not questions:
+        """发送单次并行多题判别请求；支持独立熔断、双渠道热备，无 Key/超时/异常安全返回 None。"""
+        if not questions:
             return None
-        if credentials is None and not self.config.decision_enabled:
+        if credentials is None:
+            if not self.config.decision_enabled:
+                return None
+            if not self.breaker.allow_request():
+                self.last_error = f"决策通道限流冷却中（剩 {self.breaker.remaining_sec():.0f}s）"
+                return None
+            creds_list = ordered_gemini_credentials(self.config)
+        else:
+            creds_list = [credentials] if credentials.configured else []
+
+        if not creds_list:
             return None
 
         payload = {
@@ -173,35 +194,68 @@ class GeminiDecisionClient:
             "input": input_text,
             "questions": questions,
         }
-        headers = {
-            "x-goog-api-key": api_key,
-            "Content-Type": "application/json",
-        }
-        endpoints = [self.endpoint] if self.endpoint else _decision_endpoints(creds)
         t0 = time.perf_counter()
         data = None
+        last_err = ""
+        retry_after: float | None = None
+        should_trip_breaker = False
+        used_provider = ""
+        failed_over = False
+
         try:
             timeout = aiohttp.ClientTimeout(total=max(1.5, float(timeout_sec)))
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                for idx, url in enumerate(endpoints):
-                    async with session.post(url, json=payload, headers=headers) as resp:
-                        if resp.status == 404 and idx + 1 < len(endpoints):
-                            continue
-                        if resp.status != 200:
-                            body = await resp.text()
-                            self.last_error = f"HTTP {resp.status}: {body[:120].replace(api_key, '***')}"
-                            return None
-                        data = await resp.json()
+                for c_idx, creds in enumerate(creds_list):
+                    api_key = creds.api_key
+                    headers = {
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                    }
+                    endpoints = [self.endpoint] if self.endpoint else _decision_endpoints(creds)
+                    channel_ok = False
+                    for idx, url in enumerate(endpoints):
+                        try:
+                            async with session.post(url, json=payload, headers=headers) as resp:
+                                if resp.status == 404 and idx + 1 < len(endpoints):
+                                    continue
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    used_provider = creds.provider
+                                    failed_over = c_idx > 0
+                                    channel_ok = True
+                                    break
+                                body = await resp.text()
+                                ra = parse_retry_after(resp.headers)
+                                if ra is not None:
+                                    retry_after = max(retry_after or 0.0, ra)
+                                last_err = f"HTTP {resp.status}: {body[:120].replace(api_key, '***')}"
+                                if is_retriable_quota_status(resp.status):
+                                    should_trip_breaker = True
+                                break
+                        except Exception as err:
+                            msg = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+                            last_err = msg.replace(api_key, "***")[:120]
+                            should_trip_breaker = True
+                            break
+                    if channel_ok:
                         break
         except Exception as err:
             msg = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
-            self.last_error = msg.replace(api_key, "***")[:120]
+            last_err = msg[:120]
+            should_trip_breaker = True
+
+        if data is None:
+            self.last_error = last_err or "请求失败"
+            if credentials is None and should_trip_breaker:
+                self.breaker.record_failure(self.last_error, retry_after_sec=retry_after)
             return None
 
         raw_answers = data.get("answers") if isinstance(data, dict) else None
         if not isinstance(raw_answers, dict):
             self.last_error = "响应缺少 answers 字段"
             return None
+        if credentials is None:
+            self.breaker.record_success(used_provider, failed_over=failed_over)
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_tokens = int(usage.get("total_input_tokens") or 0)
         self.last_error = ""

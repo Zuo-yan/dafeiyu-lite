@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import re
 import sqlite3
 import time
@@ -9,6 +10,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+
+from .embedding_client import content_sha1, cosine_dot, pack_vector, unpack_vector
 
 
 @dataclass(slots=True)
@@ -72,6 +75,21 @@ class StickerRecord:
     usage_count: int
     last_used_at: float
     created_at: float
+
+
+@dataclass(slots=True)
+class EpisodeRecord:
+    """历史情景对话切片（L3 向量回忆单元）。"""
+
+    id: int
+    scope_key: str
+    start_turn_id: int
+    end_turn_id: int
+    started_at: float
+    ended_at: float
+    turn_count: int
+    content: str
+    score: float = 0.0
 
 
 @dataclass(slots=True)
@@ -222,6 +240,44 @@ class LiteStore:
                     sticker_id UNINDEXED,
                     tokens,
                     tokenize = 'unicode61'
+                );
+
+                CREATE TABLE IF NOT EXISTS memory_vectors (
+                    memory_id INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                    model TEXT NOT NULL,
+                    dim INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    vec BLOB NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS turn_episodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    start_turn_id INTEGER NOT NULL,
+                    end_turn_id INTEGER NOT NULL,
+                    started_at REAL NOT NULL,
+                    ended_at REAL NOT NULL,
+                    turn_count INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    dim INTEGER NOT NULL DEFAULT 0,
+                    vec BLOB,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(scope_key, start_turn_id, end_turn_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_turn_episodes_scope
+                    ON turn_episodes(scope_key, end_turn_id DESC);
+
+                CREATE TABLE IF NOT EXISTS sticker_vectors (
+                    sticker_id INTEGER PRIMARY KEY REFERENCES stickers(id) ON DELETE CASCADE,
+                    model TEXT NOT NULL,
+                    dim INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    has_image INTEGER NOT NULL DEFAULT 0,
+                    vec BLOB NOT NULL,
+                    updated_at REAL NOT NULL
                 );
                 """
             )
@@ -589,6 +645,7 @@ class LiteStore:
                 (ts, target_id),
             )
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (target_id,))
+            db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (target_id,))
             toks = _tokenize_zh(f"{text} {next_tags}".strip())
             cur = db.execute(
                 """
@@ -859,12 +916,14 @@ class LiteStore:
                 (ts, memory_id, scope_key),
             )
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
+            db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (memory_id,))
             return bool(cur.rowcount)
 
     def clear_turns(self, scope_key: str) -> int:
-        """清空指定作用域的短期对话轮次。"""
+        """清空指定作用域的短期对话轮次与对应历史情景切片。"""
         with closing(self._connect()) as db, db:
             cur = db.execute("DELETE FROM turns WHERE scope_key = ?", (scope_key,))
+            db.execute("DELETE FROM turn_episodes WHERE scope_key = ?", (scope_key,))
             return int(cur.rowcount)
 
     def list_scopes(self) -> list[dict]:
@@ -1065,6 +1124,7 @@ class LiteStore:
             return None
         with closing(self._connect()) as db, db:
             db.execute("DELETE FROM stickers_fts WHERE sticker_id = ?", (sid,))
+            db.execute("DELETE FROM sticker_vectors WHERE sticker_id = ?", (sid,))
             db.execute("DELETE FROM stickers WHERE id = ?", (sid,))
         return rec
 
@@ -1157,6 +1217,696 @@ class LiteStore:
                     return c
             return candidates[0]
         return None
+
+    # ---------- 向量索引：L2 长期记忆 / L3 历史情景 / 多模态表情包 ----------
+
+    @staticmethod
+    def memory_embed_text(rec: MemoryRecord) -> str:
+        tags = (rec.trigger_tags or "").strip()
+        return f"{rec.content} | 触发词：{tags}" if tags else rec.content
+
+    @staticmethod
+    def sticker_embed_text(rec: StickerRecord) -> str:
+        parts = [f"表情包名称：{rec.alias}"]
+        if rec.tags:
+            parts.append(f"情绪标签：{rec.tags}")
+        if rec.scene:
+            parts.append(f"适用场景：{rec.scene}")
+        if rec.description:
+            parts.append(f"描述：{rec.description}")
+        return "；".join(parts)
+
+    def upsert_memory_vector(
+        self,
+        memory_id: int,
+        *,
+        model: str,
+        dim: int,
+        content_hash: str,
+        vec: array.array,
+    ) -> None:
+        ts = time.time()
+        blob = pack_vector(vec)
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """
+                INSERT OR REPLACE INTO memory_vectors (
+                    memory_id, model, dim, content_hash, vec, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (int(memory_id), model, int(dim), content_hash, blob, ts),
+            )
+
+    def list_memories_missing_vector(
+        self,
+        *,
+        model: str,
+        dim: int,
+        limit: int = 100,
+        force: bool = False,
+    ) -> list[MemoryRecord]:
+        """列出缺失向量、模型/维度不一致或文本摘要过期的活跃记忆。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT m.*, v.model AS v_model, v.dim AS v_dim, v.content_hash AS v_hash
+                FROM memories m
+                LEFT JOIN memory_vectors v ON v.memory_id = m.id
+                WHERE m.status = 'active'
+                ORDER BY m.id DESC
+                """
+            ).fetchall()
+        missing: list[MemoryRecord] = []
+        for r in rows:
+            rec = self._row_to_memory(r)
+            cur_hash = content_sha1(self.memory_embed_text(rec))
+            if (
+                force
+                or r["v_model"] != model
+                or int(r["v_dim"] or 0) != int(dim)
+                or r["v_hash"] != cur_hash
+            ):
+                missing.append(rec)
+                if len(missing) >= limit:
+                    break
+        return missing
+
+    def find_similar_active_memory(
+        self,
+        scope_key: str,
+        query_vec: array.array,
+        *,
+        model: str,
+        dim: int,
+        min_score: float = 0.88,
+        exclude_ids: Iterable[int] = (),
+    ) -> tuple[MemoryRecord, float] | None:
+        """在指定作用域内查找与目标向量语义高度重复的活跃记忆。"""
+        if not query_vec:
+            return None
+        exclude_set = set(exclude_ids)
+        best_rec: MemoryRecord | None = None
+        best_score = float(min_score)
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT m.*, v.vec AS v_vec
+                FROM memories m
+                JOIN memory_vectors v ON v.memory_id = m.id
+                WHERE m.scope_key = ? AND m.status = 'active'
+                  AND v.model = ? AND v.dim = ?
+                """,
+                (scope_key, model, int(dim)),
+            ).fetchall()
+        for r in rows:
+            mid = int(r["id"])
+            if mid in exclude_set:
+                continue
+            vec = unpack_vector(r["v_vec"])
+            score = cosine_dot(query_vec, vec)
+            if score >= best_score:
+                best_score = score
+                best_rec = self._row_to_memory(r)
+        if best_rec is None:
+            return None
+        return best_rec, best_score
+
+    def hybrid_search_memories(
+        self,
+        scope_key: str,
+        query_text: str,
+        query_vec: array.array | None,
+        *,
+        model: str,
+        dim: int,
+        limit: int = 24,
+        exclude_ids: Iterable[int] = (),
+        min_vec_score: float = 0.48,
+        include_fallback: bool = True,
+    ) -> tuple[list[MemoryRecord], dict[int, float]]:
+        """RRF 融合向量语义检索 + FTS5 字面检索 + 可选最新保底；无向量时自动退化为 search_memories。"""
+        if query_vec is None or not query_vec:
+            if not include_fallback:
+                return self.search_memories_for_draft(
+                    scope_key, query_text, exclude_ids=exclude_ids, limit=limit
+                ), {}
+            return self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_ids), {}
+
+        exclude_set = set(exclude_ids)
+        records_by_id: dict[int, MemoryRecord] = {}
+        vec_scores: dict[int, float] = {}
+        fts_ranked: list[int] = []
+        vec_ranked: list[int] = []
+        learned_fallback: list[int] = []
+        now_ts = time.time()
+
+        with closing(self._connect()) as db:
+            # 1) 全作用域活跃记忆向量粗排（突破 40 条窗口限制）
+            v_rows = db.execute(
+                """
+                SELECT m.*, v.vec AS v_vec
+                FROM memories m
+                JOIN memory_vectors v ON v.memory_id = m.id
+                WHERE m.scope_key = ? AND m.status = 'active'
+                  AND v.model = ? AND v.dim = ?
+                """,
+                (scope_key, model, int(dim)),
+            ).fetchall()
+            scored: list[tuple[float, int]] = []
+            for r in v_rows:
+                mid = int(r["id"])
+                if mid in exclude_set:
+                    continue
+                sim = cosine_dot(query_vec, unpack_vector(r["v_vec"]))
+                if sim >= min_vec_score:
+                    records_by_id[mid] = self._row_to_memory(r)
+                    vec_scores[mid] = sim
+                    scored.append((sim, mid))
+            scored.sort(key=lambda pair: (-pair[0], -pair[1]))
+            vec_ranked = [mid for _, mid in scored[:20]]
+
+            # 2) FTS5 精确/2-gram 字面检索
+            terms = _extract_query_terms(query_text)
+            if terms:
+                fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
+                try:
+                    fts_rows = db.execute(
+                        """
+                        SELECT m.*
+                        FROM memories_fts f
+                        JOIN memories m ON m.id = f.memory_id
+                        WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                          AND memories_fts MATCH ?
+                        ORDER BY bm25(memories_fts), m.id DESC
+                        LIMIT ?
+                        """,
+                        (scope_key, scope_key, fts_query, 12 + len(exclude_set)),
+                    ).fetchall()
+                    for r in fts_rows:
+                        mid = int(r["id"])
+                        if mid in exclude_set:
+                            continue
+                        records_by_id.setdefault(mid, self._row_to_memory(r))
+                        if mid not in fts_ranked:
+                            fts_ranked.append(mid)
+                            if len(fts_ranked) >= 12:
+                                break
+                except sqlite3.OperationalError:
+                    pass
+
+            # 3) 可选：最新 3 条 learned/manual 保底（防止刚教的新梗短问句漏召回）
+            if include_fallback:
+                l_rows = db.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE scope_key = ? AND status = 'active' AND source IN ('learned', 'manual')
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (scope_key, 3 + len(exclude_set)),
+                ).fetchall()
+                for r in l_rows:
+                    mid = int(r["id"])
+                    if mid in exclude_set:
+                        continue
+                    records_by_id.setdefault(mid, self._row_to_memory(r))
+                    learned_fallback.append(mid)
+                    if len(learned_fallback) >= 3:
+                        break
+
+        # 4) RRF 融合 + 温和近因加权（0.002 级别，确保语义相关性绝对主导）
+        rrf_k = 60.0
+        fused: dict[int, float] = {}
+        for rank, mid in enumerate(vec_ranked):
+            fused[mid] = fused.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
+        for rank, mid in enumerate(fts_ranked):
+            fused[mid] = fused.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
+        for mid in learned_fallback:
+            fused[mid] = fused.get(mid, 0.0) + 0.005
+
+        for mid in list(fused):
+            rec = records_by_id[mid]
+            age_days = max(0.0, (now_ts - float(rec.updated_at or rec.created_at or 0.0)) / 86400.0)
+            fused[mid] += 0.002 / (1.0 + age_days / 30.0)
+
+        ordered_ids = sorted(
+            fused.keys(),
+            key=lambda mid: (-fused[mid], -vec_scores.get(mid, 0.0), -mid),
+        )
+        return [records_by_id[mid] for mid in ordered_ids[:limit]], vec_scores
+
+    def hybrid_search_memories_for_draft(
+        self,
+        scope_key: str,
+        draft_text: str,
+        draft_vec: array.array | None,
+        *,
+        model: str,
+        dim: int,
+        exclude_ids: Iterable[int] = (),
+        limit: int = 6,
+        min_vec_score: float = 0.58,
+    ) -> list[MemoryRecord]:
+        """无保底草稿反查：结合向量高阈值与 FTS5 探测主轮漏召回记忆。"""
+        if draft_vec is None or not draft_vec:
+            return self.search_memories_for_draft(
+                scope_key, draft_text, exclude_ids=exclude_ids, limit=limit
+            )
+        recalled, _ = self.hybrid_search_memories(
+            scope_key,
+            draft_text,
+            draft_vec,
+            model=model,
+            dim=dim,
+            limit=limit,
+            exclude_ids=exclude_ids,
+            min_vec_score=min_vec_score,
+            include_fallback=False,
+        )
+        return recalled
+
+    def oldest_recent_turn_id(self, scope_key: str, *, limit: int = 12) -> int | None:
+        """返回指定作用域最近 limit 轮中最早一条的 turns.id，用于排除 L3 重叠切片。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT id FROM turns WHERE scope_key = ? ORDER BY id DESC LIMIT ?",
+                (scope_key, max(1, int(limit))),
+            ).fetchall()
+        if not rows:
+            return None
+        return int(rows[-1]["id"])
+
+    def sync_turn_episodes(
+        self,
+        scope_key: str,
+        *,
+        topic_gap_sec: int = 900,
+        max_turns: int = 8,
+        max_chars: int = 900,
+        overlap_turns: int = 2,
+        min_turns: int = 2,
+        min_chars: int = 25,
+        exclude_recent_turns: int = 12,
+    ) -> int:
+        """将超过近期窗口的历史对话按 15 分钟断档切片幂等写入 turn_episodes（保留已有向量）。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT id, role, sender_label, content, image_note, created_at
+                FROM turns
+                WHERE scope_key = ?
+                ORDER BY id ASC
+                """,
+                (scope_key,),
+            ).fetchall()
+
+        if exclude_recent_turns > 0:
+            if len(rows) <= exclude_recent_turns:
+                return 0
+            rows = rows[:-exclude_recent_turns]
+        if len(rows) < min_turns:
+            return 0
+
+        # 先按时间断档分成自然对话段
+        sessions: list[list[sqlite3.Row]] = []
+        cur: list[sqlite3.Row] = []
+        prev_ts = 0.0
+        for r in rows:
+            ts = float(r["created_at"] or 0.0)
+            if cur and (ts - prev_ts) >= topic_gap_sec:
+                sessions.append(cur)
+                cur = []
+            cur.append(r)
+            prev_ts = ts
+        if cur:
+            sessions.append(cur)
+
+        def _fmt_turn(r: sqlite3.Row) -> str:
+            who = "大肥鱼" if r["role"] == "assistant" else (str(r["sender_label"] or "").strip() or "群友")
+            body = str(r["content"] or "").strip().replace("\n", " ")
+            extra = f" [{r['image_note']}]" if r["image_note"] else ""
+            return f"{who}: {body}{extra}"
+
+        episodes_to_insert: list[tuple] = []
+        now_ts = time.time()
+        safe_overlap = max(0, min(overlap_turns, max_turns - 1))
+
+        for seg in sessions:
+            idx = 0
+            seg_len = len(seg)
+            while idx < seg_len:
+                chunk: list[sqlite3.Row] = []
+                char_sum = 0
+                j = idx
+                while j < seg_len and len(chunk) < max_turns:
+                    line = _fmt_turn(seg[j])
+                    if chunk and char_sum + len(line) > max_chars:
+                        break
+                    chunk.append(seg[j])
+                    char_sum += len(line)
+                    j += 1
+                if not chunk:
+                    chunk = [seg[idx]]
+                    j = idx + 1
+                raw_text_len = sum(len(str(x["content"] or "").strip()) for x in chunk)
+                if len(chunk) >= min_turns and raw_text_len >= min_chars:
+                    body = "\n".join(_fmt_turn(x) for x in chunk)
+                    episodes_to_insert.append(
+                        (
+                            scope_key,
+                            int(chunk[0]["id"]),
+                            int(chunk[-1]["id"]),
+                            float(chunk[0]["created_at"] or 0.0),
+                            float(chunk[-1]["created_at"] or 0.0),
+                            len(chunk),
+                            body,
+                            content_sha1(body),
+                            now_ts,
+                        )
+                    )
+                if j >= seg_len:
+                    break
+                next_idx = max(idx + 1, j - safe_overlap)
+                idx = next_idx
+
+        if not episodes_to_insert:
+            return 0
+        inserted = 0
+        with closing(self._connect()) as db, db:
+            for item in episodes_to_insert:
+                cur_exec = db.execute(
+                    """
+                    INSERT OR IGNORE INTO turn_episodes (
+                        scope_key, start_turn_id, end_turn_id, started_at, ended_at,
+                        turn_count, content, content_hash, model, dim, vec, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, ?)
+                    """,
+                    item,
+                )
+                if cur_exec.rowcount:
+                    inserted += 1
+        return inserted
+
+    def list_episodes_missing_vector(
+        self,
+        *,
+        model: str,
+        dim: int,
+        limit: int = 100,
+        force: bool = False,
+    ) -> list[EpisodeRecord]:
+        with closing(self._connect()) as db:
+            if force:
+                rows = db.execute(
+                    "SELECT * FROM turn_episodes ORDER BY end_turn_id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """
+                    SELECT * FROM turn_episodes
+                    WHERE vec IS NULL OR model != ? OR dim != ?
+                    ORDER BY end_turn_id DESC
+                    LIMIT ?
+                    """,
+                    (model, int(dim), limit),
+                ).fetchall()
+        return [
+            EpisodeRecord(
+                id=int(r["id"]),
+                scope_key=str(r["scope_key"]),
+                start_turn_id=int(r["start_turn_id"]),
+                end_turn_id=int(r["end_turn_id"]),
+                started_at=float(r["started_at"]),
+                ended_at=float(r["ended_at"]),
+                turn_count=int(r["turn_count"]),
+                content=str(r["content"]),
+            )
+            for r in rows
+        ]
+
+    def upsert_episode_vector(
+        self,
+        episode_id: int,
+        *,
+        model: str,
+        dim: int,
+        vec: array.array,
+    ) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """
+                UPDATE turn_episodes
+                SET model = ?, dim = ?, vec = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (model, int(dim), pack_vector(vec), time.time(), int(episode_id)),
+            )
+
+    def search_turn_episodes(
+        self,
+        scope_key: str,
+        query_vec: array.array | None,
+        *,
+        model: str,
+        dim: int,
+        exclude_after_turn_id: int | None = None,
+        min_score: float = 0.65,
+        limit: int = 2,
+    ) -> list[EpisodeRecord]:
+        """严格按 scope_key 召回高相似历史情景切片，并排除近期对话边界防止重复。"""
+        if query_vec is None or not query_vec:
+            return []
+        sql = (
+            "SELECT * FROM turn_episodes "
+            "WHERE scope_key = ? AND vec IS NOT NULL AND model = ? AND dim = ?"
+        )
+        params: list[object] = [scope_key, model, int(dim)]
+        if exclude_after_turn_id is not None:
+            sql += " AND end_turn_id < ?"
+            params.append(int(exclude_after_turn_id))
+        with closing(self._connect()) as db:
+            rows = db.execute(sql, params).fetchall()
+        hits: list[EpisodeRecord] = []
+        for r in rows:
+            sim = cosine_dot(query_vec, unpack_vector(r["vec"]))
+            if sim >= min_score:
+                hits.append(
+                    EpisodeRecord(
+                        id=int(r["id"]),
+                        scope_key=str(r["scope_key"]),
+                        start_turn_id=int(r["start_turn_id"]),
+                        end_turn_id=int(r["end_turn_id"]),
+                        started_at=float(r["started_at"]),
+                        ended_at=float(r["ended_at"]),
+                        turn_count=int(r["turn_count"]),
+                        content=str(r["content"]),
+                        score=sim,
+                    )
+                )
+        hits.sort(key=lambda ep: (-ep.score, -ep.end_turn_id))
+        # 若前两段重叠度过高，优先保留彼此不重叠的历史片段
+        picked: list[EpisodeRecord] = []
+        for ep in hits:
+            if any(
+                not (ep.end_turn_id < prev.start_turn_id or ep.start_turn_id > prev.end_turn_id)
+                for prev in picked
+            ):
+                continue
+            picked.append(ep)
+            if len(picked) >= limit:
+                break
+        return picked
+
+    def upsert_sticker_vector(
+        self,
+        sticker_id: int,
+        *,
+        model: str,
+        dim: int,
+        content_hash: str,
+        has_image: bool,
+        vec: array.array,
+    ) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """
+                INSERT OR REPLACE INTO sticker_vectors (
+                    sticker_id, model, dim, content_hash, has_image, vec, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (int(sticker_id), model, int(dim), content_hash, int(bool(has_image)), pack_vector(vec), time.time()),
+            )
+
+    def list_stickers_missing_vector(
+        self,
+        *,
+        model: str,
+        dim: int,
+        limit: int = 100,
+        force: bool = False,
+    ) -> list[StickerRecord]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT s.*, v.model AS v_model, v.dim AS v_dim, v.content_hash AS v_hash
+                FROM stickers s
+                LEFT JOIN sticker_vectors v ON v.sticker_id = s.id
+                WHERE s.enabled = 1
+                ORDER BY s.is_exclusive DESC, s.usage_count DESC, s.id ASC
+                """
+            ).fetchall()
+        missing: list[StickerRecord] = []
+        for r in rows:
+            rec = self._row_to_sticker(r)
+            cur_hash = content_sha1(f"{rec.file_name}|{self.sticker_embed_text(rec)}")
+            if (
+                force
+                or r["v_model"] != model
+                or int(r["v_dim"] or 0) != int(dim)
+                or r["v_hash"] != cur_hash
+            ):
+                missing.append(rec)
+                if len(missing) >= limit:
+                    break
+        return missing
+
+    def select_candidate_stickers_hybrid(
+        self,
+        query_text: str,
+        query_vec: array.array | None,
+        *,
+        model: str,
+        dim: int,
+        recent_aliases: Iterable[str] = (),
+        limit: int = 12,
+    ) -> list[StickerRecord]:
+        """多模态向量 + FTS5 融合筛选表情包候选，并保持近期防复读冷却排序。"""
+        if query_vec is None or not query_vec:
+            return self.select_candidate_stickers(query_text, recent_aliases=recent_aliases, limit=limit)
+
+        recent_set = set(recent_aliases)
+        by_id: dict[int, StickerRecord] = {}
+        vec_ranked: list[int] = []
+        fts_ranked: list[int] = []
+
+        with closing(self._connect()) as db:
+            v_rows = db.execute(
+                """
+                SELECT s.*, v.vec AS v_vec
+                FROM stickers s
+                JOIN sticker_vectors v ON v.sticker_id = s.id
+                WHERE s.enabled = 1 AND v.model = ? AND v.dim = ?
+                """,
+                (model, int(dim)),
+            ).fetchall()
+            scored: list[tuple[float, int]] = []
+            for r in v_rows:
+                rec = self._row_to_sticker(r)
+                by_id[rec.id] = rec
+                scored.append((cosine_dot(query_vec, unpack_vector(r["v_vec"])), rec.id))
+            scored.sort(key=lambda pair: (-pair[0], -pair[1]))
+            vec_ranked = [sid for _, sid in scored[: max(limit, 16)]]
+
+            terms = _extract_query_terms(query_text)
+            if terms:
+                fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
+                try:
+                    fts_rows = db.execute(
+                        """
+                        SELECT s.*
+                        FROM stickers_fts f
+                        JOIN stickers s ON s.id = f.sticker_id
+                        WHERE s.enabled = 1 AND stickers_fts MATCH ?
+                        ORDER BY bm25(stickers_fts), s.is_exclusive DESC, s.usage_count DESC
+                        LIMIT ?
+                        """,
+                        (fts_query, max(limit, 12)),
+                    ).fetchall()
+                    for r in fts_rows:
+                        rec = self._row_to_sticker(r)
+                        by_id.setdefault(rec.id, rec)
+                        if rec.id not in fts_ranked:
+                            fts_ranked.append(rec.id)
+                except sqlite3.OperationalError:
+                    pass
+
+            if len(by_id) < limit + len(recent_set):
+                all_enabled = db.execute(
+                    """
+                    SELECT * FROM stickers
+                    WHERE enabled = 1
+                    ORDER BY is_exclusive DESC, usage_count DESC, id ASC
+                    """
+                ).fetchall()
+                for r in all_enabled:
+                    rec = self._row_to_sticker(r)
+                    by_id.setdefault(rec.id, rec)
+
+        if not vec_ranked:
+            return self.select_candidate_stickers(query_text, recent_aliases=recent_aliases, limit=limit)
+
+        rrf_k = 30.0
+        fused: dict[int, float] = {}
+        for rank, sid in enumerate(vec_ranked):
+            fused[sid] = fused.get(sid, 0.0) + 1.2 / (rrf_k + rank + 1.0)
+        for rank, sid in enumerate(fts_ranked):
+            fused[sid] = fused.get(sid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
+        for sid, rec in by_id.items():
+            fused.setdefault(sid, 0.0)
+            if rec.is_exclusive:
+                fused[sid] += 0.002
+
+        ordered = [by_id[sid] for sid in sorted(by_id.keys(), key=lambda sid: (-fused[sid], -by_id[sid].usage_count, sid))]
+        fresh = [rec for rec in ordered if rec.alias not in recent_set]
+        cooled = [rec for rec in ordered if rec.alias in recent_set]
+        return (fresh + cooled)[:limit]
+
+    def get_vector_index_stats(self, *, model: str, dim: int) -> dict:
+        """统计记忆、历史情景切片和表情包的向量索引覆盖情况。"""
+        with closing(self._connect()) as db:
+            mem_total = int(db.execute("SELECT COUNT(*) FROM memories WHERE status = 'active'").fetchone()[0])
+            mem_indexed = int(
+                db.execute(
+                    """
+                    SELECT COUNT(*) FROM memories m
+                    JOIN memory_vectors v ON v.memory_id = m.id
+                    WHERE m.status = 'active' AND v.model = ? AND v.dim = ?
+                    """,
+                    (model, int(dim)),
+                ).fetchone()[0]
+            )
+            ep_total = int(db.execute("SELECT COUNT(*) FROM turn_episodes").fetchone()[0])
+            ep_indexed = int(
+                db.execute(
+                    """
+                    SELECT COUNT(*) FROM turn_episodes
+                    WHERE vec IS NOT NULL AND model = ? AND dim = ?
+                    """,
+                    (model, int(dim)),
+                ).fetchone()[0]
+            )
+            stk_total = int(db.execute("SELECT COUNT(*) FROM stickers WHERE enabled = 1").fetchone()[0])
+            stk_indexed = int(
+                db.execute(
+                    """
+                    SELECT COUNT(*) FROM stickers s
+                    JOIN sticker_vectors v ON v.sticker_id = s.id
+                    WHERE s.enabled = 1 AND v.model = ? AND v.dim = ?
+                    """,
+                    (model, int(dim)),
+                ).fetchone()[0]
+            )
+        return {
+            "model": model,
+            "dim": int(dim),
+            "memories_total": mem_total,
+            "memories_indexed": mem_indexed,
+            "episodes_total": ep_total,
+            "episodes_indexed": ep_indexed,
+            "stickers_total": stk_total,
+            "stickers_indexed": stk_indexed,
+        }
 
     @staticmethod
     def _row_to_sticker(row: sqlite3.Row) -> StickerRecord:

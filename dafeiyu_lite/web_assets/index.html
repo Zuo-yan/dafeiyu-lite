@@ -586,10 +586,52 @@
               </div>
             </div>
 
+            <div class="guardrail-group" style="margin-top:16px;">
+              <div class="row-between" style="gap:10px; flex-wrap:wrap;">
+                <div class="row" style="gap:8px; flex-wrap:wrap;">
+                  <h3 style="border-bottom:none; padding-bottom:0;">多模态向量与熔断热备（gemini-embedding-2）</h3>
+                  <span id="vec-breaker-badge" class="badge">向量：检测中</span>
+                  <span id="d2-breaker-badge" class="badge">决策：检测中</span>
+                </div>
+                <button id="btn-vec-rebuild" class="btn btn-secondary btn-sm" type="button">补全向量索引</button>
+              </div>
+              <div id="vec-index-summary" class="muted" style="font-size:12.5px;">索引覆盖率：读取中…</div>
+              <div class="feature-toggle-grid">
+                <label class="feature-toggle-card">
+                  <div class="ftc-head">
+                    <input id="gr-embedding-enabled" type="checkbox" checked />
+                    <strong>多模态向量混合检索</strong>
+                  </div>
+                  <span class="ftc-desc">突破 40 条记忆盲区，向量 + FTS5 融合粗排并支持写入语义去重</span>
+                </label>
+                <label class="feature-toggle-card">
+                  <div class="ftc-head">
+                    <input id="gr-episode-recall-enabled" type="checkbox" checked />
+                    <strong>历史情景回忆（L3 切片）</strong>
+                  </div>
+                  <span class="ftc-desc">按 15 分钟断档切片旧聊天，高相似时才精准唤起过往片段</span>
+                </label>
+                <label class="feature-toggle-card">
+                  <div class="ftc-head">
+                    <input id="gr-sticker-vector-enabled" type="checkbox" checked />
+                    <strong>表情包图/文多模态候选</strong>
+                  </div>
+                  <span class="ftc-desc">复用同一查询向量联合匹配表情画面与标签，保持防复读冷却</span>
+                </label>
+                <label class="feature-toggle-card">
+                  <div class="ftc-head">
+                    <input id="gr-api-failover-enabled" type="checkbox" checked />
+                    <strong>双渠道热备（AI Studio ⇄ Vertex AI）</strong>
+                  </div>
+                  <span class="ftc-desc">主渠道 429/故障时自动切换另一已配置渠道；全限流则 0ms 回退 FTS5</span>
+                </label>
+              </div>
+            </div>
+
             <details class="advanced-fold">
               <summary class="advanced-fold-summary">
                 <span>高级阈值调优（默认已设为推荐最优值）</span>
-                <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 自修 0.72</span>
+                <span id="review-threshold-summary" class="badge tabular">联网 0.68 · 自修 0.72 · 情景 0.65 · 去重 0.88</span>
               </summary>
               <div class="advanced-fold-body">
                 <div class="spacetime-form-grid">
@@ -602,6 +644,16 @@
                     <label class="field-label" for="gr-rewrite-threshold">自修触发阈值（0.10 ~ 0.99）</label>
                     <input id="gr-rewrite-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
                     <div class="field-hint">推荐 0.72 · 调低质检更严，调高仅在明显记忆冲突、瞎编或 AI 腔时打回原主力自修</div>
+                  </div>
+                  <div>
+                    <label class="field-label" for="gr-episode-min-score">历史情景召回门槛（0.10 ~ 0.99）</label>
+                    <input id="gr-episode-min-score" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+                    <div class="field-hint">推荐 0.65 · 宁缺毋滥，调高更严谨只在明显聊到旧事时唤起历史片段</div>
+                  </div>
+                  <div>
+                    <label class="field-label" for="gr-memory-dedup-threshold">写入语义去重阈值（0.10 ~ 0.99）</label>
+                    <input id="gr-memory-dedup-threshold" class="input tabular" type="number" min="0.1" max="0.99" step="0.01" />
+                    <div class="field-hint">推荐 0.88 · 与已有记忆向量余弦超过此值时跳过重复写入</div>
                   </div>
                 </div>
                 <div class="advanced-fold-actions">
@@ -783,7 +835,7 @@
 
           <div class="grid-2">
             <div class="row">
-              <input id="mem-search" class="input" type="text" placeholder="输入关键词检索记忆（留空展示全部）..." style="flex:1;" />
+              <input id="mem-search" class="input" type="text" placeholder="输入关键词或语义描述检索记忆（支持混合向量检索，留空看全部）..." style="flex:1;" />
               <button id="btn-mem-search" class="btn btn-secondary" type="button">检索</button>
             </div>
             <div class="row">

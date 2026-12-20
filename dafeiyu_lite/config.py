@@ -13,9 +13,13 @@ from .api_secrets import ApiSecretStore, GeminiApiCredentials, VALID_GEMINI_PROV
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
-# 决策与主力原生联网查证推荐默认参数
+# 决策、主力原生联网查证与多模态向量推荐默认参数
 DEFAULT_WEB_SEARCH_THRESHOLD = 0.68
 DEFAULT_DECISION_REWRITE_THRESHOLD = 0.72
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-2"
+DEFAULT_EMBEDDING_DIM = 768
+DEFAULT_EPISODE_MIN_SCORE = 0.65
+DEFAULT_MEMORY_DEDUP_THRESHOLD = 0.88
 
 # 仅持久化非敏感运行选项，严禁保存任何密钥或 OpenID
 PERSISTED_FIELDS = (
@@ -48,6 +52,14 @@ PERSISTED_FIELDS = (
     "web_search_enabled",
     "web_search_threshold",
     "gemini_api_provider",
+    "embedding_enabled",
+    "embedding_model",
+    "embedding_dim",
+    "episode_recall_enabled",
+    "episode_min_score",
+    "memory_dedup_threshold",
+    "sticker_vector_enabled",
+    "api_failover_enabled",
 )
 
 
@@ -167,6 +179,18 @@ class AppConfig:
         default_factory=lambda: os.environ.get("DAFEIYU_GEMINI_PROVIDER", "ai_studio")
     )
 
+    # 多模态向量引擎（gemini-embedding-2）与双渠道热备保护配置
+    embedding_enabled: bool = True
+    embedding_model: str = field(
+        default_factory=lambda: os.environ.get("DAFEIYU_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+    )
+    embedding_dim: int = DEFAULT_EMBEDDING_DIM
+    episode_recall_enabled: bool = True
+    episode_min_score: float = DEFAULT_EPISODE_MIN_SCORE
+    memory_dedup_threshold: float = DEFAULT_MEMORY_DEDUP_THRESHOLD
+    sticker_vector_enabled: bool = True
+    api_failover_enabled: bool = True
+
     # 表情包库筛选与防刷屏频率控制参数
     max_sticker_candidates: int = 12
     sticker_cooldown_turns: int = 3
@@ -283,9 +307,12 @@ class AppConfig:
         ai_creds = self.resolve_gemini_credentials(provider="ai_studio")
         vx_creds = self.resolve_gemini_credentials(provider="vertex_ai")
         active = vx_creds if self.gemini_api_provider == "vertex_ai" else ai_creds
+        any_ready = bool(ai_creds.configured or vx_creds.configured)
         return {
             "active_provider": self.gemini_api_provider,
             "active_ready": active.configured,
+            "any_ready": any_ready,
+            "api_failover_enabled": self.api_failover_enabled,
             "ai_studio": {
                 "configured": ai_creds.configured,
                 "source": ai_creds.source,
@@ -305,4 +332,10 @@ class AppConfig:
         return self.resolve_gemini_credentials().api_key
 
     def has_gemini_api_key(self) -> bool:
-        return bool(self.get_gemini_api_key())
+        if self.get_gemini_api_key():
+            return True
+        if self.api_failover_enabled:
+            for alt in VALID_GEMINI_PROVIDERS:
+                if alt != self.gemini_api_provider and self.resolve_gemini_credentials(provider=alt).configured:
+                    return True
+        return False

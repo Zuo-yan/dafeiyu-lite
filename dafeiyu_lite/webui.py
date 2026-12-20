@@ -108,6 +108,8 @@ class WebUIServer:
 
         app.router.add_get("/api/guardrails", self._handle_get_guardrails)
         app.router.add_post("/api/guardrails", self._handle_save_guardrails)
+        app.router.add_get("/api/vectors/status", self._handle_get_vectors_status)
+        app.router.add_post("/api/vectors/rebuild", self._handle_rebuild_vectors)
         app.router.add_get("/api/changelog", self._handle_get_changelog)
         app.router.add_get("/api/gemini-credentials", self._handle_get_gemini_credentials)
         app.router.add_post("/api/gemini-credentials", self._handle_save_gemini_credentials)
@@ -296,6 +298,7 @@ class WebUIServer:
             enabled=True,
         )
         rec = self.hub.store.get_sticker_by_id(sid)
+        self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "item": _sticker_to_dict(rec) if rec else None})
 
     async def _handle_update_sticker(self, request: web.Request) -> web.Response:
@@ -311,6 +314,7 @@ class WebUIServer:
         )
         if not rec:
             return web.json_response({"ok": False, "error": "表情包不存在"}, status=404)
+        self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "item": _sticker_to_dict(rec)})
 
     async def _handle_delete_sticker(self, request: web.Request) -> web.Response:
@@ -334,8 +338,32 @@ class WebUIServer:
         if not scope_key:
             scopes = self.hub.store.list_scopes()
             scope_key = scopes[0]["scope_key"] if scopes else "group:guowang_fuxian"
+        search_mode = "list"
         if q:
-            items = self.hub.store.search_memories(scope_key, q, limit=50)
+            query_vec = None
+            if self.hub.embedding_client.is_available():
+                emb_res = await self.hub.embedding_client.embed_content(
+                    text=q,
+                    task_type="RETRIEVAL_QUERY",
+                    timeout_sec=4.0,
+                )
+                if emb_res.used and emb_res.vector is not None:
+                    query_vec = emb_res.vector
+            if query_vec is not None:
+                items, _scores = self.hub.store.hybrid_search_memories(
+                    scope_key,
+                    q,
+                    query_vec,
+                    model=self.hub.embedding_client.model,
+                    dim=self.hub.embedding_client.dim,
+                    limit=50,
+                    min_vec_score=0.45,
+                    include_fallback=False,
+                )
+                search_mode = "hybrid"
+            else:
+                items = self.hub.store.search_memories(scope_key, q, limit=50)
+                search_mode = "fts"
             if source == "pinned":
                 items = [m for m in items if m.pinned]
             elif source:
@@ -352,6 +380,7 @@ class WebUIServer:
         return web.json_response(
             {
                 "scope_key": scope_key,
+                "search_mode": search_mode,
                 "items": [_memory_to_dict(m) for m in items],
                 "counts": counts,
                 "pinned_count": pinned_count,
@@ -374,6 +403,8 @@ class WebUIServer:
             pinned=pinned,
             trigger_tags=trigger_tags,
         )
+        if mid is not None:
+            self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "id": mid})
 
     async def _handle_update_memory(self, request: web.Request) -> web.Response:
@@ -390,6 +421,8 @@ class WebUIServer:
         tags_arg = str(body["trigger_tags"] or "").strip() if has_tags else None
         if not has_content:
             rec = self.hub.store.set_memory_pin(scope_key, mid, pinned=pinned_arg, trigger_tags=tags_arg)
+            if rec is not None and has_tags:
+                self.hub.schedule_vector_sync(delay_sec=0.5)
             return web.json_response(
                 {"ok": rec is not None, "id": rec.id if rec else None, "pinned": rec.pinned if rec else False}
             )
@@ -402,6 +435,8 @@ class WebUIServer:
             pinned=pinned_arg,
             trigger_tags=tags_arg,
         )
+        if new_id is not None:
+            self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": new_id is not None, "id": new_id})
 
     async def _handle_delete_memory(self, request: web.Request) -> web.Response:
@@ -435,6 +470,23 @@ class WebUIServer:
             return web.json_response({"ok": True, "guardrails": updated})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_get_vectors_status(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.hub.get_vector_status())
+
+    async def _handle_rebuild_vectors(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        force = bool((body or {}).get("force", False))
+        try:
+            result = await self.hub.sync_vectors_once(
+                force=force,
+                max_memories=500,
+                max_episodes=500,
+                max_stickers=200,
+            )
+            return web.json_response({"ok": True, **result})
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
 
     async def _handle_get_changelog(self, _request: web.Request) -> web.StreamResponse:
         path = ASSETS_DIR / "changelog.json"

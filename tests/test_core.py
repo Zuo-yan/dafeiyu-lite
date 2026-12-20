@@ -2138,6 +2138,261 @@ class CoreTests(unittest.TestCase):
 
                 asyncio.run(_run())
 
+    def test_api_circuit_breaker_and_retry_after(self) -> None:
+        from dafeiyu_lite.api_resilience import ApiCircuitBreaker, parse_retry_after
+
+        self.assertEqual(parse_retry_after({"Retry-After": "120"}), 120.0)
+        self.assertEqual(parse_retry_after({"retry-after": "2"}), 5.0)
+        self.assertEqual(parse_retry_after({"Retry-After": "9999"}), 1800.0)
+        self.assertIsNone(parse_retry_after({"Retry-After": "invalid-date"}))
+
+        br = ApiCircuitBreaker("embedding", steps=(60, 300, 900))
+        self.assertTrue(br.allow_request(now=100.0))
+        d1 = br.record_failure("HTTP 429", now=100.0)
+        self.assertEqual(d1, 60.0)
+        self.assertFalse(br.allow_request(now=130.0))
+        self.assertEqual(br.status_dict(now=130.0)["state"], "cooldown")
+        # 冷却到期允许 Half-Open 试探
+        self.assertTrue(br.allow_request(now=161.0))
+        d2 = br.record_failure("HTTP 429", retry_after_sec=420.0, now=161.0)
+        self.assertEqual(d2, 420.0)
+        self.assertFalse(br.allow_request(now=500.0))
+        # 成功恢复后彻底清零
+        br.record_success("vertex_ai", failed_over=True)
+        st = br.status_dict(now=500.0)
+        self.assertEqual(st["state"], "ok")
+        self.assertEqual(st["consecutive_failures"], 0)
+        self.assertEqual(st["last_provider"], "vertex_ai")
+        self.assertEqual(st["failover_count"], 1)
+
+    def test_vector_hybrid_memory_episodes_dedup_and_stickers(self) -> None:
+        from dafeiyu_lite.embedding_client import content_sha1, cosine_dot, normalize_vector, pack_vector, unpack_vector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LiteStore(Path(tmp) / "vec.sqlite3")
+            v_night = normalize_vector([1.0, 0.1, 0.0, 0.0])
+            v_night_dup = normalize_vector([0.99, 0.14, 0.0, 0.0])
+            v_cat = normalize_vector([0.0, 0.0, 1.0, 0.05])
+            self.assertAlmostEqual(cosine_dot(unpack_vector(pack_vector(v_night)), v_night), 1.0, places=5)
+
+            # 制造 45 条无关填充记忆 + 1 条很老但语义强相关的记忆，验证突破 40 条盲区
+            old_id = store.add_memory("group:t", "主人平时上夜班白天补觉", source="legacy", category="note")
+            assert old_id is not None
+            store.upsert_memory_vector(
+                old_id,
+                model="gemini-embedding-2",
+                dim=4,
+                content_hash=content_sha1("主人平时上夜班白天补觉"),
+                vec=v_night,
+            )
+            fill_topics = (
+                "喜欢喝冰美式不加糖", "周末常去公园散步", "常用编辑器是VSCode", "电脑显卡是AMD系列",
+                "最近在学Rust异步", "早餐偏好豆浆油条", "养了一只橘白短毛猫", "常玩策略回合制游戏",
+                "喜欢晴天海边吹风", "听歌偏爱轻音乐纯音", "常用手机是安卓旗舰", "习惯深夜整理笔记",
+                "周末偶尔自己做面条", "喜欢收集机械键盘", "不太喜欢香菜和折耳根", "计划年底换人体工学椅",
+                "习惯用快捷键切换窗口", "平时关注天文航天新闻", "喜欢看科幻悬疑小说", "书桌左侧放着暖光台灯",
+                "夏天爱吃西瓜和荔枝", "冬天喜欢煮热红茶喝", "出门喜欢背双肩帆布包", "笔记主要用Markdown写",
+                "喜欢简洁清爽的桌面", "不太爱看冗长的发布会", "偏好深海蓝手账风配色", "平时喜欢拍晚霞和云层",
+                "习惯把待办拆成小步骤", "偶尔会在客厅拼积木", "喜欢安静的咖啡馆角落", "雨天更容易专注写东西",
+                "常备润喉糖和薄荷茶", "习惯定期清理电脑缓存", "关注开源轻量桌面工具", "周末喜欢多睡两小时",
+                "看电影偏爱节奏紧凑片", "书架上摆着几本建筑册", "喜欢用陶瓷马克杯喝水", "晚上会开启屏幕护眼色",
+                "偶尔研究家庭网络拓扑", "喜欢去海鲜市场逛逛", "偏好无香味的护手霜", "常用云盘备份重要照片",
+            )
+            for idx, topic in enumerate(fill_topics):
+                fid = store.add_memory("group:t", f"{topic}（档{idx}）", source="legacy", category="note")
+                assert fid is not None
+                store.upsert_memory_vector(
+                    fid,
+                    model="gemini-embedding-2",
+                    dim=4,
+                    content_hash=content_sha1(f"{topic}（档{idx}）"),
+                    vec=v_cat,
+                )
+
+            # 1) 语义去重能识别换说法的高相似记忆
+            dup = store.find_similar_active_memory(
+                "group:t", v_night_dup, model="gemini-embedding-2", dim=4, min_score=0.88
+            )
+            self.assertIsNotNone(dup)
+            assert dup is not None
+            self.assertEqual(dup[0].id, old_id)
+            # 严格作用域隔离
+            self.assertIsNone(
+                store.find_similar_active_memory(
+                    "private:other", v_night_dup, model="gemini-embedding-2", dim=4, min_score=0.88
+                )
+            )
+
+            # 2) 混合检索在字面无重叠时也能把最早的 #old_id 排到第一
+            hits, scores = store.hybrid_search_memories(
+                "group:t",
+                "作息安排怎样",
+                v_night_dup,
+                model="gemini-embedding-2",
+                dim=4,
+                limit=10,
+                include_fallback=False,
+            )
+            self.assertTrue(hits)
+            self.assertEqual(hits[0].id, old_id)
+            self.assertGreater(scores[old_id], 0.9)
+
+            # 3) L3 历史情景切片（15 分钟断档 + 排除最近 12 轮）
+            base_ts = 1_760_000_000.0
+            for idx in range(20):
+                # 第 0~5 轮为旧话题，第 6~19 轮间隔 2 小时
+                ts = base_ts + (idx * 30 if idx < 6 else 7200 + idx * 30)
+                store.append_turn(
+                    "group:t",
+                    role="user" if idx % 2 == 0 else "assistant",
+                    sender_label="佐言" if idx % 2 == 0 else "大肥鱼",
+                    content=f"关于第 {idx} 轮显卡驱动排查的详细对话内容记录测试",
+                    created_at=ts,
+                )
+            created = store.sync_turn_episodes("group:t", topic_gap_sec=900, exclude_recent_turns=12)
+            self.assertGreaterEqual(created, 1)
+            missing_eps = store.list_episodes_missing_vector(model="gemini-embedding-2", dim=4, limit=10)
+            self.assertTrue(missing_eps)
+            store.upsert_episode_vector(missing_eps[0].id, model="gemini-embedding-2", dim=4, vec=v_night)
+            oldest_recent = store.oldest_recent_turn_id("group:t", limit=12)
+            ep_hits = store.search_turn_episodes(
+                "group:t",
+                v_night_dup,
+                model="gemini-embedding-2",
+                dim=4,
+                exclude_after_turn_id=oldest_recent,
+                min_score=0.65,
+                limit=2,
+            )
+            self.assertEqual(len(ep_hits), 1)
+            assert oldest_recent is not None
+            self.assertLess(ep_hits[0].end_turn_id, oldest_recent)
+
+            # 4) 表情包多模态向量候选 + 冷却排序
+            s1 = store.upsert_sticker(alias="熬夜鱼", file_name="a.png", fmt="png", tags="困倦")
+            s2 = store.upsert_sticker(alias="开心鱼", file_name="b.png", fmt="png", tags="开心")
+            store.upsert_sticker_vector(
+                s1, model="gemini-embedding-2", dim=4, content_hash="h1", has_image=True, vec=v_night
+            )
+            store.upsert_sticker_vector(
+                s2, model="gemini-embedding-2", dim=4, content_hash="h2", has_image=True, vec=v_cat
+            )
+            cands = store.select_candidate_stickers_hybrid(
+                "好困啊", v_night_dup, model="gemini-embedding-2", dim=4, recent_aliases=(), limit=2
+            )
+            self.assertEqual([c.alias for c in cands], ["熬夜鱼", "开心鱼"])
+            # 冷却后熬夜鱼排到后面
+            cands_cool = store.select_candidate_stickers_hybrid(
+                "好困啊", v_night_dup, model="gemini-embedding-2", dim=4, recent_aliases=("熬夜鱼",), limit=2
+            )
+            self.assertEqual([c.alias for c in cands_cool], ["开心鱼", "熬夜鱼"])
+
+            # 5) 统计覆盖率与清空对话联动清理情景切片
+            stats = store.get_vector_index_stats(model="gemini-embedding-2", dim=4)
+            self.assertEqual(stats["memories_indexed"], 45)
+            self.assertEqual(stats["stickers_indexed"], 2)
+            self.assertGreaterEqual(stats["episodes_indexed"], 1)
+            store.clear_turns("group:t")
+            stats_after = store.get_vector_index_stats(model="gemini-embedding-2", dim=4)
+            self.assertEqual(stats_after["episodes_total"], 0)
+
+    def test_dual_channel_failover_and_circuit_fallback_webui(self) -> None:
+        from dafeiyu_lite.api_secrets import ApiSecretStore
+        from dafeiyu_lite.embedding_client import GeminiEmbeddingClient, normalize_vector
+        from aiohttp import web
+
+        async def _run() -> None:
+            calls: list[str] = []
+
+            async def _mock_embed(request: web.Request) -> web.Response:
+                key = request.headers.get("x-goog-api-key", "")
+                calls.append(key)
+                if key == "ai-key-429":
+                    return web.json_response({"error": {"message": "rate limit"}}, status=429, headers={"Retry-After": "60"})
+                return web.json_response({"embedding": {"values": [0.5, 0.5, 0.5, 0.5]}})
+
+            mock_app = web.Application()
+            mock_app.router.add_post("/embed", _mock_embed)
+            async with TestServer(mock_app) as mock_srv:
+                endpoint = str(mock_srv.make_url("/embed"))
+                with tempfile.TemporaryDirectory() as tmp:
+                    rt = Path(tmp) / "rt"
+                    cfg = AppConfig(
+                        runtime_dir=rt,
+                        db_path=rt / "db.sqlite3",
+                        settings_path=rt / "settings.json",
+                        gemini_api_provider="ai_studio",
+                        api_failover_enabled=True,
+                        embedding_dim=4,
+                    )
+                    ApiSecretStore(cfg.api_secrets_path).update(
+                        ai_studio_api_key="ai-key-429",
+                        vertex_api_key="vx-key-ok",
+                    )
+
+                    # 1) 主渠道 429 自动热备切换到 Vertex AI
+                    emb_client = GeminiEmbeddingClient(cfg, endpoint_override=endpoint)
+                    res_ok = await emb_client.embed_content(text="测试热备")
+                    self.assertTrue(res_ok.used)
+                    self.assertTrue(res_ok.failed_over)
+                    self.assertEqual(res_ok.provider, "vertex_ai")
+                    self.assertEqual(calls, ["ai-key-429", "vx-key-ok"])
+
+                    # 2) 关闭热备后，主渠道 429 触发熔断，第二次调用 0ms 跳过不再请求远端
+                    calls.clear()
+                    cfg.api_failover_enabled = False
+                    res_fail = await emb_client.embed_content(text="触发熔断")
+                    self.assertFalse(res_fail.used)
+                    self.assertFalse(res_fail.skipped_by_breaker)
+                    self.assertEqual(len(calls), 1)
+                    res_skip = await emb_client.embed_content(text="冷却期跳过")
+                    self.assertTrue(res_skip.skipped_by_breaker)
+                    self.assertEqual(len(calls), 1)
+
+                    # 3) WebUI 向量接口与熔断下 /api/memories 混合检索无报错降级 FTS5
+                    hub = RuntimeHub(cfg, load_persisted=False)
+                    hub.embedding_client.endpoint_override = endpoint
+                    mid = hub.store.add_memory("group:w", "晚上加班白天睡觉", source="manual")
+                    assert mid is not None
+                    hub.store.upsert_memory_vector(
+                        mid,
+                        model=hub.embedding_client.model,
+                        dim=4,
+                        content_hash="x",
+                        vec=normalize_vector([0.5, 0.5, 0.5, 0.5]),
+                    )
+                    ui = WebUIServer(hub)
+                    async with TestClient(TestServer(ui.app)) as client:
+                        r_st = await client.get("/api/vectors/status")
+                        self.assertEqual(r_st.status, 200)
+                        d_st = await r_st.json()
+                        self.assertEqual(d_st["memories_total"], 1)
+                        self.assertIn("embedding_breaker", d_st)
+
+                        # 熔断状态下检索仍返回 200 并平滑回退 FTS5
+                        hub.embedding_breaker.record_failure("HTTP 429")
+                        r_mem = await client.get("/api/memories?scope=group%3Aw&q=%E7%99%BD%E5%A4%A9%E7%9D%A1%E8%A7%89")
+                        self.assertEqual(r_mem.status, 200)
+                        d_mem = await r_mem.json()
+                        self.assertEqual(d_mem["search_mode"], "fts")
+                        self.assertTrue(any(m["id"] == mid for m in d_mem["items"]))
+
+                        # 恢复并重建索引后走 hybrid
+                        hub.embedding_breaker.record_success("vertex_ai")
+                        cfg.api_failover_enabled = True
+                        r_rb = await client.post("/api/vectors/rebuild", json={"force": True})
+                        self.assertEqual(r_rb.status, 200)
+                        d_rb = await r_rb.json()
+                        self.assertTrue(d_rb["ok"])
+                        self.assertEqual(d_rb["memories_updated"], 1)
+
+                        r_mem2 = await client.get("/api/memories?scope=group%3Aw&q=%E4%BD%9C%E6%81%AF")
+                        d_mem2 = await r_mem2.json()
+                        self.assertEqual(d_mem2["search_mode"], "hybrid")
+                        self.assertTrue(any(m["id"] == mid for m in d_mem2["items"]))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

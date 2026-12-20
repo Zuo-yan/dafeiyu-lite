@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+from zoneinfo import ZoneInfo
 
-from .storage import MemoryRecord, RefEntry, StickerRecord, TurnRecord
+from .storage import EpisodeRecord, MemoryRecord, RefEntry, StickerRecord, TurnRecord
 
 
 def load_persona_text(path: Path) -> str:
@@ -51,6 +53,8 @@ def build_turn_prompt(
     spacetime_note: str = "",
     topic_gap_sec: int = 900,
     pinned_memories: Iterable[MemoryRecord] = (),
+    recalled_episodes: Iterable[EpisodeRecord] = (),
+    user_tz: str = "Asia/Shanghai",
     allow_native_web_search: bool = False,
     suggest_web_search: bool = False,
     rewrite_feedback: str = "",
@@ -97,6 +101,34 @@ def build_turn_prompt(
         sections.append("## 相关持久化记忆（仅相关时自然参考，勿背清单）\n" + "\n".join(mem_lines))
     else:
         sections.append("## 相关持久化记忆\n（无命中相关记忆）")
+
+    # 2.5 L3 高相关历史情景切片（严格按需注入，控制总字符预算 <= 700）
+    episode_list = list(recalled_episodes)
+    if episode_list:
+        try:
+            tz_obj = ZoneInfo(user_tz or "Asia/Shanghai")
+        except Exception:
+            tz_obj = ZoneInfo("Asia/Shanghai")
+        ep_blocks: list[str] = []
+        used_ep_chars = 0
+        for ep in episode_list[:2]:
+            ts_label = ""
+            if ep.ended_at or ep.started_at:
+                dt = datetime.datetime.fromtimestamp(ep.ended_at or ep.started_at, tz=tz_obj)
+                ts_label = dt.strftime("%m-%d %H:%M")
+            body = (ep.content or "").strip()
+            if len(body) > 350:
+                body = body[:349].rstrip() + "…"
+            block = f"[{ts_label}]\n{body}" if ts_label else body
+            if ep_blocks and used_ep_chars + len(block) > 700:
+                break
+            ep_blocks.append(block)
+            used_ep_chars += len(block)
+        if ep_blocks:
+            sections.append(
+                "## 相关过往对话片段（仅高相关旧事参考，自然衔接勿生硬背诵）\n"
+                + "\n\n".join(ep_blocks)
+            )
 
     # 3. 短期对话轮次（含时间戳与话题断档标记）
     if recent_turns:

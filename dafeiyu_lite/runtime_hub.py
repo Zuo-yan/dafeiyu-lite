@@ -12,18 +12,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
+from .api_resilience import ApiCircuitBreaker
 from .api_secrets import ApiSecretStore, VALID_GEMINI_PROVIDERS
 from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyRequest
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
 from .config import AppConfig
 from .decision_client import GeminiDecisionClient, PreflightDecision
+from .embedding_client import GeminiEmbeddingClient, content_sha1
 from .guardrails import QuotaSnapshot, RateLimiter
 from .persona import build_turn_prompt, load_persona_text, load_reply_schema
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone
 from .sticker_seed import seed_stickers_from_manifest
 from .stickers import STICKERS
-from .storage import LiteStore, StickerRecord
+from .storage import EpisodeRecord, LiteStore, StickerRecord
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +71,10 @@ class RuntimeHub:
         self.schema = load_reply_schema(self.config.schema_path)
         self.backend: LLMBackend = self._build_backend(self.config.backend)
         self.post_reviewer = PostReviewGateway()
-        self.decision_client = GeminiDecisionClient(self.config)
+        self.decision_breaker = ApiCircuitBreaker("decision")
+        self.embedding_breaker = ApiCircuitBreaker("embedding")
+        self.decision_client = GeminiDecisionClient(self.config, breaker=self.decision_breaker)
+        self.embedding_client = GeminiEmbeddingClient(self.config, breaker=self.embedding_breaker)
         self.agy_model_catalog: dict[str, str] = {}
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self.qq_ready: bool = False
@@ -77,6 +82,8 @@ class RuntimeHub:
         self.metrics: deque[TurnMetric] = deque(maxlen=30)
         self._started = False
         self._startup_quota_retry_task: asyncio.Task[None] | None = None
+        self._vector_sync_task: asyncio.Task[None] | None = None
+        self._vector_sync_lock = asyncio.Lock()
 
     def _build_backend(self, name: str) -> LLMBackend:
         if name == "agy_acp":
@@ -179,7 +186,170 @@ class RuntimeHub:
     async def close(self) -> None:
         self._started = False
         self._cancel_startup_quota_retry()
+        if self._vector_sync_task is not None and not self._vector_sync_task.done():
+            self._vector_sync_task.cancel()
+            self._vector_sync_task = None
         await self.backend.close()
+
+    # ---------- 多模态向量索引同步与熔断状态 ----------
+
+    def get_vector_status(self) -> dict:
+        stats = self.store.get_vector_index_stats(
+            model=self.embedding_client.model,
+            dim=self.embedding_client.dim,
+        )
+        return {
+            **stats,
+            "embedding_enabled": self.config.embedding_enabled,
+            "embedding_available": self.embedding_client.is_available(),
+            "episode_recall_enabled": self.config.episode_recall_enabled,
+            "sticker_vector_enabled": self.config.sticker_vector_enabled,
+            "api_failover_enabled": self.config.api_failover_enabled,
+            "embedding_breaker": self.embedding_breaker.status_dict(),
+            "decision_breaker": self.decision_breaker.status_dict(),
+        }
+
+    async def sync_vectors_once(
+        self,
+        *,
+        force: bool = False,
+        max_memories: int = 80,
+        max_episodes: int = 80,
+        max_stickers: int = 40,
+    ) -> dict:
+        """幂等切片历史情景并分批补算缺失的记忆 / 情景 / 表情包向量（熔断时立即止损）。"""
+        t0 = time.perf_counter()
+        async with self._vector_sync_lock:
+            episodes_created = 0
+            for sc in self.store.list_scopes():
+                sk = str(sc.get("scope_key") or "").strip()
+                if not sk:
+                    continue
+                episodes_created += self.store.sync_turn_episodes(
+                    sk,
+                    topic_gap_sec=self.config.turn_topic_gap_sec,
+                    exclude_recent_turns=self.config.max_turns,
+                )
+
+            mem_done = 0
+            ep_done = 0
+            stk_done = 0
+            model = self.embedding_client.model
+            dim = self.embedding_client.dim
+
+            if self.embedding_client.is_available() and self.embedding_breaker.allow_request():
+                # 1) 补算长期记忆向量
+                missing_mems = self.store.list_memories_missing_vector(
+                    model=model, dim=dim, limit=max_memories, force=force
+                )
+                if missing_mems:
+                    texts = [self.store.memory_embed_text(m) for m in missing_mems]
+                    vecs = await self.embedding_client.embed_texts_batch(
+                        texts, task_type="RETRIEVAL_DOCUMENT", batch_size=20
+                    )
+                    for m, txt, vec in zip(missing_mems, texts, vecs):
+                        if vec is not None:
+                            self.store.upsert_memory_vector(
+                                m.id,
+                                model=model,
+                                dim=len(vec),
+                                content_hash=content_sha1(txt),
+                                vec=vec,
+                            )
+                            mem_done += 1
+
+                # 2) 补算历史情景切片向量
+                if self.embedding_breaker.allow_request():
+                    missing_eps = self.store.list_episodes_missing_vector(
+                        model=model, dim=dim, limit=max_episodes, force=force
+                    )
+                    if missing_eps:
+                        texts = [ep.content for ep in missing_eps]
+                        vecs = await self.embedding_client.embed_texts_batch(
+                            texts, task_type="RETRIEVAL_DOCUMENT", batch_size=20
+                        )
+                        for ep, vec in zip(missing_eps, vecs):
+                            if vec is not None:
+                                self.store.upsert_episode_vector(
+                                    ep.id,
+                                    model=model,
+                                    dim=len(vec),
+                                    vec=vec,
+                                )
+                                ep_done += 1
+
+                # 3) 补算表情包多模态（图+文）向量；单张文件超限或异常自动降级纯文本
+                if self.embedding_breaker.allow_request():
+                    missing_stks = self.store.list_stickers_missing_vector(
+                        model=model, dim=dim, limit=max_stickers, force=force
+                    )
+                    for stk in missing_stks:
+                        if not self.embedding_breaker.allow_request():
+                            break
+                        embed_txt = self.store.sticker_embed_text(stk)
+                        cur_hash = content_sha1(f"{stk.file_name}|{embed_txt}")
+                        img_path = self.config.stickers_dir / stk.file_name
+                        img_tuple: tuple[Path, ...] = (img_path,) if img_path.is_file() else ()
+                        res = await self.embedding_client.embed_content(
+                            text=embed_txt,
+                            image_paths=img_tuple,
+                            task_type="RETRIEVAL_DOCUMENT",
+                            timeout_sec=10.0,
+                        )
+                        has_image = bool(img_tuple and res.used and res.vector is not None)
+                        # 若带图失败且并非熔断冷却，降级纯文本再试一次
+                        if (not res.used or res.vector is None) and img_tuple and not res.skipped_by_breaker and self.embedding_breaker.allow_request():
+                            res = await self.embedding_client.embed_content(
+                                text=embed_txt,
+                                task_type="RETRIEVAL_DOCUMENT",
+                                timeout_sec=8.0,
+                            )
+                            has_image = False
+                        if res.used and res.vector is not None:
+                            self.store.upsert_sticker_vector(
+                                stk.id,
+                                model=model,
+                                dim=len(res.vector),
+                                content_hash=cur_hash,
+                                has_image=has_image,
+                                vec=res.vector,
+                            )
+                            stk_done += 1
+
+            return {
+                "episodes_created": episodes_created,
+                "memories_updated": mem_done,
+                "episodes_updated": ep_done,
+                "stickers_updated": stk_done,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "status": self.get_vector_status(),
+            }
+
+    def schedule_vector_sync(self, *, delay_sec: float = 3.0) -> bool:
+        """在推理空档期防抖调度后台向量补算，绝不阻塞当前对话回复。"""
+        if self._vector_sync_task is not None and not self._vector_sync_task.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _runner() -> None:
+            try:
+                if delay_sec > 0:
+                    await asyncio.sleep(delay_sec)
+                if self.limiter.lock.locked():
+                    return
+                await self.sync_vectors_once(force=False, max_memories=40, max_episodes=40, max_stickers=15)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                logger.warning("后台向量增量同步失败（已忽略）: %s", err)
+            finally:
+                self._vector_sync_task = None
+
+        self._vector_sync_task = loop.create_task(_runner())
+        return True
 
     async def switch_backend(self, backend_name: str, model_or_effort: str = "") -> dict:
         """在运行时热切换后端或模型，并持久化到 settings.json。"""
@@ -362,6 +532,23 @@ class RuntimeHub:
                 setattr(self.config, field_name, round(max(0.1, min(0.99, float(payload[field_name]))), 3))
         if "web_search_enabled" in payload:
             self.config.web_search_enabled = bool(payload["web_search_enabled"])
+        if "embedding_enabled" in payload:
+            self.config.embedding_enabled = bool(payload["embedding_enabled"])
+        if "embedding_model" in payload:
+            val = str(payload.get("embedding_model") or "").strip().removeprefix("models/")
+            if val:
+                self.config.embedding_model = val[:80]
+        if "embedding_dim" in payload:
+            self.config.embedding_dim = max(128, min(3072, int(payload["embedding_dim"])))
+        if "episode_recall_enabled" in payload:
+            self.config.episode_recall_enabled = bool(payload["episode_recall_enabled"])
+        if "sticker_vector_enabled" in payload:
+            self.config.sticker_vector_enabled = bool(payload["sticker_vector_enabled"])
+        if "api_failover_enabled" in payload:
+            self.config.api_failover_enabled = bool(payload["api_failover_enabled"])
+        for field_name in ("episode_min_score", "memory_dedup_threshold"):
+            if field_name in payload:
+                setattr(self.config, field_name, round(max(0.1, min(0.99, float(payload[field_name]))), 3))
         self.config.save_persisted_settings()
         return self.get_guardrails()
 
@@ -402,6 +589,14 @@ class RuntimeHub:
             "native_web_search_supported": self.config.backend == "agy_acp",
             "gemini_api_provider": self.config.gemini_api_provider,
             "gemini_api_key_configured": self.config.has_gemini_api_key(),
+            "embedding_enabled": self.config.embedding_enabled,
+            "embedding_model": self.config.embedding_model,
+            "embedding_dim": self.config.embedding_dim,
+            "episode_recall_enabled": self.config.episode_recall_enabled,
+            "episode_min_score": self.config.episode_min_score,
+            "memory_dedup_threshold": self.config.memory_dedup_threshold,
+            "sticker_vector_enabled": self.config.sticker_vector_enabled,
+            "api_failover_enabled": self.config.api_failover_enabled,
         }
 
     # ---------- 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI，严格脱敏） ----------
@@ -455,9 +650,15 @@ class RuntimeHub:
         if target not in VALID_GEMINI_PROVIDERS:
             raise ValueError(f"不支持的 Gemini API 渠道: {target}")
         res = await self.decision_client.test_connection(provider=target)
+        emb_res = await self.embedding_client.test_connection(provider=target)
         if not res.get("ok") and target == "vertex_ai" and "404" in str(res.get("detail") or ""):
             detail = str(res.get("detail") or "").strip()
             res["detail"] = f"{detail}（当前区域暂未开放 Decisions 端点，可尝试切换 global 或使用 AI Studio）"
+        res["embedding"] = emb_res
+        if emb_res.get("ok"):
+            res["detail"] = f"{res.get('detail', '')} · {emb_res.get('detail', '')}"
+        elif res.get("ok"):
+            res["detail"] = f"{res.get('detail', '')}（向量端点异常：{emb_res.get('detail', '')}）"
         return res
 
     # ---------- 三级容灾路由与短熔断管理 ----------
@@ -695,12 +896,64 @@ class RuntimeHub:
                     search_query = text + (" " + quoted_ref.content if quoted_ref else "")
                     pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
                     pinned_ids = {m.id for m in pinned_memories}
-                    fts_recalled = self.store.search_memories(
-                        scope_key,
-                        search_query,
-                        limit=self.config.top_k_memories,
-                        exclude_ids=pinned_ids,
-                    )
+
+                    # 单次多模态查询向量（gemini-embedding-2）：同时驱动 L2 记忆 / L3 历史情景 / 表情包候选
+                    query_vec = None
+                    vec_latency_ms = 0.0
+                    vec_provider = ""
+                    vec_failed_over = False
+                    vec_skipped = False
+                    if self.embedding_client.is_available():
+                        emb_res = await self.embedding_client.embed_content(
+                            text=search_query,
+                            image_paths=images[:1],
+                            task_type="RETRIEVAL_QUERY",
+                            timeout_sec=5.0,
+                        )
+                        vec_latency_ms = emb_res.latency_ms
+                        vec_provider = emb_res.provider
+                        vec_failed_over = emb_res.failed_over
+                        vec_skipped = emb_res.skipped_by_breaker
+                        if emb_res.used and emb_res.vector is not None:
+                            query_vec = emb_res.vector
+
+                    emb_model = self.embedding_client.model
+                    emb_dim = self.embedding_client.dim
+                    if query_vec is not None:
+                        hybrid_cands, _vec_scores = self.store.hybrid_search_memories(
+                            scope_key,
+                            search_query,
+                            query_vec,
+                            model=emb_model,
+                            dim=emb_dim,
+                            limit=24,
+                            exclude_ids=pinned_ids,
+                        )
+                        fts_recalled = hybrid_cands[: self.config.top_k_memories]
+                    else:
+                        hybrid_cands = []
+                        fts_recalled = self.store.search_memories(
+                            scope_key,
+                            search_query,
+                            limit=self.config.top_k_memories,
+                            exclude_ids=pinned_ids,
+                        )
+
+                    # L3 历史情景切片检索（严格排除近期轮次，高相似度才注入）
+                    recalled_episodes: list[EpisodeRecord] = []
+                    if query_vec is not None and self.config.episode_recall_enabled:
+                        oldest_recent_id = self.store.oldest_recent_turn_id(
+                            scope_key, limit=self.config.max_turns
+                        )
+                        recalled_episodes = self.store.search_turn_episodes(
+                            scope_key,
+                            query_vec,
+                            model=emb_model,
+                            dim=emb_dim,
+                            exclude_after_turn_id=oldest_recent_id,
+                            min_score=self.config.episode_min_score,
+                            limit=2,
+                        )
 
                     primary_model = self.config.agy_model if self.config.backend == "agy_acp" else self.current_model_label()
                     spacetime_note = build_spacetime_note(
@@ -715,13 +968,16 @@ class RuntimeHub:
                     preflight_dec = PreflightDecision(used=False)
                     suggest_web_search = False
                     search_stage = ""
-                    extra_latency_ms = 0.0
+                    extra_latency_ms = vec_latency_ms
                     recalled = fts_recalled
                     if self.decision_client.is_available() and (self.config.decision_memory_rerank or allow_native_search):
-                        non_pinned_cands = [
-                            m for m in self.store.list_memories(scope_key, status="active")
-                            if m.id not in pinned_ids
-                        ][:40]
+                        if hybrid_cands:
+                            non_pinned_cands = hybrid_cands
+                        else:
+                            non_pinned_cands = [
+                                m for m in self.store.list_memories(scope_key, status="active")
+                                if m.id not in pinned_ids
+                            ][:40]
                         preflight_dec = await self.decision_client.preflight(
                             user_text=search_query,
                             recent_turns=recent_turns[-4:],
@@ -764,8 +1020,23 @@ class RuntimeHub:
                         sticker_mode = "normal"
                         allow_sticker = True
 
+                    sticker_vector_used = False
                     if allow_sticker:
-                        candidates, recent_aliases = self._select_stickers_for_turn(scope_key, search_query)
+                        recent_aliases = self.store.recent_stickers(
+                            scope_key, limit=self.config.sticker_cooldown_turns
+                        )
+                        if query_vec is not None and self.config.sticker_vector_enabled:
+                            candidates = self.store.select_candidate_stickers_hybrid(
+                                search_query,
+                                query_vec,
+                                model=emb_model,
+                                dim=emb_dim,
+                                recent_aliases=recent_aliases,
+                                limit=self.config.max_sticker_candidates,
+                            )
+                            sticker_vector_used = True
+                        else:
+                            candidates, recent_aliases = self._select_stickers_for_turn(scope_key, search_query)
                         valid_aliases = tuple(c.alias if isinstance(c, StickerRecord) else str(c) for c in candidates)
                     else:
                         candidates, recent_aliases, valid_aliases = [], [], ()
@@ -794,6 +1065,8 @@ class RuntimeHub:
                             recent_turns=recent_turns,
                             recalled_memories=recalled,
                             pinned_memories=pinned_memories,
+                            recalled_episodes=recalled_episodes,
+                            user_tz=self.config.user_timezone,
                             quoted_ref=quoted_ref,
                             quoted_raw_text=ref_raw_text,
                             image_status=image_status,
@@ -899,6 +1172,8 @@ class RuntimeHub:
                             recent_turns=recent_turns,
                             recalled_memories=recalled,
                             pinned_memories=pinned_memories,
+                            recalled_episodes=recalled_episodes,
+                            user_tz=self.config.user_timezone,
                             quoted_ref=quoted_ref,
                             quoted_raw_text=ref_raw_text,
                             image_status=image_status,
@@ -981,11 +1256,42 @@ class RuntimeHub:
                     memory_op_label = ""
                     memory_saved = False
                     if allow_memory:
-                        mem_id = self.store.apply_memory_op(scope_key, res.memory_op)
-                        if mem_id is not None:
-                            memory_saved = True
-                            act = (res.memory_op or {}).get("action", "")
-                            memory_op_label = "更新记忆" if act == "update" else "新增记忆"
+                        op = res.memory_op or {}
+                        act = str(op.get("action") or "none").strip()
+                        op_content = str(op.get("content") or "").strip()
+                        new_mem_vec = None
+                        dup_hit = None
+                        if act in ("add", "update") and op_content and self.embedding_client.is_available():
+                            mem_emb = await self.embedding_client.embed_content(
+                                text=op_content,
+                                task_type="RETRIEVAL_DOCUMENT",
+                                timeout_sec=5.0,
+                            )
+                            if mem_emb.used and mem_emb.vector is not None:
+                                new_mem_vec = mem_emb.vector
+                                if act == "add":
+                                    dup_hit = self.store.find_similar_active_memory(
+                                        scope_key,
+                                        new_mem_vec,
+                                        model=emb_model,
+                                        dim=len(new_mem_vec),
+                                        min_score=self.config.memory_dedup_threshold,
+                                    )
+                        if dup_hit is not None:
+                            memory_op_label = "语义去重跳过"
+                        else:
+                            mem_id = self.store.apply_memory_op(scope_key, op)
+                            if mem_id is not None:
+                                memory_saved = True
+                                memory_op_label = "更新记忆" if act == "update" else "新增记忆"
+                                if new_mem_vec is not None:
+                                    self.store.upsert_memory_vector(
+                                        mem_id,
+                                        model=emb_model,
+                                        dim=len(new_mem_vec),
+                                        content_hash=content_sha1(op_content),
+                                        vec=new_mem_vec,
+                                    )
                 else:
                     memory_op_label = ""
                     memory_saved = False
@@ -1023,6 +1329,15 @@ class RuntimeHub:
                     "candidate_stickers": len(candidates),
                     "review": review_res.to_dict(),
                     "decision": preflight_dec.to_dict(),
+                    "vector_search": {
+                        "used": query_vec is not None,
+                        "latency_ms": round(vec_latency_ms, 1),
+                        "provider": vec_provider,
+                        "failed_over": vec_failed_over,
+                        "skipped_by_breaker": vec_skipped,
+                        "recalled_episodes": len(recalled_episodes),
+                        "sticker_vector_used": sticker_vector_used,
+                    },
                     "web_search": (
                         {
                             "ok": True,
@@ -1040,6 +1355,8 @@ class RuntimeHub:
                     delay_sec=4.0,
                     is_busy=self.limiter.lock.locked,
                 )
+            if persist_turns:
+                self.schedule_vector_sync(delay_sec=3.0)
 
     def get_status_snapshot(self) -> dict:
         stickers_all = self.store.list_stickers()
@@ -1076,6 +1393,7 @@ class RuntimeHub:
                 "web_search_mode": "native_tool",
                 "web_search_available": bool(self.config.web_search_enabled and self.config.backend == "agy_acp"),
             },
+            "vectors": self.get_vector_status(),
             "spacetime": self.get_spacetime_snapshot(),
             "strict_tos_mode": self.config.strict_tos_mode,
             "quota": quota_dict,

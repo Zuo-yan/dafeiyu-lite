@@ -1559,6 +1559,8 @@ function renderTosBanner(enabled) {
 const REVIEW_DEFAULTS = {
   web_search_threshold: 0.68,
   decision_rewrite_threshold: 0.72,
+  episode_min_score: 0.65,
+  memory_dedup_threshold: 0.88,
 };
 
 function updateReviewThresholdSummary() {
@@ -1566,14 +1568,18 @@ function updateReviewThresholdSummary() {
   if (!el) return;
   const s = Number($('gr-search-threshold')?.value || REVIEW_DEFAULTS.web_search_threshold).toFixed(2);
   const r = Number($('gr-rewrite-threshold')?.value || REVIEW_DEFAULTS.decision_rewrite_threshold).toFixed(2);
-  el.textContent = `联网 ${s} · 自修 ${r}`;
+  const e = Number($('gr-episode-min-score')?.value || REVIEW_DEFAULTS.episode_min_score).toFixed(2);
+  const d = Number($('gr-memory-dedup-threshold')?.value || REVIEW_DEFAULTS.memory_dedup_threshold).toFixed(2);
+  el.textContent = `联网 ${s} · 自修 ${r} · 情景 ${e} · 去重 ${d}`;
 }
 
 function resetReviewDefaults() {
   if ($('gr-search-threshold')) $('gr-search-threshold').value = REVIEW_DEFAULTS.web_search_threshold;
   if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = REVIEW_DEFAULTS.decision_rewrite_threshold;
+  if ($('gr-episode-min-score')) $('gr-episode-min-score').value = REVIEW_DEFAULTS.episode_min_score;
+  if ($('gr-memory-dedup-threshold')) $('gr-memory-dedup-threshold').value = REVIEW_DEFAULTS.memory_dedup_threshold;
   updateReviewThresholdSummary();
-  showToast('已填入推荐默认值（联网 0.68 · 自修 0.72），点击右上角「保存决策与联网配置」即可生效', 'ok');
+  showToast('已填入推荐默认值（联网 0.68 · 自修 0.72 · 情景 0.65 · 去重 0.88），点击右上角保存即可生效', 'ok');
 }
 
 function renderModelsSummary() {
@@ -1647,15 +1653,79 @@ function applyReviewFields(g) {
   if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
   if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
   if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
+  if ($('gr-embedding-enabled')) $('gr-embedding-enabled').checked = g.embedding_enabled !== false;
+  if ($('gr-episode-recall-enabled')) $('gr-episode-recall-enabled').checked = g.episode_recall_enabled !== false;
+  if ($('gr-sticker-vector-enabled')) $('gr-sticker-vector-enabled').checked = g.sticker_vector_enabled !== false;
+  if ($('gr-api-failover-enabled')) $('gr-api-failover-enabled').checked = g.api_failover_enabled !== false;
   if ($('gr-search-threshold')) $('gr-search-threshold').value = g.web_search_threshold ?? REVIEW_DEFAULTS.web_search_threshold;
   if ($('gr-rewrite-threshold')) $('gr-rewrite-threshold').value = g.decision_rewrite_threshold ?? REVIEW_DEFAULTS.decision_rewrite_threshold;
+  if ($('gr-episode-min-score')) $('gr-episode-min-score').value = g.episode_min_score ?? REVIEW_DEFAULTS.episode_min_score;
+  if ($('gr-memory-dedup-threshold')) $('gr-memory-dedup-threshold').value = g.memory_dedup_threshold ?? REVIEW_DEFAULTS.memory_dedup_threshold;
   updateReviewThresholdSummary();
+}
+
+function renderVectorStatus(v) {
+  if (!v) return;
+  const sumEl = $('vec-index-summary');
+  if (sumEl) {
+    sumEl.textContent = `索引覆盖（${v.model || 'gemini-embedding-2'} / ${v.dim || 768}维）：记忆 ${v.memories_indexed ?? 0}/${v.memories_total ?? 0} · 情景 ${v.episodes_indexed ?? 0}/${v.episodes_total ?? 0} · 表情包 ${v.stickers_indexed ?? 0}/${v.stickers_total ?? 0}`;
+  }
+  const renderBreaker = (elId, label, br) => {
+    const el = $(elId);
+    if (!el || !br) return;
+    if (br.state === 'cooldown') {
+      el.className = 'badge warn';
+      el.textContent = `${label}：冷却 ${Math.ceil(br.cooldown_remaining_sec || 0)}s`;
+      el.title = br.last_error || '';
+    } else {
+      const fo = br.failover_count ? ` · 热备${br.failover_count}次` : '';
+      el.className = 'badge ok';
+      el.textContent = `${label}：正常${fo}`;
+      el.title = br.last_provider ? `最近渠道：${br.last_provider}` : '';
+    }
+  };
+  renderBreaker('vec-breaker-badge', '向量', v.embedding_breaker);
+  renderBreaker('d2-breaker-badge', '决策', v.decision_breaker);
+}
+
+async function loadVectorStatus() {
+  try {
+    const v = await api('/api/vectors/status');
+    renderVectorStatus(v);
+  } catch {
+    if ($('vec-index-summary')) $('vec-index-summary').textContent = '索引状态读取失败';
+  }
+}
+
+async function rebuildVectorIndex() {
+  const btn = $('btn-vec-rebuild');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '正在补全索引…';
+  }
+  try {
+    const res = await api('/api/vectors/rebuild', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: false }),
+    });
+    if (res.status) renderVectorStatus(res.status);
+    showToast(`索引同步完成：新增切片 ${res.episodes_created ?? 0} · 更新记忆 ${res.memories_updated ?? 0} / 情景 ${res.episodes_updated ?? 0} / 表情包 ${res.stickers_updated ?? 0}（${res.elapsed_ms ?? 0}ms）`, 'ok');
+  } catch (e) {
+    showToast(`补全向量索引失败：${e.message}`, 'err');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '补全向量索引';
+    }
+  }
 }
 
 async function loadModelsConfig() {
   const [grRes] = await Promise.allSettled([
     api('/api/guardrails'),
     loadGeminiCredentials(),
+    loadVectorStatus(),
   ]);
   if (grRes.status === 'fulfilled') {
     state.lastGuardrails = grRes.value;
@@ -1913,8 +1983,14 @@ async function saveReviewConfig() {
         decision_enabled: !!$('gr-decision-enabled')?.checked,
         decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
         web_search_enabled: !!$('gr-web-search-enabled')?.checked,
+        embedding_enabled: !!$('gr-embedding-enabled')?.checked,
+        episode_recall_enabled: !!$('gr-episode-recall-enabled')?.checked,
+        sticker_vector_enabled: !!$('gr-sticker-vector-enabled')?.checked,
+        api_failover_enabled: !!$('gr-api-failover-enabled')?.checked,
         web_search_threshold: Number($('gr-search-threshold')?.value || REVIEW_DEFAULTS.web_search_threshold),
         decision_rewrite_threshold: Number($('gr-rewrite-threshold')?.value || REVIEW_DEFAULTS.decision_rewrite_threshold),
+        episode_min_score: Number($('gr-episode-min-score')?.value || REVIEW_DEFAULTS.episode_min_score),
+        memory_dedup_threshold: Number($('gr-memory-dedup-threshold')?.value || REVIEW_DEFAULTS.memory_dedup_threshold),
       }),
     });
     showToast('决策与联网配置已保存并生效', 'ok');
@@ -2059,7 +2135,16 @@ async function sendSandbox() {
       ? res.reply_bubbles
       : (res.reply ? [res.reply] : []);
     const bubbleNote = bubbles.length > 1 ? ` · ${bubbles.length}条气泡` : '';
-    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(bubbleNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    const vs = res.vector_search;
+    let vecNote = '';
+    if (vs && vs.used) {
+      const epPart = vs.recalled_episodes ? `+旧事${vs.recalled_episodes}段` : '';
+      const foPart = vs.failed_over ? '(热备)' : '';
+      vecNote = ` · 向量${vs.latency_ms}ms${epPart}${foPart}`;
+    } else if (vs && vs.skipped_by_breaker) {
+      vecNote = ' · 向量冷却(FTS5)';
+    }
+    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(bubbleNote)}${esc(vecNote)}${esc(revNote)}${esc(memNote)}</div>`;
     if (bubbles.length > 1) {
       thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
       bubbles.slice(1).forEach((textItem, idx) => {
@@ -2144,9 +2229,10 @@ function bindEvents() {
     switchModelsSubtab(tab.dataset.modelsSub);
   });
   $('btn-save-review')?.addEventListener('click', saveReviewConfig);
+  $('btn-vec-rebuild')?.addEventListener('click', rebuildVectorIndex);
   $('btn-reset-review-defaults')?.addEventListener('click', resetReviewDefaults);
   $('btn-jump-credentials')?.addEventListener('click', () => switchModelsSubtab('credentials'));
-  ['gr-search-threshold', 'gr-rewrite-threshold'].forEach((id) => {
+  ['gr-search-threshold', 'gr-rewrite-threshold', 'gr-episode-min-score', 'gr-memory-dedup-threshold'].forEach((id) => {
     $(id)?.addEventListener('input', updateReviewThresholdSummary);
   });
   let reviewReactTimer = null;
