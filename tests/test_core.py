@@ -4760,7 +4760,7 @@ class CoreTests(unittest.TestCase):
         steam_entry = next((p for p in catalog["plugins"] if p["plugin_id"] == "steam"), None)
         self.assertIsNotNone(steam_entry)
         self.assertEqual(steam_entry["status"], "available")
-        self.assertEqual(steam_entry["version"], "1.0.0")
+        self.assertEqual(steam_entry["version"], "1.0.1")
         for f in steam_entry["files"]:
             raw = (ext_dir / "steam" / f["path"]).read_bytes()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), f["sha256"])
@@ -4949,6 +4949,23 @@ class CoreTests(unittest.TestCase):
                     t_nokey = await mgr.test_service("steam")
                     self.assertTrue(t_nokey["ok"])
                     self.assertIn("未配 Key/SteamID", t_nokey["detail"])
+
+                    # 校验分步接入向导协议
+                    steam_summary = mgr.get_service_summary("steam")
+                    guide = steam_summary.get("setup_guide")
+                    self.assertIsInstance(guide, dict)
+                    self.assertEqual(len(guide.get("steps") or []), 4)
+                    self.assertEqual(guide["steps"][0]["link_url"], "https://steamcommunity.com/dev/apikey")
+
+                    # 兼容从 Steam 账户明细直接粘贴带前缀的 "Steam ID: ..."
+                    mgr.update_service(
+                        "steam",
+                        config_updates={"steam_id": f"Steam ID: {fake_sid64}"},
+                        secret_updates={"api_key": "STEAM_TEST_KEY_123"},
+                    )
+                    r_prefixed = await mgr.execute_op({"service": "steam", "action": "get_status", "params": {}}, owner_priv)
+                    self.assertTrue(r_prefixed.ok)
+                    self.assertIn("正在玩《黑神话：悟空》", r_prefixed.summary)
 
                     # 2) 配置 API Key + 自定义主页链接
                     mgr.update_service(

@@ -142,7 +142,7 @@ class SteamIntegration(BaseIntegration):
 
     service_id = "steam"
     display_name = "Steam 游戏状态与商店"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     region = "global"
     auth_mode = "api_key"
     category = "media"
@@ -177,9 +177,9 @@ class SteamIntegration(BaseIntegration):
         return [
             {
                 "key": "steam_id",
-                "label": "SteamID64 / 自定义主页名或主页链接（留空仅启用免 Key 查游戏）",
+                "label": "你的 SteamID64 或个人主页链接（直接粘贴主页网址最省事）",
                 "type": "text",
-                "placeholder": "例如 76561198... 或 gabelogannewell 或 steamcommunity.com/id/xxx",
+                "placeholder": "如 steamcommunity.com/id/xxx 或 76561198...（留空仅用免 Key 商店）",
             },
             {
                 "key": "store_cc",
@@ -230,10 +230,56 @@ class SteamIntegration(BaseIntegration):
         return [
             {
                 "key": "api_key",
-                "label": "Steam Web API Key（steamcommunity.com/dev/apikey 免费申请，留空仍可免 Key 查商店）",
-                "placeholder": "留空不覆盖已有 Key",
+                "label": "Steam Web API Key（32 位密钥，免费领取；留空仍可免 Key 查商店）",
+                "placeholder": "在此粘贴生成的 32 位 Steam Web API Key（留空不覆盖已有值）",
             },
         ]
+
+    def setup_guide(self) -> dict[str, Any]:
+        return {
+            "title": "Steam 接入分步指引（不配也能用商店，配好解锁实时在玩与成就）",
+            "summary": (
+                "免配置即用：直接安装开启就能搜游戏、查国区价格/折扣、看全球在线人数、发封面图与解析商店链接。"
+                "填写下方两项即可解锁实时在玩感知、近两周时长、游戏库与成就进度。"
+            ),
+            "steps": [
+                {
+                    "title": "免费领取 Steam Web API Key",
+                    "detail": (
+                        "登录 Steam 网页后在「域名（Domain Name）」一栏随便填一个域名（例如 dafeiyu.zuoyan.shop 或 localhost），"
+                        "勾选协议点注册，把生成的 32 位 Key 粘贴到下方「Steam Web API Key」输入框。"
+                    ),
+                    "link_label": "打开 Steam API Key 申请页 ↗",
+                    "link_url": "https://steamcommunity.com/dev/apikey",
+                },
+                {
+                    "title": "填写你的 SteamID 或主页链接（二选一）",
+                    "detail": (
+                        "最省事的方式——直接复制你的 Steam 个人主页网址（如 steamcommunity.com/id/xxx 或 .../profiles/76561198...）"
+                        "粘贴到「SteamID」输入框；也可在 Steam 客户端右上角头像 →「账户明细」复制 17 位 Steam ID。"
+                    ),
+                    "link_label": "查看我的 Steam 主页 ↗",
+                    "link_url": "https://steamcommunity.com/my",
+                },
+                {
+                    "title": "公开「游戏详情」隐私权限",
+                    "detail": (
+                        "如果查不到近两周游玩、游戏库或成就，请把 Steam 隐私设置里的「我的个人资料」与「游戏详情」设为「公开」"
+                        "（如需显示时长，取消勾选「始终将我的总游戏时间设为私密」）。"
+                    ),
+                    "link_label": "打开 Steam 隐私设置 ↗",
+                    "link_url": "https://steamcommunity.com/my/edit/settings",
+                },
+                {
+                    "title": "保存并验证连通",
+                    "detail": "先点右下角「保存配置」，再点左下角「测试连通」；看到自己的 Steam 昵称和在线/在玩状态即配置成功！",
+                },
+            ],
+            "tip": (
+                "申请 Steam API Key 需账号满足 Steam 非受限条件（累计消费满 5 美元）。"
+                "如果不打算绑个人账号，可以完全留空，免 Key 商店查价与链接解析仍正常可用。"
+            ),
+        }
 
     def is_configured(self, config: dict[str, Any], secrets: dict[str, str]) -> bool:
         # 免 Key 即可使用商店查价/搜索/实时在线人数/链接预解析
@@ -296,6 +342,7 @@ class SteamIntegration(BaseIntegration):
         api_key: str,
     ) -> str:
         raw = str(raw_input or "").strip()
+        raw = re.sub(r"^steam\s*id\s*[:：]\s*", "", raw, flags=re.IGNORECASE).strip()
         if not raw:
             raise ValueError("尚未填写 SteamID64 或自定义主页名")
         if _STEAM_ID64_RE.fullmatch(raw):

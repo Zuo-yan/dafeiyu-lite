@@ -82,7 +82,7 @@
     {
       "plugin_id": "steam",
       "display_name": "Steam 游戏状态与商店",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "region": "global",
       "category": "media",
       "auth_mode": "api_key",
@@ -91,13 +91,13 @@
       "files": [
         {
           "path": "plugin.json",
-          "sha256": "44c6322c0ff2652ab057887233df8e381e4cfdc0e4bcf6b995d7055f4e63995f",
+          "sha256": "e6b0e2fc8b4c8fa255ed3c2ff0dbf33004d0a3473f4e2ecdae6738ade261e92f",
           "size": 650
         },
         {
           "path": "plugin.py",
-          "sha256": "78d87d211fe5ceff6c29a9f16369d2c986b31beeab9648412022e9c098d5a10d",
-          "size": 41628
+          "sha256": "0a825f9c1232d7f70e436bf5bd5b1f122a07a12e0e03e19959899d3dffa90d97",
+          "size": 44622
         }
       ]
     },

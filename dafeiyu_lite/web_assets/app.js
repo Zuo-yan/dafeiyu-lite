@@ -3554,6 +3554,42 @@ function updateIntegrationDrawerMeta(it) {
   }
 }
 
+function renderIntegrationSetupGuide(guide, isConfiguredWithSecret) {
+  if (!guide || typeof guide !== 'object') return '';
+  const steps = Array.isArray(guide.steps) ? guide.steps : [];
+  if (!steps.length && !guide.summary && !guide.tip) return '';
+  const stepsHtml = steps.map((s, idx) => {
+    const rawUrl = String(s.link_url || '').trim();
+    const safeUrl = rawUrl.startsWith('https://') ? rawUrl : '';
+    const linkHtml = safeUrl
+      ? `<a class="int-guide-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(s.link_label || '前往官方页面 ↗')}</a>`
+      : '';
+    return `
+      <li class="int-guide-step">
+        <span class="int-guide-num">${idx + 1}</span>
+        <div class="int-guide-step-content">
+          <div class="int-guide-step-title">${esc(s.title || `第 ${idx + 1} 步`)}</div>
+          ${s.detail ? `<div class="int-guide-step-detail">${esc(s.detail)}</div>` : ''}
+          ${linkHtml}
+        </div>
+      </li>
+    `;
+  }).join('');
+  return `
+    <details class="int-guide-fold" ${isConfiguredWithSecret ? '' : 'open'}>
+      <summary class="int-guide-summary">
+        <span>${esc(guide.title || '接入分步指引')}</span>
+        <span class="badge ${isConfiguredWithSecret ? 'ok' : 'gemini'}">${isConfiguredWithSecret ? '已完成配置 · 点开复看' : '新手必看'}</span>
+      </summary>
+      <div class="int-guide-body">
+        ${guide.summary ? `<div class="int-guide-intro">${esc(guide.summary)}</div>` : ''}
+        ${stepsHtml ? `<ol class="int-guide-steps">${stepsHtml}</ol>` : ''}
+        ${guide.tip ? `<div class="int-guide-tip">${esc(guide.tip)}</div>` : ''}
+      </div>
+    </details>
+  `;
+}
+
 function renderIntegrationDrawer(it) {
   const body = $('int-drawer-body');
   if (!body || !it) return;
@@ -3573,13 +3609,15 @@ function renderIntegrationDrawer(it) {
     `;
   }).join('');
   const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
+  const isQrAuth = it.auth_mode === 'qr_cookie';
+  const guideHtml = renderIntegrationSetupGuide(it.setup_guide, hasSecrets);
   const actsHtml = (it.actions || []).map((a) => {
     const pLabel = a.permission === 'owner_write' ? '主人写' : (a.permission === 'personal_read' ? '个人读' : '公共查');
     const pCls = a.permission === 'owner_write' ? 'warn' : (a.permission === 'personal_read' ? 'gemini' : 'ok');
     return `<span class="badge ${pCls}" title="${esc(a.description)}">${esc(a.name)} · ${pLabel}</span>`;
   }).join('');
   const cacheLine = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '保存并启用后将自动刷新缓存（也可点左下角「测试连通」立即查看）');
-  const showAuthSection = it.auth_mode === 'qr_cookie' || (it.secret_fields || []).length > 0;
+  const showAuthSection = isQrAuth || (it.secret_fields || []).length > 0;
 
   body.innerHTML = `
     <div class="int-drawer-section">
@@ -3599,24 +3637,22 @@ function renderIntegrationDrawer(it) {
       ` : ''}
     </div>
 
-    ${cfgInputs ? `
-      <div class="int-drawer-section">
-        <h4 class="int-drawer-section-title">参数配置</h4>
-        <div class="integration-form-body">${cfgInputs}</div>
-      </div>
-    ` : ''}
+    ${guideHtml}
 
     ${showAuthSection ? `
       <div class="int-drawer-section">
         <div class="row-between" style="gap:8px; flex-wrap:wrap;">
-          <h4 class="int-drawer-section-title">账号授权与凭据</h4>
+          <div class="row" style="gap:8px; align-items:center;">
+            <h4 class="int-drawer-section-title">账号授权与凭据</h4>
+            ${!isQrAuth ? `<span class="badge ${hasSecrets ? 'ok' : ''}">${hasSecrets ? '已保存' : '未录入'}</span>` : ''}
+          </div>
           <div class="row" style="gap:6px;">
-            ${it.auth_mode === 'qr_cookie' ? `<button type="button" class="btn btn-secondary btn-sm" data-int-qr-start="${sid}">扫码登录</button>` : ''}
+            ${isQrAuth ? `<button type="button" class="btn btn-secondary btn-sm" data-int-qr-start="${sid}">扫码登录</button>` : ''}
             ${hasSecrets ? `<button type="button" class="btn btn-danger btn-sm" data-int-clear="${sid}">清除凭据</button>` : ''}
           </div>
         </div>
-        ${it.auth_mode === 'qr_cookie' ? `<div id="int-qr-box-${sid}" class="int-qr-box" hidden></div>` : ''}
-        ${secInputs ? `
+        ${isQrAuth ? `<div id="int-qr-box-${sid}" class="int-qr-box" hidden></div>` : ''}
+        ${secInputs ? (isQrAuth ? `
           <details class="advanced-fold">
             <summary class="advanced-fold-summary">
               <span>手动录入凭据 / 查看脱敏状态</span>
@@ -3626,7 +3662,16 @@ function renderIntegrationDrawer(it) {
               ${secInputs}
             </div>
           </details>
-        ` : ''}
+        ` : `
+          <div class="integration-form-body">${secInputs}</div>
+        `) : ''}
+      </div>
+    ` : ''}
+
+    ${cfgInputs ? `
+      <div class="int-drawer-section">
+        <h4 class="int-drawer-section-title">参数配置</h4>
+        <div class="integration-form-body">${cfgInputs}</div>
       </div>
     ` : ''}
 
