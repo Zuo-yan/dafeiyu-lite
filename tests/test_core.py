@@ -3370,6 +3370,10 @@ class CoreTests(unittest.TestCase):
                     self.assertEqual(hub.integrations.list_summary()["installed_count"], 0)
                     self.assertEqual(hub.integrations.list_summary()["enabled_count"], 0)
 
+                    # 默认不强制刷新时优先读取随仓库内置的本地 extensions/ 目录
+                    cat_local = await hub.integrations.fetch_catalog(force_remote=False)
+                    self.assertEqual(cat_local["source"], "local")
+
                     # 验证 SHA-256 不匹配时严格拒绝安装
                     bad_sha_mode["enabled"] = True
                     cat_bad = await hub.integrations.fetch_catalog(force_remote=True)
@@ -3378,24 +3382,30 @@ class CoreTests(unittest.TestCase):
                         await hub.integrations.install_catalog_plugin("weather")
                     self.assertEqual(hub.integrations.list_summary()["installed_count"], 0)
 
-                    # 恢复正确 SHA-256 并从模拟市场按需安装 weather
+                    # 恢复正确 SHA-256 并从模拟市场按需安装 weather v1.2.0（含 cn_regions.json）
                     bad_sha_mode["enabled"] = False
                     await hub.integrations.fetch_catalog(force_remote=True)
                     inst_res = await hub.integrations.install_catalog_plugin("weather")
                     self.assertEqual(inst_res["item"]["service_id"], "weather")
-                    self.assertEqual(inst_res["item"]["plugin_version"], "1.1.0")
+                    self.assertEqual(inst_res["item"]["plugin_version"], "1.2.0")
                     self.assertEqual(inst_res["summary"]["installed_count"], 1)
                     self.assertTrue((rt / "plugins" / "weather" / "plugin.py").is_file())
+                    self.assertTrue((rt / "plugins" / "weather" / "cn_regions.json").is_file())
 
-                    # 校验天气配置为固定分组下拉（select）且含「自动跟随『时空自知』」选项
+                    # 校验天气配置为全国省/市二级联动（region_select），且江苏省包含「常州」
                     schema = inst_res["item"]["config_schema"]
-                    self.assertEqual(schema[0]["type"], "select")
-                    self.assertIn("groups", schema[0])
-                    all_vals = [o["value"] for g in schema[0]["groups"] for o in g["options"]]
-                    self.assertIn("__sync_spacetime__", all_vals)
-                    self.assertIn("杭州", all_vals)
+                    self.assertEqual(schema[0]["type"], "region_select")
+                    self.assertIn("regions", schema[0])
+                    js_region = next(r for r in schema[0]["regions"] if r["province"] == "江苏省")
+                    self.assertIn("常州", js_region["cities"])
+                    smart_region = next(r for r in schema[0]["regions"] if r["province"] == "智能联动")
+                    self.assertEqual(smart_region["cities"][0]["value"], "__sync_spacetime__")
 
                     weather = hub.integrations._services["weather"]
+                    cz_lat, cz_lon, cz_label = await weather._resolve_city("常州")  # type: ignore[attr-defined]
+                    self.assertAlmostEqual(cz_lat, 31.7736, places=2)
+                    self.assertAlmostEqual(cz_lon, 119.9540, places=2)
+                    self.assertIn("常州", cz_label)
                     eff_city, eff_note = weather._effective_city({"city": "__sync_spacetime__"})  # type: ignore[attr-defined]
                     self.assertEqual(eff_city, "杭州")
                     self.assertIn("杭州", eff_note)
@@ -3633,7 +3643,7 @@ class CoreTests(unittest.TestCase):
         disk_catalog = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
         wm = next(p for p in disk_catalog["plugins"] if p["plugin_id"] == "wiki_moegirl")
         self.assertEqual(wm["status"], "available")
-        self.assertEqual(wm["version"], "1.0.0")
+        self.assertEqual(wm["version"], "1.0.1")
         for f in wm["files"]:
             raw = (ext_dir / "wiki_moegirl" / f["path"]).read_bytes()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), f["sha256"])

@@ -11,7 +11,7 @@ const TAB_TITLES = {
   persona: '极简人设工坊',
   stickers: '表情包库',
   memories: '记忆与上下文',
-  integrations: '插件与第三方连接',
+  integrations: '拓展功能与连接',
   guardrails: '合规与护栏',
   sandbox: '网页试聊沙箱',
   changelog: '版本更新记录',
@@ -49,6 +49,7 @@ const state = {
   intCatalog: null,
   intCatalogFilter: 'all',
   intHostLocation: '',
+  intRegionDefs: {},
   qrPollTimers: {},
 };
 
@@ -3051,9 +3052,23 @@ function bindEvents() {
     if (rmBtn) { uninstallIntegrationPlugin(rmBtn.dataset.intUninstall); }
   });
   $('integrations-list')?.addEventListener('change', (e) => {
+    const provSel = e.target.closest('select[data-int-region-prov]');
+    if (provSel) {
+      const ref = provSel.dataset.intRegionProv || '';
+      const regions = state.intRegionDefs?.[ref] || [];
+      const target = regions.find((r) => String(r.province) === provSel.value) || regions[0];
+      const citySel = provSel.closest('.region-select-row')?.querySelector('select[data-int-cfg-key]');
+      if (citySel && target) {
+        citySel.innerHTML = buildRegionCityOptionsHtml(target.cities || [], '');
+        const hintEl = provSel.closest('.region-field-wrap')?.querySelector('[data-int-sync-hint]');
+        if (hintEl) hintEl.hidden = citySel.value !== '__sync_spacetime__';
+      }
+      return;
+    }
     const sel = e.target.closest('select[data-int-cfg-key]');
     if (!sel) return;
-    const hintEl = sel.closest('div')?.querySelector('[data-int-sync-hint]');
+    const hintEl = sel.closest('div')?.closest('.region-field-wrap')?.querySelector('[data-int-sync-hint]')
+      || sel.closest('div')?.querySelector('[data-int-sync-hint]');
     if (hintEl) {
       hintEl.hidden = sel.value !== '__sync_spacetime__';
     }
@@ -3150,10 +3165,65 @@ const INT_CAT_LABEL = {
   social: '跨平台社交',
 };
 
+function normalizeRegionOption(item) {
+  if (item && typeof item === 'object') {
+    return { value: String(item.value ?? ''), label: String(item.label ?? item.value ?? '') };
+  }
+  const s = String(item ?? '');
+  return { value: s, label: s };
+}
+
+function buildRegionCityOptionsHtml(cities, selectedVal) {
+  return (cities || []).map((raw) => {
+    const o = normalizeRegionOption(raw);
+    const sel = o.value === selectedVal ? ' selected' : '';
+    return `<option value="${esc(o.value)}"${sel}>${esc(o.label)}</option>`;
+  }).join('');
+}
+
 function renderConfigField(sid, f, currentVal, hostLocation) {
   const key = esc(f.key);
   const id = `int-cfg-${sid}-${key}`;
   const valStr = String(currentVal ?? f.default ?? '');
+  if (f.type === 'region_select') {
+    const regions = Array.isArray(f.regions) ? f.regions : [];
+    const refKey = `${sid}:${f.key}`;
+    state.intRegionDefs[refKey] = regions;
+    let matchedProv = regions[0]?.province || '';
+    let foundCity = false;
+    for (const r of regions) {
+      for (const raw of (r.cities || [])) {
+        const o = normalizeRegionOption(raw);
+        if (o.value === valStr) {
+          matchedProv = r.province;
+          foundCity = true;
+          break;
+        }
+      }
+      if (foundCity) break;
+    }
+    const provOptsHtml = regions.map((r) => {
+      const p = String(r.province || '');
+      return `<option value="${esc(p)}"${p === matchedProv ? ' selected' : ''}>${esc(p)}</option>`;
+    }).join('');
+    const curRegion = regions.find((r) => r.province === matchedProv) || regions[0] || { cities: [] };
+    let cityOptsHtml = buildRegionCityOptionsHtml(curRegion.cities || [], valStr);
+    if (valStr && !foundCity) {
+      cityOptsHtml = `<option value="${esc(valStr)}" selected>当前：${esc(valStr)}</option>` + cityOptsHtml;
+    }
+    const showSyncHint = valStr === '__sync_spacetime__';
+    const locLabel = hostLocation || '未填写（可在「合规与护栏 → 时空自知」设置）';
+    return `
+      <div class="region-field-wrap">
+        <label class="field-label" for="${id}">${esc(f.label)}</label>
+        <div class="region-select-row">
+          <select class="select" aria-label="选择省或大区" data-int-region-prov="${esc(refKey)}">${provOptsHtml}</select>
+          <select id="${id}" class="select" aria-label="选择城市" data-int-cfg-key="${key}">${cityOptsHtml}</select>
+        </div>
+        <div class="field-hint" data-int-sync-hint${showSyncHint ? '' : ' hidden'}>当前「时空自知」地点：${esc(locLabel)}</div>
+      </div>
+    `;
+  }
   if (f.type === 'select') {
     const allOpts = [];
     let bodyHtml = '';
@@ -3211,7 +3281,7 @@ function renderIntegrations(data) {
   const listEl = $('integrations-list');
   if (listEl) {
     if (!items.length) {
-      listEl.innerHTML = '<div class="empty-state">暂未安装任何扩展插件，可在下方「插件市场 · 按需下载」一键获取。</div>';
+      listEl.innerHTML = '<div class="empty-state">暂未安装任何拓展功能，可在下方「可选拓展功能」按需点击安装。</div>';
     } else {
       listEl.innerHTML = items.map((it) => {
         const sid = esc(it.service_id);
@@ -3310,19 +3380,6 @@ function renderIntegrations(data) {
 
 function renderIntegrationCatalog(cat) {
   const gridEl = $('integrations-catalog-grid');
-  const srcBadge = $('int-catalog-source');
-  if (srcBadge) {
-    if (!cat) {
-      srcBadge.textContent = '待同步';
-      srcBadge.className = 'badge';
-    } else if (cat.source === 'remote') {
-      srcBadge.textContent = 'GitHub 在线源';
-      srcBadge.className = 'badge ok';
-    } else {
-      srcBadge.textContent = '本地兜底源';
-      srcBadge.className = 'badge warn';
-    }
-  }
   if (!gridEl) return;
   const all = Array.isArray(cat?.plugins) ? cat.plugins : [];
   const flt = state.intCatalogFilter || 'all';
@@ -3333,13 +3390,13 @@ function renderIntegrationCatalog(cat) {
     return true;
   });
   if (!list.length) {
-    gridEl.innerHTML = '<div class="empty-state">当前筛选下暂无插件</div>';
+    gridEl.innerHTML = '<div class="empty-state">当前筛选下暂无拓展功能</div>';
     return;
   }
   gridEl.innerHTML = list.map((p) => {
     const pid = esc(p.plugin_id);
     const isAvail = p.status === 'available';
-    const catLabel = INT_CAT_LABEL[p.category] || '扩展';
+    const catLabel = INT_CAT_LABEL[p.category] || '拓展';
     const authLabel = INT_AUTH_LABEL[p.auth_mode] || p.auth_mode || '标准';
     let statusBadge = '<span class="badge">规划中</span>';
     let actionHtml = '<button type="button" class="btn btn-secondary btn-sm" disabled>即将推出</button>';
@@ -3354,7 +3411,7 @@ function renderIntegrationCatalog(cat) {
       actionHtml = `<button type="button" class="btn btn-danger btn-sm" data-cat-uninstall="${pid}">卸载</button>`;
     } else if (isAvail) {
       statusBadge = `<span class="badge ok tabular">可安装 v${esc(p.version)}</span>`;
-      actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-cat-install="${pid}">下载安装</button>`;
+      actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-cat-install="${pid}">安装功能</button>`;
     }
     return `
       <article class="catalog-card ${isAvail ? 'is-available' : ''}">
@@ -3391,7 +3448,7 @@ async function loadIntegrationCatalog(forceRemote = false) {
     state.intCatalog = data;
     renderIntegrationCatalog(data);
     if (forceRemote) {
-      showToast(data.source === 'remote' ? '已刷新 GitHub 在线插件市场' : '已回退读取本地插件目录', data.source === 'remote' ? 'ok' : 'info');
+      showToast(data.source === 'remote' ? '已检查到最新远端拓展目录' : '远端暂不可达，已继续使用随仓库内置目录', data.source === 'remote' ? 'ok' : 'info');
     }
   } catch (e) {
     showToast(`加载插件市场失败：${e.message}`, 'err');

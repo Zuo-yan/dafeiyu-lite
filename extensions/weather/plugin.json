@@ -1,7 +1,7 @@
 {
   "plugin_id": "weather",
   "display_name": "实时天气与空气质量",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "entry": "plugin.py",
   "class_name": "WeatherIntegration",
   "region": "cn",
@@ -9,5 +9,5 @@
   "auth_mode": "none",
   "min_core_version": "0.17.0",
   "author": "dafeiyu-lite",
-  "description": "零申请免 Key（Open-Meteo），固定省/市下拉选择或自动跟随「时空自知」主人地点，感知实时气温、降雨概率与空气质量。"
+  "description": "自动感知你所在城市的实时气温、体感温度、今日最高/最低温、降雨概率与空气质量（AQI），天冷、降温、下雨或雾霾时在聊天中自然提醒穿衣带伞；聊天里也能随时问任意其他城市的天气，或让主人一句话切换关注城市。"
 }
