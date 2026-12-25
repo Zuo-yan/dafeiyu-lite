@@ -979,7 +979,7 @@ class RuntimeHub:
                 continue
             if len(mems) < 28:
                 pinned = self.store.list_pinned_memories(sk, limit=12)
-                active = self.store.list_memories(sk, limit=24)
+                active = self.store.list_memories(sk)[:24]
                 seen = {m.id for m in mems}
                 for m in [*pinned, *active]:
                     if m.id not in seen and len(mems) < 28:

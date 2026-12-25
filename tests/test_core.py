@@ -4557,11 +4557,20 @@ class CoreTests(unittest.TestCase):
                     fake_be = _FakeCogBackend()
                     hub.backend = fake_be
 
+                    # 写入真实记忆与对话轮次，确保 _collect_impression_sources() 在非空作用域下全路径覆盖
+                    hub.store.add_memory("private:owner_1", "佐言上夜班、白天休息", source="manual", tier=1, pinned=True)
+                    hub.store.append_turn("private:owner_1", role="user", sender_id="owner_1", sender_label="佐言", content="今天降温了")
+
                     # 安装天气拓展以验证单一位置数据源联动
                     await hub.integrations.install_catalog_plugin("weather")
 
                     ui = WebUIServer(hub)
                     async with TestClient(TestServer(ui.app)) as client:
+                        r_init = await client.get("/api/cognition")
+                        self.assertEqual(r_init.status, 200)
+                        d_init = await r_init.json()
+                        self.assertGreaterEqual(d_init["memory_stats"]["total_sampled"], 1)
+                        self.assertGreaterEqual(d_init["memory_stats"]["recent_turns"], 1)
                         # 保存双渠道地图 Key（脱敏校验）
                         r_k = await client.post(
                             "/api/cognition/map-keys",
