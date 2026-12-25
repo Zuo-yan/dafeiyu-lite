@@ -1332,6 +1332,22 @@ function renderMemoryLifecycle(data) {
     $('mem-volume-badge').textContent = `非置顶 ${vol.count ?? 0}/${vol.min_memories ?? 100} 条 · ${vol.total_chars ?? 0}/${vol.min_chars ?? 8000} 字`;
     $('mem-volume-badge').className = `badge tabular ${over ? 'warn' : ''}`;
   }
+  const tc = data.tier_classification || {};
+  if ($('mem-classify-badge')) {
+    const intervalH = tc.interval_hours || 72;
+    const mythosInfo = `Mythos ${tc.mythos_count ?? 0}/${tc.mythos_cap ?? 12}`;
+    if (!tc.last_classified_at) {
+      $('mem-classify-badge').textContent = `自动分级：待首次巡检 · ${mythosInfo}`;
+      $('mem-classify-badge').className = 'badge tabular warn';
+    } else if ((tc.next_due_in_sec || 0) <= 0) {
+      $('mem-classify-badge').textContent = `自动分级：即将闲时巡检 · ${mythosInfo}`;
+      $('mem-classify-badge').className = 'badge tabular gemini';
+    } else {
+      const remH = Math.max(1, Math.ceil((tc.next_due_in_sec || 0) / 3600));
+      $('mem-classify-badge').textContent = `自动分级：${intervalH}h周期 · 约${remH}h后巡检 · ${mythosInfo}`;
+      $('mem-classify-badge').className = 'badge tabular ok';
+    }
+  }
   if ($('mem-rolling-summary')) {
     if (sm.text) {
       const coolTag = sm.cooled ? '（已降温归档，新窗不再常驻注入）' : `（已压缩 ${sm.turns_compacted || 0} 轮，待压缩 ${sm.pending_turns || 0} 轮）`;
@@ -1452,27 +1468,28 @@ async function triggerClassifyScopeTiers() {
   const btn = $('btn-mem-classify');
   if (!scope || !btn) return;
   btn.disabled = true;
-  btn.textContent = '正在智能分级…';
+  btn.textContent = '正在重算分级…';
   try {
     const res = await api('/api/memory/classify-tiers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scope_key: scope }),
     });
+    if (res.lifecycle) renderMemoryLifecycle(res.lifecycle);
     if (res.skipped) {
-      showToast(`已跳过分级：${res.reason || '暂无可分级记忆'}`, 'ok');
+      showToast(`已跳过重算：${res.reason || '暂无可分级记忆'}`, 'ok');
     } else {
-      const pend = res.mythos_candidates || 0;
-      const pendHint = pend > 0 ? `，其中 ${pend} 条建议升为 Mythos（请点「待升 Mythos」一键确认）` : '';
-      showToast(`智能分级完成：已标注 ${res.updated || 0} 条（Opus ${res.opus || 0} · Sonnet ${res.sonnet || 0}${pendHint}）`, 'ok');
+      const ov = res.mythos_overflow || 0;
+      const ovHint = ov > 0 ? ` · ${ov} 条超12槽转候补` : '';
+      const lkHint = res.skipped_locked ? `（保留 ${res.skipped_locked} 条手动锁定）` : '';
+      showToast(`自动分级完成：更新 ${res.updated || 0} 条（Mythos ${res.mythos || 0} · Opus ${res.opus || 0} · Sonnet ${res.sonnet || 0}${ovHint}）${lkHint}`, 'ok');
       await loadMemories();
-      await loadMemoryLifecycle();
     }
   } catch (e) {
-    showToast(`智能分级失败：${e.message}`, 'err');
+    showToast(`分级重算失败：${e.message}`, 'err');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'AI 智能分级';
+    btn.textContent = '立即重算分级';
   }
 }
 
@@ -1525,6 +1542,7 @@ async function loadMemories() {
       const subject = (m.subject || '').trim();
       const recallCount = Number(m.recall_count) || 0;
       const pendingMythos = !!m.pending_mythos && tierNum !== 1;
+      const tierLocked = !!m.tier_locked;
       const tsSec = m.updated_at || m.created_at || 0;
       const isFresh = tsSec > 0 && (nowSec - tsSec) < 86400;
       const timeStr = formatEpoch(tsSec);
@@ -1543,7 +1561,8 @@ async function loadMemories() {
             <div class="row" style="gap:6px; flex-wrap:wrap;">
               <span class="badge gemini tabular">#${m.id}</span>
               <span class="badge ${tMeta.badgeCls} tabular">${tMeta.label} ★${imp}</span>
-              ${pendingMythos ? '<span class="badge warn">待升 Mythos</span>' : ''}
+              ${tierLocked ? '<span class="badge lock-badge" title="已手动调整并锁定，72小时自动巡检不会覆盖此条">手动锁定</span>' : ''}
+              ${pendingMythos ? '<span class="badge warn">候补 Mythos</span>' : ''}
               ${subject ? `<span class="badge subject-badge">${esc(subject)}</span>` : ''}
               <span class="badge ${meta.cls}">${esc(meta.label)}</span>
               ${recallCount > 0 ? `<span class="badge tabular" title="已被实际对话回忆并注入的次数">回忆 ${recallCount} 次</span>` : ''}
@@ -1562,9 +1581,9 @@ async function loadMemories() {
           </div>
           ${pendingMythos ? `
             <div class="mem-pending-bar">
-              <span>AI 建议将此条升级为 <strong>Mythos 核心常驻档案</strong>（每轮自动注入且免于衰减整理）</span>
+              <span>Mythos 常驻槽已满 12 条，AI 推荐此条作为高优候补（可直接升入或保持 Opus）</span>
               <div class="row" style="gap:6px;">
-                <button type="button" class="btn btn-primary btn-sm" data-mem-action="approve-mythos" data-mid="${m.id}">确认升为 Mythos</button>
+                <button type="button" class="btn btn-primary btn-sm" data-mem-action="approve-mythos" data-mid="${m.id}">升为 Mythos</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-mem-action="dismiss-mythos" data-mid="${m.id}">保持 Opus</button>
               </div>
             </div>

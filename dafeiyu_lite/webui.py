@@ -58,6 +58,7 @@ def _memory_to_dict(m: MemoryRecord) -> dict:
         "recall_count": m.recall_count,
         "last_recalled_at": m.last_recalled_at,
         "pending_mythos": m.pending_mythos,
+        "tier_locked": m.tier_locked,
         "created_at": m.created_at,
         "updated_at": m.updated_at,
     }
@@ -455,6 +456,11 @@ class WebUIServer:
                 importance = None
         if not scope_key or not content:
             return web.json_response({"ok": False, "error": "scope_key 和 content 不能为空"}, status=400)
+        explicit_lock = bool(
+            body.get("tier_locked")
+            if "tier_locked" in body
+            else (pinned or str(tier_arg or "").strip().lower() in ("mythos", "sonnet", "1", "3"))
+        )
         mid = self.hub.store.add_memory(
             scope_key,
             content,
@@ -465,6 +471,7 @@ class WebUIServer:
             tier=tier_arg,
             importance=importance,
             subject=subject,
+            tier_locked=explicit_lock,
         )
         if mid is not None:
             self.hub.schedule_vector_sync(delay_sec=0.5)
@@ -497,6 +504,13 @@ class WebUIServer:
                 imp_arg = None
         subject_arg = str(body["subject"] or "").strip() if has_subject else None
         pending_arg = bool(body["pending_mythos"]) if has_pending else None
+        has_locked = "tier_locked" in body
+        if has_locked:
+            locked_arg: bool | None = bool(body["tier_locked"])
+        elif has_tier or has_pinned or has_importance or has_pending:
+            locked_arg = True
+        else:
+            locked_arg = None
 
         if not has_content:
             rec = self.hub.store.set_memory_pin(
@@ -508,6 +522,7 @@ class WebUIServer:
                 importance=imp_arg,
                 subject=subject_arg,
                 pending_mythos=pending_arg,
+                tier_locked=locked_arg,
             )
             if rec is not None and (has_tags or has_subject):
                 self.hub.schedule_vector_sync(delay_sec=0.5)
@@ -521,6 +536,7 @@ class WebUIServer:
                     "importance": rec.importance if rec else None,
                     "subject": rec.subject if rec else "",
                     "pending_mythos": rec.pending_mythos if rec else False,
+                    "tier_locked": rec.tier_locked if rec else False,
                 }
             )
         content = str(body.get("content") or "").strip()
@@ -535,6 +551,7 @@ class WebUIServer:
             importance=imp_arg,
             subject=subject_arg,
             pending_mythos=pending_arg,
+            tier_locked=locked_arg,
         )
         if new_id is not None:
             self.hub.schedule_vector_sync(delay_sec=0.5)

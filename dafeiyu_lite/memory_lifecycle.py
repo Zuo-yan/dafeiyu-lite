@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Mapping, Sequence
 from .embedding_client import content_sha1, cosine_dot
 from .persona import _extract_json_object
 from .storage import (
+    MAX_MYTHOS_PER_SCOPE,
     TIER_MYTHOS,
     TIER_OPUS,
     TIER_SONNET,
@@ -195,9 +196,14 @@ class ContextCompactor:
             imp_val = default_importance_for_tier(raw_tier) if raw_imp is None else max(1, min(10, int(raw_imp)))
             pending_mythos = False
             if raw_tier == TIER_MYTHOS:
-                raw_tier = TIER_OPUS
-                imp_val = max(8, imp_val)
-                pending_mythos = True
+                if hub.store.count_pinned_memories(scope_key, status="active") < MAX_MYTHOS_PER_SCOPE:
+                    raw_tier = TIER_MYTHOS
+                    imp_val = max(9, imp_val)
+                    pending_mythos = False
+                else:
+                    raw_tier = TIER_OPUS
+                    imp_val = max(8, imp_val)
+                    pending_mythos = True
             raw_subject = str(op.get("subject") or "").strip()[:40]
             if act == "add":
                 mid = hub.store.add_memory(
@@ -477,12 +483,12 @@ class MemoryConsolidator:
     def build_tier_classification_prompt(memories: Sequence[MemoryRecord]) -> str:
         lines = "\n".join(f"- [#{m.id}] {m.content}" for m in memories)
         return (
-            "你是记忆架构分级助手，正在把现有长期记忆分类到三层金字塔（绝不改写原文，只返回分级与主语）。\n"
+            "你是记忆架构分级助手，正在把现有长期记忆全自动分类到三层金字塔（绝不改写原文，只返回分级与主语）。\n"
             "严格只输出一个合法 JSON 对象（无 markdown 围栏）：\n"
             '{"items": [{"id": 1, "tier": "mythos|opus|sonnet", "importance": 5, "subject": "佐言"}]}\n\n'
-            "分级标准：\n"
-            "1. mythos（8~10分，极度克制，整批通常仅 0~5 条）：主人生日/纪念日、固定作息（如夜班/睡眠规律）、核心身份关系与称呼、绝不可违反的核心偏好/雷区。\n"
-            "2. opus（4~7分，主力稳定层）：电脑/手机/耳机/网络等主力设备配置、长期在做的项目、常玩游戏、固定消费习惯、稳定群友画像与长期群梗。\n"
+            "严格分级标准（请极度克制 mythos 数量）：\n"
+            "1. mythos（9~10分，极度克制，整批通常仅 0~4 条，宁缺毋滥）：仅限高价值核心锚点——生日/纪念日（带具体日期）、固定作息规律（如夜班/睡眠时间）、核心身份关系与关键称呼、绝不可违反的雷区/过敏/硬性规则。普通表白、夸奖、泛泛的「喜欢某人/某物」或普通偏好严禁标为 mythos，应归入 opus 或 sonnet。\n"
+            "2. opus（4~7分，主力稳定层）：电脑/手机/耳机/网络等主力设备配置、长期在做的项目、常玩游戏、固定消费与饮食习惯、稳定人物关系与长期群梗。\n"
             "3. sonnet（1~3分，日常小细节与人情味）：一次性的小吐槽、某次购买小物件/皮肤、听歌/刷视频感受、临时想法/计划或有趣的生活小习惯。\n"
             "4. subject：该记忆主要关于谁（如「佐言」「没事勿扰」「群友(5799A3)」「大肥鱼」，多人共享或不确定留空字符串 \"\"）。\n\n"
             f"## 待分级记忆清单\n{lines}"
@@ -511,24 +517,43 @@ class MemoryConsolidator:
             out.append({"id": mid, "tier": tier, "importance": imp, "subject": subj})
         return out
 
-    async def classify_scope_memories(self, hub: RuntimeHub, scope_key: str) -> dict:
-        """一键 AI 智能分级现有非 Mythos 记忆（不改原文；推荐 Mythos 的条目标记 pending_mythos 供主人确认）。"""
+    async def classify_scope_memories(
+        self,
+        hub: RuntimeHub,
+        scope_key: str,
+        *,
+        max_mythos: int = MAX_MYTHOS_PER_SCOPE,
+    ) -> dict:
+        """全自动 AI 智能分级当前作用域内所有未手动锁定的记忆（Mythos 直通生效并严守 12 槽上限，绝不覆写手动锁定条目与原文）。"""
         t0 = time.perf_counter()
         all_active = hub.store.list_memories(scope_key, status="active")
-        targets = [m for m in all_active if m.tier != TIER_MYTHOS]
+        locked_items = [m for m in all_active if m.tier_locked]
+        targets = [m for m in all_active if not m.tier_locked]
         if not targets:
-            return {"ok": True, "updated": 0, "mythos_candidates": 0, "opus": 0, "sonnet": 0, "latency_ms": 0.0}
+            now_ts = time.time()
+            hub.store.set_tier_classified_at(scope_key, now_ts)
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "当前作用域记忆均已手动锁定或为空",
+                "updated": 0,
+                "mythos": sum(1 for m in locked_items if m.tier == TIER_MYTHOS),
+                "mythos_overflow": 0,
+                "mythos_candidates": 0,
+                "opus": 0,
+                "sonnet": 0,
+                "skipped_locked": len(locked_items),
+                "classified_at": now_ts,
+                "latency_ms": 0.0,
+            }
 
         primary = hub.config.agy_model if hub.config.backend == "agy_acp" else hub.current_model_label()
         target_model = (
             (hub.config.consolidation_model or "").strip()
             or (pick_compaction_model(primary, hub.agy_model_catalog) if hub.config.backend == "agy_acp" else "")
         )
-        updated = 0
-        mythos_cands = 0
-        opus_cnt = 0
-        sonnet_cnt = 0
         used_model = target_model or primary
+        classified_items: list[dict] = []
         batch_size = 35
         for start in range(0, len(targets), batch_size):
             batch = targets[start : start + batch_size]
@@ -547,41 +572,82 @@ class MemoryConsolidator:
                 mid = item["id"]
                 if mid not in allowed:
                     continue
-                if item["tier"] == TIER_MYTHOS:
-                    # 推荐升为 Mythos：写入待确认候选（Opus + pending_mythos=1 + 高分）等待主人一键确认
-                    res = hub.store.set_memory_pin(
-                        scope_key,
-                        mid,
-                        tier=TIER_OPUS,
-                        importance=max(8, item["importance"]),
-                        subject=item["subject"] if item["subject"] else None,
-                        pending_mythos=True,
-                    )
-                    if res is not None:
-                        updated += 1
-                        mythos_cands += 1
-                else:
-                    res = hub.store.set_memory_pin(
-                        scope_key,
-                        mid,
-                        tier=item["tier"],
-                        importance=item["importance"],
-                        subject=item["subject"] if item["subject"] else None,
-                        pending_mythos=False,
-                    )
-                    if res is not None:
-                        updated += 1
-                        if item["tier"] == TIER_SONNET:
-                            sonnet_cnt += 1
-                        else:
-                            opus_cnt += 1
                 allowed.discard(mid)
+                classified_items.append(item)
+
+        # 按重要度从高到低分配剩余 Mythos 槽位（锁定 Mythos 优先占槽，剩余名额直通生效，超 12 槽转 Opus★8+pending_mythos）
+        mythos_used = sum(1 for m in locked_items if m.tier == TIER_MYTHOS)
+        mythos_proposals = sorted(
+            [it for it in classified_items if it["tier"] == TIER_MYTHOS],
+            key=lambda x: (-x["importance"], x["id"]),
+        )
+        other_proposals = [it for it in classified_items if it["tier"] != TIER_MYTHOS]
+
+        updated = 0
+        mythos_direct = 0
+        mythos_overflow = 0
+        opus_cnt = 0
+        sonnet_cnt = 0
+
+        for item in mythos_proposals:
+            if mythos_used < max_mythos:
+                res = hub.store.set_memory_pin(
+                    scope_key,
+                    item["id"],
+                    tier=TIER_MYTHOS,
+                    importance=max(9, item["importance"]),
+                    subject=item["subject"] if item["subject"] else None,
+                    pending_mythos=False,
+                    tier_locked=False,
+                )
+                if res is not None:
+                    updated += 1
+                    mythos_used += 1
+                    mythos_direct += 1
+            else:
+                res = hub.store.set_memory_pin(
+                    scope_key,
+                    item["id"],
+                    tier=TIER_OPUS,
+                    importance=max(8, item["importance"]),
+                    subject=item["subject"] if item["subject"] else None,
+                    pending_mythos=True,
+                    tier_locked=False,
+                )
+                if res is not None:
+                    updated += 1
+                    mythos_overflow += 1
+
+        for item in other_proposals:
+            res = hub.store.set_memory_pin(
+                scope_key,
+                item["id"],
+                tier=item["tier"],
+                importance=item["importance"],
+                subject=item["subject"] if item["subject"] else None,
+                pending_mythos=False,
+                tier_locked=False,
+            )
+            if res is not None:
+                updated += 1
+                if item["tier"] == TIER_SONNET:
+                    sonnet_cnt += 1
+                else:
+                    opus_cnt += 1
+
+        now_ts = time.time()
+        hub.store.set_tier_classified_at(scope_key, now_ts)
         return {
             "ok": True,
+            "skipped": False,
             "updated": updated,
-            "mythos_candidates": mythos_cands,
+            "mythos": mythos_direct,
+            "mythos_overflow": mythos_overflow,
+            "mythos_candidates": mythos_overflow,
             "opus": opus_cnt,
             "sonnet": sonnet_cnt,
+            "skipped_locked": len(locked_items),
+            "classified_at": now_ts,
             "model": used_model,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
