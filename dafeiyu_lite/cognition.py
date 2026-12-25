@@ -20,8 +20,8 @@ from .integrations.base import ActionResult
 logger = logging.getLogger(__name__)
 
 VALID_MAP_PROVIDERS = ("auto", "amap", "google")
-VALID_REPLY_LENGTHS = ("concise", "balanced", "detailed")
-VALID_SLEEP_POLICIES = ("respect_memory", "gentle", "never")
+VALID_REPLY_LENGTHS = ("default", "concise", "balanced", "detailed")
+VALID_SLEEP_POLICIES = ("default", "respect_memory", "gentle", "never")
 VALID_GROUP_LOC_VIS = ("city", "hidden")
 
 _CLINGINESS_DESC = {
@@ -188,12 +188,12 @@ def default_cognition_profile(
             "nearby_enabled": True,
         },
         "tuning": {
-            "clinginess": 3,
-            "teasing": 3,
-            "warmth": 4,
-            "reply_length": "balanced",
-            "sleep_reminder_policy": "respect_memory",
-            "proactive_care": True,
+            "clinginess": 0,
+            "teasing": 0,
+            "warmth": 0,
+            "reply_length": "default",
+            "sleep_reminder_policy": "default",
+            "proactive_care": False,
             "custom_directives": "",
         },
         "impression": {
@@ -203,6 +203,7 @@ def default_cognition_profile(
             "summary": "还没有生成过专属手账印象呢！点击「让大肥鱼重写印象」，本鱼会根据长期记忆和近期聊天，亲手写下对你的第一人称印象手账~",
             "tags": ["海屿搭档", "等待了解"],
             "manual_note": "",
+            "inject_to_prompt": False,
             "locked": False,
             "auto_refresh_hours": 72,
             "updated_at": 0.0,
@@ -900,13 +901,17 @@ class OwnerCognitionManager:
             tuning = self._profile["tuning"]
             for num_k in ("clinginess", "teasing", "warmth"):
                 if num_k in t_in:
-                    tuning[num_k] = max(1, min(5, int(t_in[num_k])))
+                    tuning[num_k] = max(0, min(5, int(t_in[num_k])))
             if "reply_length" in t_in:
-                rl = str(t_in.get("reply_length") or "balanced").strip().lower()
-                tuning["reply_length"] = rl if rl in VALID_REPLY_LENGTHS else "balanced"
+                rl = str(t_in.get("reply_length") or "default").strip().lower()
+                if rl == "balanced":
+                    rl = "default"
+                tuning["reply_length"] = rl if rl in VALID_REPLY_LENGTHS else "default"
             if "sleep_reminder_policy" in t_in:
-                sp = str(t_in.get("sleep_reminder_policy") or "respect_memory").strip().lower()
-                tuning["sleep_reminder_policy"] = sp if sp in VALID_SLEEP_POLICIES else "respect_memory"
+                sp = str(t_in.get("sleep_reminder_policy") or "default").strip().lower()
+                if sp == "respect_memory":
+                    sp = "default"
+                tuning["sleep_reminder_policy"] = sp if sp in VALID_SLEEP_POLICIES else "default"
             if "proactive_care" in t_in:
                 tuning["proactive_care"] = bool(t_in.get("proactive_care"))
             if "custom_directives" in t_in:
@@ -917,6 +922,8 @@ class OwnerCognitionManager:
             imp = self._profile["impression"]
             if "manual_note" in i_in:
                 imp["manual_note"] = str(i_in.get("manual_note") or "").strip()[:300]
+            if "inject_to_prompt" in i_in:
+                imp["inject_to_prompt"] = bool(i_in.get("inject_to_prompt"))
             if "locked" in i_in:
                 imp["locked"] = bool(i_in.get("locked"))
             if "auto_refresh_hours" in i_in:
@@ -1024,69 +1031,96 @@ class OwnerCognitionManager:
 
     # ---------- 对话 Prompt 注入与私聊地图能力（严格隐私隔离） ----------
 
+    def count_active_tuning_overrides(self) -> int:
+        """统计当前偏离「跟随人设卡默认」的增量微调项数量（0 表示零冗余完全遵循人设卡）。"""
+        tuning = self._profile["tuning"]
+        cnt = 0
+        for k in ("clinginess", "teasing", "warmth"):
+            if int(tuning.get(k) or 0) > 0:
+                cnt += 1
+        if str(tuning.get("reply_length") or "default") not in ("default", "balanced"):
+            cnt += 1
+        if str(tuning.get("sleep_reminder_policy") or "default") not in ("default", "respect_memory"):
+            cnt += 1
+        if bool(tuning.get("proactive_care", False)):
+            cnt += 1
+        if str(tuning.get("custom_directives") or "").strip():
+            cnt += 1
+        return cnt
+
     def build_prompt_note(self, *, scope_type: str, is_owner: bool) -> str:
-        """组装性格调教与主人认知提示块；详细住址硬性仅限主人私聊注入。"""
+        """零冗余增量模式：仅注入显式偏离人设卡的微调项与私聊专属住址，未改项一字不塞。"""
         owner = self._profile["owner"]
         tuning = self._profile["tuning"]
         imp = self._profile["impression"]
 
         lines: list[str] = []
-        # 1) 性格与表达调教（私聊与群聊统一生效，保持大肥鱼一致灵魂）
-        c_lv = int(tuning.get("clinginess") or 3)
-        t_lv = int(tuning.get("teasing") or 3)
-        w_lv = int(tuning.get("warmth") or 4)
-        rl = str(tuning.get("reply_length") or "balanced")
-        sp = str(tuning.get("sleep_reminder_policy") or "respect_memory")
-        lines.append(
-            f"- 互动性格调教：粘人度 {c_lv}/5（{_CLINGINESS_DESC.get(c_lv, '')}）；"
-            f"吐槽度 {t_lv}/5（{_TEASING_DESC.get(t_lv, '')}）；"
-            f"温柔度 {w_lv}/5（{_WARMTH_DESC.get(w_lv, '')}）。"
-        )
-        lines.append(f"- 表达节奏：{_REPLY_LEN_DESC.get(rl, '')}。")
-        lines.append(f"- 作息提醒边界：{_SLEEP_POLICY_DESC.get(sp, '')}。")
-        if tuning.get("proactive_care", True):
+
+        # 1) 增量性格与互动微调（0 / default 表示跟随 persona_v2.md，零重复注入）
+        slider_parts: list[str] = []
+        c_lv = int(tuning.get("clinginess") or 0)
+        t_lv = int(tuning.get("teasing") or 0)
+        w_lv = int(tuning.get("warmth") or 0)
+        if 1 <= c_lv <= 5:
+            slider_parts.append(f"粘人度 {c_lv}/5（{_CLINGINESS_DESC.get(c_lv, '')}）")
+        if 1 <= t_lv <= 5:
+            slider_parts.append(f"吐槽度 {t_lv}/5（{_TEASING_DESC.get(t_lv, '')}）")
+        if 1 <= w_lv <= 5:
+            slider_parts.append(f"温柔度 {w_lv}/5（{_WARMTH_DESC.get(w_lv, '')}）")
+        if slider_parts:
+            lines.append("- 性格增量微调（优先于基础人设微调语气）：" + "；".join(slider_parts) + "。")
+
+        rl = str(tuning.get("reply_length") or "default")
+        if rl in ("concise", "detailed"):
+            lines.append(f"- 表达节奏覆盖：{_REPLY_LEN_DESC[rl]}。")
+
+        sp = str(tuning.get("sleep_reminder_policy") or "default")
+        if sp in ("gentle", "never"):
+            lines.append(f"- 作息提醒边界：{_SLEEP_POLICY_DESC[sp]}。")
+
+        if bool(tuning.get("proactive_care", False)):
             lines.append("- 主动关怀：聊到天气变化、出门、吃饭或近期状态时，可顺口自然地关心一句（不生硬播报）。")
+
         custom_dir = str(tuning.get("custom_directives") or "").strip()
         if custom_dir:
             lines.append(f"- 额外调教细则：{custom_dir}")
 
-        # 2) 主人认知档案（严格区分私聊主人 vs 群聊脱敏边界）
-        call_me = str(owner.get("call_me") or "").strip()
-        nickname = str(owner.get("nickname") or "").strip()
-        if call_me and is_owner:
-            lines.append(f"- 对主人的称呼偏好：{call_me}" + (f"（主人昵称：{nickname}）" if nickname else ""))
-        elif nickname and is_owner:
-            lines.append(f"- 主人昵称：{nickname}")
+        # 2) 主人私聊专属增量信息（详细住址 / 永久备注 / 可选印象注入）
+        full_addr = str(owner.get("formatted_address") or "").strip()
+        detail_addr = str(owner.get("detail_address") or "").strip()
+        has_private_addr = bool(full_addr or detail_addr)
 
         if scope_type == "private" and is_owner:
+            # 仅当旧配置里显式填写了非空字段时兼容保留，不再强制填写
+            call_me = str(owner.get("call_me") or "").strip()
+            nickname = str(owner.get("nickname") or "").strip()
+            if call_me:
+                lines.append(f"- 对主人的称呼偏好：{call_me}" + (f"（{nickname}）" if nickname else ""))
             bio = str(owner.get("bio") or "").strip()
             if bio:
-                lines.append(f"- 主人自述与习惯：{bio}")
+                lines.append(f"- 主人补充背景：{bio}")
             manual_note = str(imp.get("manual_note") or "").strip()
             if manual_note:
                 lines.append(f"- 主人补充备注：{manual_note}")
-            imp_summary = str(imp.get("summary") or "").strip()
-            if imp_summary and float(imp.get("updated_at") or 0.0) > 0:
-                tags = "、".join(imp.get("tags") or [])
-                tag_part = f"（关键词：{tags}）" if tags else ""
-                lines.append(f"- 你对主人的手账印象{tag_part}：{imp_summary[:180]}")
+            if bool(imp.get("inject_to_prompt", False)):
+                imp_summary = str(imp.get("summary") or "").strip()
+                if imp_summary and float(imp.get("updated_at") or 0.0) > 0:
+                    tags = "、".join(imp.get("tags") or [])
+                    tag_part = f"（关键词：{tags}）" if tags else ""
+                    lines.append(f"- 你对主人的手账印象{tag_part}：{imp_summary[:180]}")
 
-            full_addr = str(owner.get("formatted_address") or "").strip()
-            detail_addr = str(owner.get("detail_address") or "").strip()
-            city_lbl = self.get_public_user_location()
-            if full_addr or detail_addr:
+            if has_private_addr:
+                city_lbl = self.get_public_user_location()
                 addr_text = full_addr if full_addr else f"{city_lbl} {detail_addr}".strip()
                 lines.append(
                     f"- 主人私密详细住址（仅限当前主人私聊内参考，严禁在任何群聊或公开场合提及）：{addr_text}"
                 )
-            elif city_lbl:
-                lines.append(f"- 主人常驻地区：{city_lbl}")
         else:
-            # 群聊绝对屏蔽详细住址、格式化街道与私密备注
+            # 群聊绝对屏蔽详细住址；仅在存有私密住址或选择完全隐藏城市时附一句精简隐私红线
             vis = str(owner.get("group_location_visibility") or "city")
             if vis == "hidden":
                 lines.append("- 隐私红线：当前为群聊，严禁透露主人的住址、所在城市或任何私密个人信息。")
-            else:
+            elif has_private_addr:
                 lines.append("- 隐私红线：当前为群聊，严禁透露主人的详细街道/门牌住址或任何私聊私密信息。")
 
         return "\n".join(lines)

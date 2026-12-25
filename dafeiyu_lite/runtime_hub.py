@@ -1002,6 +1002,8 @@ class RuntimeHub:
                 self.cognition.secret_store.masked_summary()["any_configured"]
                 and self.cognition.get_profile()["owner"].get("lat") is not None
             ),
+            "tuning_overrides_count": self.cognition.count_active_tuning_overrides(),
+            "prompt_preview_private": self.cognition.build_prompt_note(scope_type="private", is_owner=True),
             "weather": self._get_dual_weather_snapshot(),
             "spacetime": self.get_spacetime_snapshot(),
             "memory_stats": {

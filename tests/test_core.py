@@ -4566,11 +4566,18 @@ class CoreTests(unittest.TestCase):
 
                     ui = WebUIServer(hub)
                     async with TestClient(TestServer(ui.app)) as client:
+                        # 零冗余校验：默认未填写详细住址且所有调教跟随人设卡时，不额外注入任何字符
+                        self.assertEqual(hub.cognition.build_prompt_note(scope_type="private", is_owner=True), "")
+                        self.assertEqual(hub.cognition.build_prompt_note(scope_type="group", is_owner=False), "")
+                        self.assertEqual(hub.cognition.count_active_tuning_overrides(), 0)
+
                         r_init = await client.get("/api/cognition")
                         self.assertEqual(r_init.status, 200)
                         d_init = await r_init.json()
                         self.assertGreaterEqual(d_init["memory_stats"]["total_sampled"], 1)
                         self.assertGreaterEqual(d_init["memory_stats"]["recent_turns"], 1)
+                        self.assertEqual(d_init["tuning_overrides_count"], 0)
+                        self.assertEqual(d_init["prompt_preview_private"], "")
                         # 保存双渠道地图 Key（脱敏校验）
                         r_k = await client.post(
                             "/api/cognition/map-keys",
@@ -4693,6 +4700,8 @@ class CoreTests(unittest.TestCase):
                     self.assertIn("808室", fake_be.seen_prompts[0])
                     self.assertIn("owner_maps", fake_be.seen_prompts[0])
                     self.assertIn("绝不主动催主人去睡觉", fake_be.seen_prompts[0])
+                    # 手账印象默认仅页面展示，不重复回灌 Prompt
+                    self.assertNotIn("虽然嘴硬但超靠谱的", fake_be.seen_prompts[0])
                     self.assertTrue(r_priv["integration_action"]["ok"])
                     self.assertIn("霸王茶姬", r_priv["integration_action"]["summary"])
                     map_trace = [t for t in r_priv["integrations_trace"] if t.get("service") == "owner_maps"]

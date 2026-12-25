@@ -3181,6 +3181,7 @@ function bindEvents() {
   });
   $('btn-cog-refresh-imp')?.addEventListener('click', refreshCognitionImpression);
   $('btn-cog-save-all')?.addEventListener('click', saveCognitionProfile);
+  $('btn-cog-tune-reset')?.addEventListener('click', resetCognitionTuningDefaults);
   $('btn-cog-geocode')?.addEventListener('click', geocodeOwnerAddress);
   $('btn-cog-amap-save')?.addEventListener('click', () => saveCognitionMapKey('amap'));
   $('btn-cog-amap-test')?.addEventListener('click', () => testCognitionMapKey('amap'));
@@ -3192,6 +3193,10 @@ function bindEvents() {
   ['cog-tune-clinginess', 'cog-tune-teasing', 'cog-tune-warmth'].forEach((id) => {
     $(id)?.addEventListener('input', updateCognitionSliderLabels);
   });
+  ['cog-tune-reply-len', 'cog-tune-sleep-policy', 'cog-tune-proactive-care'].forEach((id) => {
+    $(id)?.addEventListener('change', updateCognitionSliderLabels);
+  });
+  $('cog-tune-directives')?.addEventListener('input', updateCognitionSliderLabels);
   $('cog-region-cascader')?.addEventListener('change', (e) => {
     const wcSel = e.target.closest('select[data-wc-level]');
     if (wcSel) handleWorldCascaderChange($('cog-region-cascader'), wcSel.dataset.wcLevel || '');
@@ -4207,18 +4212,63 @@ async function saveNowPlayingPrivacy(allowInGroup) {
 
 /* ==================== 认知与印象（主人档案 / 地图 API / 性格调教） ==================== */
 const COG_SLIDER_LABELS = {
-  clinginess: ['', '独立克制', '偏独立', '适度亲近', '偏黏人', '超级贴贴'],
-  teasing: ['', '乖巧软萌', '温和打趣', '活泼调侃', '嘴硬心软', '机灵小毒舌'],
-  warmth: ['', '干脆务实', '平和自然', '友善暖心', '温柔体贴', '极度治愈'],
+  clinginess: ['跟随人设卡默认', '独立克制', '偏独立', '适度亲近', '偏黏人', '超级贴贴'],
+  teasing: ['跟随人设卡默认', '乖巧软萌', '温和打趣', '活泼调侃', '嘴硬心软', '机灵小毒舌'],
+  warmth: ['跟随人设卡默认', '干脆务实', '平和自然', '友善暖心', '温柔体贴', '极度治愈'],
 };
 
 function updateCognitionSliderLabels() {
-  const c = Number($('cog-tune-clinginess')?.value || 3);
-  const t = Number($('cog-tune-teasing')?.value || 3);
-  const w = Number($('cog-tune-warmth')?.value || 4);
-  if ($('cog-tune-clinginess-lbl')) $('cog-tune-clinginess-lbl').textContent = `${c}/5 · ${COG_SLIDER_LABELS.clinginess[c] || ''}`;
-  if ($('cog-tune-teasing-lbl')) $('cog-tune-teasing-lbl').textContent = `${t}/5 · ${COG_SLIDER_LABELS.teasing[t] || ''}`;
-  if ($('cog-tune-warmth-lbl')) $('cog-tune-warmth-lbl').textContent = `${w}/5 · ${COG_SLIDER_LABELS.warmth[w] || ''}`;
+  const c = Number($('cog-tune-clinginess')?.value || 0);
+  const t = Number($('cog-tune-teasing')?.value || 0);
+  const w = Number($('cog-tune-warmth')?.value || 0);
+  const setBadge = (elId, val, list, activeCls) => {
+    const el = $(elId);
+    if (!el) return;
+    if (val > 0) {
+      el.className = `badge ${activeCls} tabular`;
+      el.textContent = `${val}/5 · ${list[val] || ''}`;
+    } else {
+      el.className = 'badge tabular';
+      el.textContent = list[0];
+    }
+  };
+  setBadge('cog-tune-clinginess-lbl', c, COG_SLIDER_LABELS.clinginess, 'gemini');
+  setBadge('cog-tune-teasing-lbl', t, COG_SLIDER_LABELS.teasing, 'claude');
+  setBadge('cog-tune-warmth-lbl', w, COG_SLIDER_LABELS.warmth, 'ok');
+
+  let overrides = 0;
+  if (c > 0) overrides += 1;
+  if (t > 0) overrides += 1;
+  if (w > 0) overrides += 1;
+  const rl = $('cog-tune-reply-len')?.value || 'default';
+  if (rl !== 'default') overrides += 1;
+  const sp = $('cog-tune-sleep-policy')?.value || 'default';
+  if (sp !== 'default') overrides += 1;
+  if ($('cog-tune-proactive-care')?.checked) overrides += 1;
+  if (($('cog-tune-directives')?.value || '').trim()) overrides += 1;
+
+  const stBadge = $('cog-tuning-status-badge');
+  if (stBadge) {
+    if (overrides > 0) {
+      stBadge.className = 'badge plugin-active tabular';
+      stBadge.textContent = `已增量微调 ${overrides} 项`;
+    } else {
+      stBadge.className = 'badge ok';
+      stBadge.textContent = '跟随人设卡 · 零冗余';
+    }
+  }
+}
+
+function resetCognitionTuningDefaults() {
+  if ($('cog-tune-clinginess')) $('cog-tune-clinginess').value = '0';
+  if ($('cog-tune-teasing')) $('cog-tune-teasing').value = '0';
+  if ($('cog-tune-warmth')) $('cog-tune-warmth').value = '0';
+  if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = 'default';
+  if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = 'default';
+  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = false;
+  if ($('cog-tune-directives')) $('cog-tune-directives').value = '';
+  updateCognitionSliderLabels();
+  showToast('已全部恢复为「跟随人设卡默认」，点击右侧保存立即生效', 'ok');
 }
 
 function renderCognition(snap) {
@@ -4247,7 +4297,7 @@ function renderCognition(snap) {
   if ($('cog-impression-meta')) {
     const upd = imp.updated_at ? `上次更新 ${formatEpoch(imp.updated_at)}` : '尚未生成（可点击左侧「让大肥鱼重写印象」）';
     const ms = snap.memory_stats || {};
-    $('cog-impression-meta').textContent = `${upd} · 当前记忆库采样 ${ms.total_sampled ?? 0} 条（Mythos ${ms.mythos_count ?? 0} 条）`;
+    $('cog-impression-meta').textContent = `${upd} · 采样记忆 ${ms.total_sampled ?? 0} 条（仅页面展示，不重复回灌 Prompt）`;
   }
   if ($('cog-imp-locked')) $('cog-imp-locked').checked = !!imp.locked;
   if ($('cog-imp-auto-hours')) $('cog-imp-auto-hours').value = String(imp.auto_refresh_hours ?? 72);
@@ -4262,9 +4312,6 @@ function renderCognition(snap) {
       || (bot.bot_weather_enabled ? '等待刷新大肥鱼所在地天气…' : '已关闭大肥鱼所在地天气感知');
   }
 
-  if ($('cog-nickname')) $('cog-nickname').value = owner.nickname || '';
-  if ($('cog-call-me')) $('cog-call-me').value = owner.call_me || '';
-  if ($('cog-bio')) $('cog-bio').value = owner.bio || '';
   if ($('cog-detail-address')) $('cog-detail-address').value = owner.detail_address || '';
   if ($('cog-user-tz')) $('cog-user-tz').value = owner.timezone || 'Asia/Shanghai';
   if ($('cog-group-vis')) $('cog-group-vis').value = owner.group_location_visibility || 'city';
@@ -4314,13 +4361,23 @@ function renderCognition(snap) {
     $('cog-maps-ready-badge').className = `badge ${snap.maps_ready ? 'ok' : (sec.any_configured ? 'gemini' : '')}`;
   }
 
-  if ($('cog-tune-clinginess')) $('cog-tune-clinginess').value = String(tuning.clinginess ?? 3);
-  if ($('cog-tune-teasing')) $('cog-tune-teasing').value = String(tuning.teasing ?? 3);
-  if ($('cog-tune-warmth')) $('cog-tune-warmth').value = String(tuning.warmth ?? 4);
-  if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = tuning.reply_length || 'balanced';
-  if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = tuning.sleep_reminder_policy || 'respect_memory';
-  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = tuning.proactive_care !== false;
+  if ($('cog-tune-clinginess')) $('cog-tune-clinginess').value = String(tuning.clinginess ?? 0);
+  if ($('cog-tune-teasing')) $('cog-tune-teasing').value = String(tuning.teasing ?? 0);
+  if ($('cog-tune-warmth')) $('cog-tune-warmth').value = String(tuning.warmth ?? 0);
+  const rlNorm = (tuning.reply_length === 'balanced' || !tuning.reply_length) ? 'default' : tuning.reply_length;
+  const spNorm = (tuning.sleep_reminder_policy === 'respect_memory' || !tuning.sleep_reminder_policy) ? 'default' : tuning.sleep_reminder_policy;
+  if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = rlNorm;
+  if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = spNorm;
+  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = !!tuning.proactive_care;
   if ($('cog-tune-directives')) $('cog-tune-directives').value = tuning.custom_directives || '';
+  const pvText = String(snap.prompt_preview_private || '').trim();
+  if ($('cog-prompt-preview')) {
+    $('cog-prompt-preview').textContent = pvText || '当前零冗余：未额外注入任何重复指令，完全遵循「极简人设工坊」与长期记忆。';
+  }
+  if ($('cog-prompt-preview-badge')) {
+    $('cog-prompt-preview-badge').className = `badge ${pvText ? 'gemini' : 'ok'}`;
+    $('cog-prompt-preview-badge').textContent = pvText ? `增量 ${pvText.split('\n').length} 条` : '零冗余';
+  }
   updateCognitionSliderLabels();
 }
 
@@ -4340,9 +4397,6 @@ async function saveCognitionProfile() {
     const payload = {
       sync_weather: !!$('cog-sync-weather')?.checked,
       owner: {
-        nickname: $('cog-nickname')?.value.trim() || '',
-        call_me: $('cog-call-me')?.value.trim() || '',
-        bio: $('cog-bio')?.value.trim() || '',
         region_value: $('cog-region-value')?.value.trim() || '',
         detail_address: $('cog-detail-address')?.value.trim() || '',
         timezone: $('cog-user-tz')?.value.trim() || 'Asia/Shanghai',
@@ -4358,11 +4412,11 @@ async function saveCognitionProfile() {
         nearby_enabled: !!$('cog-map-nearby-enabled')?.checked,
       },
       tuning: {
-        clinginess: Number($('cog-tune-clinginess')?.value || 3),
-        teasing: Number($('cog-tune-teasing')?.value || 3),
-        warmth: Number($('cog-tune-warmth')?.value || 4),
-        reply_length: $('cog-tune-reply-len')?.value || 'balanced',
-        sleep_reminder_policy: $('cog-tune-sleep-policy')?.value || 'respect_memory',
+        clinginess: Number($('cog-tune-clinginess')?.value || 0),
+        teasing: Number($('cog-tune-teasing')?.value || 0),
+        warmth: Number($('cog-tune-warmth')?.value || 0),
+        reply_length: $('cog-tune-reply-len')?.value || 'default',
+        sleep_reminder_policy: $('cog-tune-sleep-policy')?.value || 'default',
         proactive_care: !!$('cog-tune-proactive-care')?.checked,
         custom_directives: $('cog-tune-directives')?.value.trim() || '',
       },
