@@ -8,6 +8,7 @@
 const TAB_TITLES = {
   overview: '运行总览',
   models: '模型与接口',
+  cognition: '认知与印象',
   persona: '极简人设工坊',
   stickers: '表情包库',
   memories: '记忆与上下文',
@@ -54,6 +55,7 @@ const state = {
   intItems: [],
   activeIntDrawerId: null,
   qrPollTimers: {},
+  cognitionSnap: null,
 };
 
 const SANDBOX_IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
@@ -262,6 +264,7 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     else switchModelsSubtab(state.modelsSubtab);
     loadModelsConfig();
   }
+  if (tabName === 'cognition') loadCognition();
   if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
@@ -637,6 +640,9 @@ async function refreshAll({ silent = false } = {}) {
       } else {
         $('nav-integrations-cnt').textContent = String(s.integrations_enabled);
       }
+    }
+    if ($('nav-cognition-badge') && s.cognition_mood) {
+      $('nav-cognition-badge').textContent = s.cognition_mood.slice(0, 6);
     }
 
     // KPI 卡片
@@ -3166,6 +3172,30 @@ function bindEvents() {
       switchTab('changelog');
     }
   });
+  // 认知与印象页面事件绑定
+  $('btn-cog-pet-act')?.addEventListener('click', () => window.DafeiyuPet?.performAct?.(null, { sayLine: true }));
+  $('btn-cog-pet-sleep')?.addEventListener('click', () => {
+    const label = $('btn-cog-pet-sleep')?.textContent || '';
+    if (label.includes('叫醒')) window.DafeiyuPet?.wakeUp?.({ silent: false });
+    else window.DafeiyuPet?.enterSleep?.();
+  });
+  $('btn-cog-refresh-imp')?.addEventListener('click', refreshCognitionImpression);
+  $('btn-cog-save-all')?.addEventListener('click', saveCognitionProfile);
+  $('btn-cog-geocode')?.addEventListener('click', geocodeOwnerAddress);
+  $('btn-cog-amap-save')?.addEventListener('click', () => saveCognitionMapKey('amap'));
+  $('btn-cog-amap-test')?.addEventListener('click', () => testCognitionMapKey('amap'));
+  $('btn-cog-amap-clear')?.addEventListener('click', () => clearCognitionMapKey('amap'));
+  $('btn-cog-google-save')?.addEventListener('click', () => saveCognitionMapKey('google'));
+  $('btn-cog-google-test')?.addEventListener('click', () => testCognitionMapKey('google'));
+  $('btn-cog-google-clear')?.addEventListener('click', () => clearCognitionMapKey('google'));
+  $('btn-cog-nearby-test')?.addEventListener('click', testCognitionNearby);
+  ['cog-tune-clinginess', 'cog-tune-teasing', 'cog-tune-warmth'].forEach((id) => {
+    $(id)?.addEventListener('input', updateCognitionSliderLabels);
+  });
+  $('cog-region-cascader')?.addEventListener('change', (e) => {
+    const wcSel = e.target.closest('select[data-wc-level]');
+    if (wcSel) handleWorldCascaderChange($('cog-region-cascader'), wcSel.dataset.wcLevel || '');
+  });
   $('btn-edit-spacetime').addEventListener('click', () => {
     switchTab('guardrails');
     setTimeout(() => {
@@ -3714,9 +3744,12 @@ function applyWorldCascaderUI(wrap, data, selState) {
   const syncHint = wrap.querySelector('[data-int-sync-hint]');
   if (!cSel || !pSel || !mSel || !aSel || !hiddenInp) return;
 
-  const countries = Array.isArray(data?.countries) ? data.countries : [];
+  const rawCountries = Array.isArray(data?.countries) ? data.countries : [];
+  const excludeSync = wrap.dataset.wcExcludeSync === 'true';
+  const countries = excludeSync ? rawCountries.filter((c) => c.c !== '__sync_spacetime__') : rawCountries;
   const cnPca = data?.cn_pca || {};
-  const country = selState.country || 'CN';
+  let country = selState.country || 'CN';
+  if (excludeSync && country === '__sync_spacetime__') country = 'CN';
   fillSelectOptions(
     cSel,
     countries.map((c) => ({ value: c.c, label: c.n })),
@@ -4169,6 +4202,341 @@ async function saveNowPlayingPrivacy(allowInGroup) {
     showToast(allowInGroup ? '已允许群聊感知实时播放曲目' : '实时播放已收紧为仅主人私聊感知', 'ok');
   } catch (e) {
     showToast(`更新实时播放隐私设置失败：${e.message}`, 'err');
+  }
+}
+
+/* ==================== 认知与印象（主人档案 / 地图 API / 性格调教） ==================== */
+const COG_SLIDER_LABELS = {
+  clinginess: ['', '独立克制', '偏独立', '适度亲近', '偏黏人', '超级贴贴'],
+  teasing: ['', '乖巧软萌', '温和打趣', '活泼调侃', '嘴硬心软', '机灵小毒舌'],
+  warmth: ['', '干脆务实', '平和自然', '友善暖心', '温柔体贴', '极度治愈'],
+};
+
+function updateCognitionSliderLabels() {
+  const c = Number($('cog-tune-clinginess')?.value || 3);
+  const t = Number($('cog-tune-teasing')?.value || 3);
+  const w = Number($('cog-tune-warmth')?.value || 4);
+  if ($('cog-tune-clinginess-lbl')) $('cog-tune-clinginess-lbl').textContent = `${c}/5 · ${COG_SLIDER_LABELS.clinginess[c] || ''}`;
+  if ($('cog-tune-teasing-lbl')) $('cog-tune-teasing-lbl').textContent = `${t}/5 · ${COG_SLIDER_LABELS.teasing[t] || ''}`;
+  if ($('cog-tune-warmth-lbl')) $('cog-tune-warmth-lbl').textContent = `${w}/5 · ${COG_SLIDER_LABELS.warmth[w] || ''}`;
+}
+
+function renderCognition(snap) {
+  if (!snap) return;
+  state.cognitionSnap = snap;
+  const prof = snap.profile || {};
+  const owner = prof.owner || {};
+  const bot = prof.bot || {};
+  const maps = prof.maps || {};
+  const tuning = prof.tuning || {};
+  const imp = prof.impression || {};
+  const sec = snap.map_secrets || {};
+  const w = snap.weather || {};
+
+  if ($('cog-bond-title')) $('cog-bond-title').textContent = imp.bond_title || '海屿手账的专属主人';
+  if ($('cog-mood-badge')) $('cog-mood-badge').textContent = imp.mood || '元气值班中';
+  if ($('nav-cognition-badge')) $('nav-cognition-badge').textContent = (imp.mood || '手账').slice(0, 6);
+  if ($('cog-mood-note')) $('cog-mood-note').textContent = imp.mood_note || '正在玻璃鱼缸边晃尾巴，等主人随时来聊天~';
+  if ($('cog-impression-summary')) $('cog-impression-summary').textContent = imp.summary || '';
+  if ($('cog-impression-tags')) {
+    const tags = Array.isArray(imp.tags) ? imp.tags : [];
+    $('cog-impression-tags').innerHTML = tags.length
+      ? tags.map((t) => `<span class="badge plugin-active"># ${esc(t)}</span>`).join('')
+      : '<span class="muted" style="font-size:12px;">暂无印象标签</span>';
+  }
+  if ($('cog-impression-meta')) {
+    const upd = imp.updated_at ? `上次更新 ${formatEpoch(imp.updated_at)}` : '尚未生成（可点击左侧「让大肥鱼重写印象」）';
+    const ms = snap.memory_stats || {};
+    $('cog-impression-meta').textContent = `${upd} · 当前记忆库采样 ${ms.total_sampled ?? 0} 条（Mythos ${ms.mythos_count ?? 0} 条）`;
+  }
+  if ($('cog-imp-locked')) $('cog-imp-locked').checked = !!imp.locked;
+  if ($('cog-imp-auto-hours')) $('cog-imp-auto-hours').value = String(imp.auto_refresh_hours ?? 72);
+  if ($('cog-imp-manual-note')) $('cog-imp-manual-note').value = imp.manual_note || '';
+
+  if ($('cog-weather-owner')) {
+    $('cog-weather-owner').textContent = w.owner?.summary
+      || (w.installed ? (w.enabled ? '正在同步主人所在地天气，保存住址后立即刷新' : '「实时天气」拓展已装但未启用') : '安装「实时天气」拓展后自动同步主人住址天气');
+  }
+  if ($('cog-weather-bot')) {
+    $('cog-weather-bot').textContent = w.bot?.summary
+      || (bot.bot_weather_enabled ? '等待刷新大肥鱼所在地天气…' : '已关闭大肥鱼所在地天气感知');
+  }
+
+  if ($('cog-nickname')) $('cog-nickname').value = owner.nickname || '';
+  if ($('cog-call-me')) $('cog-call-me').value = owner.call_me || '';
+  if ($('cog-bio')) $('cog-bio').value = owner.bio || '';
+  if ($('cog-detail-address')) $('cog-detail-address').value = owner.detail_address || '';
+  if ($('cog-user-tz')) $('cog-user-tz').value = owner.timezone || 'Asia/Shanghai';
+  if ($('cog-group-vis')) $('cog-group-vis').value = owner.group_location_visibility || 'city';
+  if ($('cog-bot-loc')) $('cog-bot-loc').value = bot.location_label || '';
+  if ($('cog-bot-tz')) $('cog-bot-tz').value = bot.timezone || 'America/Los_Angeles';
+  if ($('cog-bot-weather-enabled')) $('cog-bot-weather-enabled').checked = bot.bot_weather_enabled !== false;
+
+  const cascader = $('cog-region-cascader');
+  if (cascader) {
+    const regVal = owner.region_value || owner.city_label || 'CN|北京市|东城区';
+    cascader.dataset.wcValue = regVal;
+    if ($('cog-region-value')) $('cog-region-value').value = regVal;
+    hydrateWorldCascaders();
+  }
+
+  if ($('cog-geo-preview')) {
+    if (owner.lat != null && owner.lon != null) {
+      const addrPart = owner.formatted_address ? `${owner.formatted_address} · ` : '';
+      $('cog-geo-preview').textContent = `已精准定位：${addrPart}WGS84 (${owner.lat}, ${owner.lon})`;
+    } else {
+      $('cog-geo-preview').textContent = `当前公开地区：${owner.city_label || '未设置'}（配好地图 Key 后可一键解析详细住址坐标）`;
+    }
+  }
+
+  if ($('cog-map-provider')) $('cog-map-provider').value = maps.provider || 'auto';
+  if ($('cog-map-nearby-enabled')) $('cog-map-nearby-enabled').checked = maps.nearby_enabled !== false;
+
+  const amap = sec.amap || {};
+  const google = sec.google || {};
+  if ($('cog-amap-badge')) {
+    $('cog-amap-badge').textContent = amap.configured ? `已配置 ${amap.masked}` : '未配置';
+    $('cog-amap-badge').className = `badge ${amap.configured ? 'ok' : ''}`;
+  }
+  if ($('cog-google-badge')) {
+    $('cog-google-badge').textContent = google.configured ? `已配置 ${google.masked}` : '未配置';
+    $('cog-google-badge').className = `badge ${google.configured ? 'ok' : ''}`;
+  }
+  if ($('cog-maps-cred-summary')) {
+    const parts = [];
+    if (amap.configured) parts.push('高德已就绪');
+    if (google.configured) parts.push('Google已就绪');
+    $('cog-maps-cred-summary').textContent = parts.length ? parts.join(' · ') : '未配置 Key';
+    $('cog-maps-cred-summary').className = `badge ${parts.length ? 'ok' : ''}`;
+  }
+  if ($('cog-maps-ready-badge')) {
+    $('cog-maps-ready-badge').textContent = snap.maps_ready ? '地图精准定位已就绪' : (sec.any_configured ? 'Key 已配 · 待解析坐标' : '基础定位');
+    $('cog-maps-ready-badge').className = `badge ${snap.maps_ready ? 'ok' : (sec.any_configured ? 'gemini' : '')}`;
+  }
+
+  if ($('cog-tune-clinginess')) $('cog-tune-clinginess').value = String(tuning.clinginess ?? 3);
+  if ($('cog-tune-teasing')) $('cog-tune-teasing').value = String(tuning.teasing ?? 3);
+  if ($('cog-tune-warmth')) $('cog-tune-warmth').value = String(tuning.warmth ?? 4);
+  if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = tuning.reply_length || 'balanced';
+  if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = tuning.sleep_reminder_policy || 'respect_memory';
+  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = tuning.proactive_care !== false;
+  if ($('cog-tune-directives')) $('cog-tune-directives').value = tuning.custom_directives || '';
+  updateCognitionSliderLabels();
+}
+
+async function loadCognition() {
+  try {
+    const snap = await api('/api/cognition');
+    renderCognition(snap);
+  } catch (e) {
+    showToast(`认知档案加载失败：${e.message}`, 'err');
+  }
+}
+
+async function saveCognitionProfile() {
+  const btn = $('btn-cog-save-all');
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {
+      sync_weather: !!$('cog-sync-weather')?.checked,
+      owner: {
+        nickname: $('cog-nickname')?.value.trim() || '',
+        call_me: $('cog-call-me')?.value.trim() || '',
+        bio: $('cog-bio')?.value.trim() || '',
+        region_value: $('cog-region-value')?.value.trim() || '',
+        detail_address: $('cog-detail-address')?.value.trim() || '',
+        timezone: $('cog-user-tz')?.value.trim() || 'Asia/Shanghai',
+        group_location_visibility: $('cog-group-vis')?.value || 'city',
+      },
+      bot: {
+        location_label: $('cog-bot-loc')?.value.trim() || '',
+        timezone: $('cog-bot-tz')?.value.trim() || 'America/Los_Angeles',
+        bot_weather_enabled: !!$('cog-bot-weather-enabled')?.checked,
+      },
+      maps: {
+        provider: $('cog-map-provider')?.value || 'auto',
+        nearby_enabled: !!$('cog-map-nearby-enabled')?.checked,
+      },
+      tuning: {
+        clinginess: Number($('cog-tune-clinginess')?.value || 3),
+        teasing: Number($('cog-tune-teasing')?.value || 3),
+        warmth: Number($('cog-tune-warmth')?.value || 4),
+        reply_length: $('cog-tune-reply-len')?.value || 'balanced',
+        sleep_reminder_policy: $('cog-tune-sleep-policy')?.value || 'respect_memory',
+        proactive_care: !!$('cog-tune-proactive-care')?.checked,
+        custom_directives: $('cog-tune-directives')?.value.trim() || '',
+      },
+      impression: {
+        manual_note: $('cog-imp-manual-note')?.value.trim() || '',
+        locked: !!$('cog-imp-locked')?.checked,
+        auto_refresh_hours: Number($('cog-imp-auto-hours')?.value || 72),
+      },
+    };
+    const res = await api('/api/cognition/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.snapshot) renderCognition(res.snapshot);
+    showToast('主人档案与性格调教已保存，时空与天气已联动同步', 'ok');
+    petReact('cognition_saved', { targetEl: btn });
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`保存失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn });
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveCognitionMapKey(provider) {
+  const inp = $(provider === 'amap' ? 'cog-amap-key' : 'cog-google-key');
+  const keyVal = inp?.value.trim() || '';
+  const body = {
+    provider: $('cog-map-provider')?.value || 'auto',
+    nearby_enabled: !!$('cog-map-nearby-enabled')?.checked,
+  };
+  if (provider === 'amap') body.amap_api_key = keyVal;
+  else body.google_maps_api_key = keyVal;
+  try {
+    const res = await api('/api/cognition/map-keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (inp) inp.value = '';
+    if (res.snapshot) renderCognition(res.snapshot);
+    showToast(`${provider === 'amap' ? '高德地图' : 'Google Maps'} API 凭据已安全保存`, 'ok');
+  } catch (e) {
+    showToast(`保存地图密钥失败：${e.message}`, 'err');
+  }
+}
+
+async function testCognitionMapKey(provider) {
+  const out = $(provider === 'amap' ? 'cog-amap-test-res' : 'cog-google-test-res');
+  if (out) {
+    out.hidden = false;
+    out.className = 'cred-test-result';
+    out.textContent = '正在测试地图 API 连通性…';
+  }
+  try {
+    const res = await fetch('/api/cognition/map-keys/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    }).then((r) => r.json());
+    if (out) {
+      out.hidden = false;
+      out.className = `cred-test-result ${res.ok ? 'ok' : 'err'}`;
+      out.textContent = res.detail || (res.ok ? '连通正常' : '连通失败');
+    }
+    showToast(res.ok ? '地图 API 连通正常' : `测试未通过：${res.detail || ''}`, res.ok ? 'ok' : 'err');
+  } catch (e) {
+    if (out) {
+      out.hidden = false;
+      out.className = 'cred-test-result err';
+      out.textContent = `测试失败：${e.message}`;
+    }
+  }
+}
+
+async function clearCognitionMapKey(provider) {
+  const label = provider === 'amap' ? '高德地图' : 'Google Maps';
+  const ok = await askConfirm({
+    title: `清除 ${label} API Key？`,
+    desc: '将移除本地受限密钥文件中保存的该渠道 Key。',
+    okText: '确认清除',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api(`/api/cognition/map-keys?provider=${encodeURIComponent(provider)}`, { method: 'DELETE' });
+    if (res.snapshot) renderCognition(res.snapshot);
+    const out = $(provider === 'amap' ? 'cog-amap-test-res' : 'cog-google-test-res');
+    if (out) out.hidden = true;
+    showToast(`已清除 ${label} 密钥`, 'ok');
+  } catch (e) {
+    showToast(`清除失败：${e.message}`, 'err');
+  }
+}
+
+async function geocodeOwnerAddress() {
+  const addr = $('cog-detail-address')?.value.trim() || '';
+  if (!addr) {
+    showToast('请先填写详细住址、小区或商圈地标', 'err');
+    return;
+  }
+  const btn = $('btn-cog-geocode');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/cognition/geocode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        address: addr,
+        provider: $('cog-map-provider')?.value || 'auto',
+        sync_weather: !!$('cog-sync-weather')?.checked,
+      }),
+    });
+    if (res.snapshot) renderCognition(res.snapshot);
+    showToast(`精准坐标解析成功：${res.geocode?.formatted_address || addr}`, 'ok');
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`解析坐标失败：${e.message}`, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function testCognitionNearby() {
+  const kw = $('cog-nearby-kw')?.value.trim() || '奶茶';
+  const out = $('cog-nearby-res');
+  if (out) {
+    out.hidden = false;
+    out.className = 'cred-test-result';
+    out.textContent = `正在查询主人住址周边「${kw}」…`;
+  }
+  try {
+    const res = await fetch('/api/cognition/nearby-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keyword: kw, radius_m: 2000 }),
+    }).then((r) => r.json());
+    if (out) {
+      out.hidden = false;
+      out.className = `cred-test-result ${res.ok ? 'ok' : 'err'}`;
+      out.textContent = res.summary || res.error || (res.ok ? '查询成功' : '查询失败');
+    }
+  } catch (e) {
+    if (out) {
+      out.hidden = false;
+      out.className = 'cred-test-result err';
+      out.textContent = `查询失败：${e.message}`;
+    }
+  }
+}
+
+async function refreshCognitionImpression() {
+  const btn = $('btn-cog-refresh-imp');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '大肥鱼正在翻手账写印象…';
+  }
+  petReact('impression_refreshing', { targetEl: btn });
+  try {
+    const res = await api('/api/cognition/impression/refresh', { method: 'POST' });
+    if (res.snapshot) renderCognition(res.snapshot);
+    showToast('大肥鱼已写好全新手账印象啦！', 'ok');
+    petReact('impression_refreshed', { targetEl: btn });
+    await refreshAll({ silent: true });
+  } catch (e) {
+    showToast(`刷新印象失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn });
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '让大肥鱼重写印象';
+    }
   }
 }
 
