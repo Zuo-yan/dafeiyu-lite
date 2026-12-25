@@ -1,10 +1,20 @@
 {
-  "current_version": "0.15.0",
+  "current_version": "0.15.1",
   "releases": [
+    {
+      "version": "0.15.1",
+      "date": "2026-12-25",
+      "tag": "最新",
+      "title": "放开公网已登录控制台的网页试聊沙箱权限（保持登录鉴权与同源保护）",
+      "highlights": [
+        "移除公网 Caddy 反代模板（deploy/caddy/Caddyfile.example）及生产反代配置对 /api/sandbox/* 的硬性 403 拦截，登录控制台后即可直接通过公网网页使用试聊沙箱",
+        "未登录访问 /api/sandbox/* 仍由 web_auth.py 强校验 scrypt 登录会话 Cookie（401 拦截），并叠加 Caddy 同源写校验与后端每小时请求频控保护"
+      ]
+    },
     {
       "version": "0.15.0",
       "date": "2026-12-25",
-      "tag": "最新",
+      "tag": "架构",
       "title": "三级记忆升级全自动分级直通、72 小时后台周期巡检与手动锁定保护",
       "highlights": [
         "写入即自动分级并直通生效：对话自主学习与窗口压缩提炼的新记忆直接按 Mythos / Opus / Sonnet 落位生效（单作用域 Mythos 严守 12 槽硬上限，仅在满 12 槽时溢出为 Opus★8 候补，并进一步收紧 Mythos 判定标准，避免普通表白/夸奖占槽）",
