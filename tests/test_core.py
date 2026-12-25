@@ -4151,6 +4151,235 @@ class CoreTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_integration_usage_trace_and_metrics_visibility(self) -> None:
+        from dafeiyu_lite.backends.base import LLMBackend
+        from dafeiyu_lite.integrations.base import (
+            ActionResult,
+            ActionSpec,
+            BaseIntegration,
+            IntegrationContext,
+            PERMISSION_OWNER_WRITE,
+            PERMISSION_PUBLIC_QUERY,
+        )
+
+        tiny_png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+            "0000000d49444154789c63f8cfc0f01f00050001ff8999410d0000000049454e44ae426082"
+        )
+
+        class _MockTracePlugin(BaseIntegration):
+            service_id = "wiki_moegirl"
+            display_name = "萌娘百科 & 维基百科"
+            plugin_version = "1.0.1"
+            region = "cn"
+            auth_mode = "none"
+            category = "knowledge"
+            description = "测试插件"
+            is_personal_ambient = False
+
+            def default_config(self) -> dict:
+                return {"enabled": True, "allow_in_group": True}
+
+            def get_cached_ambient(self, config: dict) -> str | None:
+                return "晴 22°C 苏州" if config.get("emit_ambient") else None
+
+            async def enrich_message(self, user_text: str, ctx: IntegrationContext, config: dict, secrets: dict) -> str | None:
+                if "b23.tv" in user_text:
+                    return "已预解析视频：测试标题"
+                return None
+
+            def list_actions(self) -> tuple[ActionSpec, ...]:
+                return (
+                    ActionSpec(
+                        name="lookup_wiki",
+                        description="查词条",
+                        permission=PERMISSION_PUBLIC_QUERY,
+                        params_hint='{"query": "词条"}',
+                        needs_followup=True,
+                    ),
+                    ActionSpec(
+                        name="like_video",
+                        description="点赞",
+                        permission=PERMISSION_OWNER_WRITE,
+                        params_hint='{"bvid": "BV1"}',
+                        needs_followup=False,
+                    ),
+                )
+
+            async def execute_action(self, action, params, ctx, config, secrets, update_config):
+                if action == "lookup_wiki":
+                    return ActionResult(
+                        ok=True,
+                        summary=f"查到 {params.get('query', '')} 的百科摘要",
+                        needs_followup=True,
+                        media_bytes=tiny_png,
+                        media_mime="image/png",
+                        media_caption="词条配图",
+                    )
+                return ActionResult(ok=True, summary="已点赞")
+
+            async def test_connection(self, config: dict, secrets: dict) -> dict:
+                return {"ok": True, "detail": "mock ok"}
+
+        class _FakeTraceBackend(LLMBackend):
+            backend_name = "agy_acp"
+
+            def __init__(self, op_seq: list[dict | None]) -> None:
+                self.op_seq = list(op_seq)
+                self.quota_guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=10.0)
+                self.model_catalog = {"gemini-4-carbon-low": "Gemini 4 Carbon (Low)"}
+                self.snap = QuotaSnapshot(
+                    five_hour_remaining_pct=90.0,
+                    weekly_remaining_pct=90.0,
+                    checked_at=0.0,
+                    active_pool="gemini",
+                    pools=(QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),),
+                )
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def check_quota(self, *, force: bool = False) -> tuple[bool, QuotaSnapshot]:
+                return True, self.snap
+
+            async def reset_scope(self, scope_key: str) -> None:
+                return None
+
+            async def generate(self, req: ReplyRequest) -> ReplyResult:
+                op = self.op_seq.pop(0) if self.op_seq else None
+                return ReplyResult(
+                    reply="测试回复",
+                    sticker="",
+                    memory_op={"action": "none", "target_id": None, "content": ""},
+                    latency_ms=50.0,
+                    backend_name="agy_acp",
+                    model_name="gemini-4-carbon-low",
+                    raw_text="{}",
+                    integration_op=op,
+                )
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = AppConfig(
+                    agy_model="gemini-4-carbon-low",
+                    runtime_dir=root / "runtime",
+                    db_path=root / "runtime" / "trace.sqlite3",
+                    persona_path=root / "persona.md",
+                    persona_backup_dir=root / "runtime" / "backups",
+                    settings_path=root / "runtime" / "settings.json",
+                    stickers_dir=root / "stickers",
+                    agy_sandbox_dir=root / "runtime" / "agy",
+                    codex_sandbox_dir=root / "runtime" / "codex",
+                    post_review_mode="off",
+                    decision_enabled=False,
+                    web_search_enabled=False,
+                )
+                shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                hub = RuntimeHub(cfg, load_persisted=False)
+
+                # 1) 未启用任何插件时 trace 为空，status 返回 installed/enabled 计数
+                hub.backend = _FakeTraceBackend([None])
+                r0 = await hub.chat_turn(
+                    channel="sandbox",
+                    scope_key="private:u1",
+                    scope_type="private",
+                    scope_name="私聊",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="你好",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(r0["integrations_trace"], [])
+                snap0 = hub.get_status_snapshot()
+                self.assertEqual(snap0["integrations_installed"], 0)
+                self.assertEqual(snap0["integrations_enabled"], 0)
+                self.assertEqual(snap0["recent_metrics"][0]["integrations_trace"], [])
+
+                # 2) 注册并启用插件后验证 ambient 与 enriched 追踪及统计递增
+                svc = _MockTracePlugin()
+                hub.integrations.register(svc)
+                hub.integrations.update_service("wiki_moegirl", config_updates={"enabled": True, "emit_ambient": True})
+                ctx = IntegrationContext(scope_type="group", scope_key="group:g1", is_owner=False, sender_label="群友")
+                ctx_txt, guide_txt, tr = await hub.integrations.build_prompt_context_with_trace(
+                    ctx, "看这个 https://b23.tv/demo"
+                )
+                self.assertIn("晴 22°C 苏州", ctx_txt)
+                self.assertIn("已预解析视频", ctx_txt)
+                self.assertIn("优先返回可选字段调用对应插件", guide_txt)
+                kinds = [item["kind"] for item in tr]
+                self.assertEqual(kinds, ["ambient", "enriched"])
+                self.assertEqual(tr[0]["short_name"], "萌娘百科")
+                usage_mid = hub.integrations.get_service_summary("wiki_moegirl")["usage"]
+                self.assertEqual(usage_mid["ambient_hits"], 1)
+                self.assertEqual(usage_mid["enrich_hits"], 1)
+                self.assertEqual(usage_mid["total_active"], 1)
+
+                # 3) chat_turn 触发带配图的 lookup_wiki 动作
+                hub.integrations.update_service("wiki_moegirl", config_updates={"emit_ambient": False})
+                hub.backend = _FakeTraceBackend([
+                    {"service": "wiki_moegirl", "action": "lookup_wiki", "params": {"query": "Claude娘"}},
+                    None,
+                ])
+                r1 = await hub.chat_turn(
+                    channel="sandbox",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u2",
+                    sender_label="群友",
+                    is_owner=False,
+                    text="Claude娘是谁",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(len(r1["integrations_trace"]), 1)
+                t_act = r1["integrations_trace"][0]
+                self.assertEqual(t_act["kind"], "action")
+                self.assertEqual(t_act["short_name"], "萌娘百科")
+                self.assertEqual(t_act["label"], "查词条")
+                self.assertTrue(t_act["ok"])
+                self.assertTrue(t_act["has_media"])
+                self.assertIn("Claude娘", t_act["detail"])
+                snap1 = hub.get_status_snapshot()
+                self.assertEqual(snap1["integrations_installed"], 1)
+                self.assertEqual(snap1["integrations_enabled"], 1)
+                self.assertEqual(snap1["recent_metrics"][0]["integrations_trace"][0]["label"], "查词条")
+
+                # 4) 权限拒绝（群友调用 owner_only）也被准确记录为 ok=False
+                hub.backend = _FakeTraceBackend([
+                    {"service": "wiki_moegirl", "action": "like_video", "params": {"bvid": "BV1Test"}},
+                ])
+                r2 = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u2",
+                    sender_label="群友",
+                    is_owner=False,
+                    text="点赞这个视频",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                t_deny = r2["integrations_trace"][0]
+                self.assertEqual(t_deny["kind"], "action")
+                self.assertFalse(t_deny["ok"])
+                self.assertEqual(t_deny["error"], "owner_only")
+                self.assertEqual(t_deny["label"], "点赞")
+
+                usage_end = hub.integrations.get_service_summary("wiki_moegirl")["usage"]
+                self.assertEqual(usage_end["action_calls"], 2)
+                self.assertEqual(usage_end["total_active"], 3)
+                self.assertFalse(usage_end["last_used_ok"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

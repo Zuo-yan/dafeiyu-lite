@@ -632,7 +632,11 @@ async function refreshAll({ silent = false } = {}) {
     $('side-model-name').title = displayModel;
     $('nav-stk-cnt').textContent = `${s.stickers_enabled}/${s.stickers_total}`;
     if ($('nav-integrations-cnt') && typeof s.integrations_enabled === 'number') {
-      $('nav-integrations-cnt').textContent = String(s.integrations_enabled);
+      if (typeof s.integrations_installed === 'number') {
+        $('nav-integrations-cnt').textContent = s.integrations_installed ? `${s.integrations_enabled}/${s.integrations_installed}` : '0';
+      } else {
+        $('nav-integrations-cnt').textContent = String(s.integrations_enabled);
+      }
     }
 
     // KPI 卡片
@@ -916,16 +920,49 @@ function renderRoutingHealth(metrics) {
     const cls = !m.ok ? 'err' : isRouted ? 'routed' : 'ok';
     const stateText = !m.ok ? `异常（${m.note || '失败'}）` : isRouted ? `接管（${m.note}）` : '直出成功';
     const msText = Number(m.latency_ms) > 0 ? `${Math.round(Number(m.latency_ms))}ms` : '-';
-    const tip = `${m.ts || ''} · ${m.model || ''} · ${msText} · ${stateText}`;
+    const activePlugins = (Array.isArray(m.integrations_trace) ? m.integrations_trace : [])
+      .filter((t) => t && (t.kind === 'action' || t.kind === 'enriched'))
+      .map((t) => `${t.short_name || t.service}${t.label ? `·${t.label}` : ''}`);
+    const pluginTip = activePlugins.length ? ` · 插件：${activePlugins.join('、')}` : '';
+    const tip = `${m.ts || ''} · ${m.model || ''} · ${msText} · ${stateText}${pluginTip}`;
     parts.push(`<span class="hb-slot ${cls}" role="listitem" title="${esc(tip)}"></span>`);
   }
   stripEl.innerHTML = parts.join('');
 }
 
+function renderPluginTraceBadges(trace, { showUnused = true } = {}) {
+  const list = Array.isArray(trace) ? trace.filter(Boolean) : [];
+  if (!list.length) {
+    return showUnused
+      ? '<span class="muted" title="本轮仅由模型或原生联网完成，未触发拓展插件">未使用</span>'
+      : '';
+  }
+  const active = list.filter((t) => t.kind === 'action' || t.kind === 'enriched');
+  const ambient = list.filter((t) => t.kind === 'ambient');
+  const badges = [];
+  for (const t of active) {
+    const ok = t.ok !== false;
+    const cls = ok ? 'plugin-active' : 'danger';
+    const baseName = t.short_name || t.display_name || t.service || '插件';
+    const actLbl = t.label || (t.kind === 'enriched' ? '链接预解析' : '调用');
+    const mediaPart = t.has_media ? '+配图' : '';
+    const failPart = ok ? '' : '· 未执行';
+    const text = `${baseName} · ${actLbl}${mediaPart}${failPart}`;
+    const tipParts = [t.display_name || baseName, t.detail || '', t.error ? `原因: ${t.error}` : ''].filter(Boolean);
+    badges.push(`<span class="badge ${cls}" title="${esc(tipParts.join(' — '))}">${esc(text)}</span>`);
+  }
+  for (const t of ambient) {
+    const baseName = t.short_name || t.display_name || t.service || '环境';
+    const tipParts = [`静默环境背景注入（未主动调用动作）`, t.display_name || baseName, t.detail || ''].filter(Boolean);
+    badges.push(`<span class="badge plugin-ambient" title="${esc(tipParts.join(' · '))}">背景：${esc(baseName)}</span>`);
+  }
+  return badges.join('');
+}
+
 function renderMetrics(list) {
   const tbody = $('metrics-body');
   if (!list.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">暂无推理调用记录</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">暂无推理调用记录</td></tr>';
     return;
   }
   tbody.innerHTML = list.map((m) => {
@@ -961,6 +998,7 @@ function renderMetrics(list) {
     const pct = ms > 0 ? Math.max(8, Math.min(100, Math.round((ms / 30000) * 100))) : 8;
     const barCls = !m.ok ? 'fail' : ms > 15000 ? 'slow' : '';
     const mBrand = getModelBrand(m.model, m.backend);
+    const pluginsHtml = renderPluginTraceBadges(m.integrations_trace, { showUnused: true });
     return `
       <tr>
         <td class="tabular">${esc(m.ts)}</td>
@@ -974,6 +1012,7 @@ function renderMetrics(list) {
           </div>
         </td>
         <td>${m.sticker ? `<span class="badge gemini">${esc(m.sticker)}</span>` : '<span class="muted">-</span>'}</td>
+        <td><div class="metric-plugins-cell">${pluginsHtml}</div></td>
         <td>${statusHtml}</td>
       </tr>
     `;
@@ -2739,7 +2778,22 @@ async function sendSandbox() {
     const winNote = win ? (win.mode === 'delta' ? ` · 增量窗#${win.turns_in_window || 2}` : ' · 新窗首轮') : '';
     const intAct = res.integration_action;
     const intNote = intAct ? ` · 连接:${intAct.service}.${intAct.action}${intAct.ok ? '' : '(拦截)'}` : '';
-    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    const traceList = Array.isArray(res.integrations_trace) ? res.integrations_trace : [];
+    const hasActivePlugin = traceList.some((t) => t && (t.kind === 'action' || t.kind === 'enriched'));
+    const hasWebSearch = !!(res.web_search && res.web_search.ok);
+    const capParts = [];
+    const traceBadgesHtml = renderPluginTraceBadges(traceList, { showUnused: false });
+    if (traceBadgesHtml) capParts.push(traceBadgesHtml);
+    if (hasWebSearch) {
+      const qList = Array.isArray(res.web_search.queries) ? res.web_search.queries : [];
+      const qTip = qList.length ? `搜索词：${qList.join(' / ')}` : '本轮调用了模型内置只读 search_web';
+      capParts.push(`<span class="badge gemini" title="${esc(qTip)}">原生联网 · ${qList.length || 1}次</span>`);
+    }
+    if (!hasActivePlugin && !hasWebSearch) {
+      capParts.push('<span class="badge" title="本轮未调用拓展插件与原生联网">纯模型推理</span>');
+    }
+    const capStripHtml = `<div class="sb-cap-strip">${capParts.join('')}</div>`;
+    const metaHtml = `${capStripHtml}<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(revNote)}${esc(memNote)}</div>`;
     if (bubbles.length > 1) {
       thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
       bubbles.slice(1).forEach((textItem, idx) => {
@@ -3360,6 +3414,14 @@ function renderIntegrations(data) {
         const statusCls = it.last_error ? 'warn' : (it.enabled ? 'ok' : '');
         const statusTxt = it.last_error ? '异常' : (it.enabled ? '已启用' : '未启用');
         const summaryInfo = formatIntegrationSummary(it);
+        const usage = it.usage || {};
+        const totalActive = Number(usage.total_active) || 0;
+        const ambientHits = Number(usage.ambient_hits) || 0;
+        const usageBadgeHtml = totalActive > 0
+          ? `<span class="badge plugin-active tabular" title="主动调用 ${usage.action_calls || 0} 次 · 链接预解析 ${usage.enrich_hits || 0} 次">命中 ${totalActive} 次</span>`
+          : (ambientHits > 0
+            ? `<span class="badge plugin-ambient tabular" title="静默环境背景注入次数">背景 ${ambientHits} 次</span>`
+            : (it.enabled ? '<span class="badge" title="本次运行以来尚未在对话中触发">暂未触发</span>' : ''));
         const updateBtn = it.update_available
           ? `<button type="button" class="btn btn-secondary btn-sm" data-int-install="${sid}">更新</button>`
           : '';
@@ -3375,6 +3437,7 @@ function renderIntegrations(data) {
                 <div class="row" style="gap:6px; flex-wrap:wrap; margin-top:6px;">
                   <span class="badge gemini">${regionTag}</span>
                   <span class="badge">${esc(authTag)}</span>
+                  ${usageBadgeHtml}
                 </div>
               </div>
               <label class="toggle-switch" title="快捷启用或停用 ${esc(it.display_name)}">
@@ -3421,6 +3484,22 @@ function renderIntegrations(data) {
   }
 }
 
+function formatIntegrationUsageText(usage) {
+  const u = usage || {};
+  const act = Number(u.action_calls) || 0;
+  const enr = Number(u.enrich_hits) || 0;
+  const amb = Number(u.ambient_hits) || 0;
+  let line = `运行期统计：主动调用 ${act} 次 · 链接预解析 ${enr} 次 · 背景注入 ${amb} 次`;
+  if (u.last_used_at) {
+    const dt = new Date(Number(u.last_used_at) * 1000);
+    const tStr = Number.isNaN(dt.getTime()) ? '' : dt.toLocaleTimeString('zh-CN', { hour12: false });
+    const lbl = u.last_used_label || u.last_used_kind || '调用';
+    const stTag = u.last_used_ok === false ? '（未执行）' : '';
+    if (tStr) line += ` · 最近：${tStr} · ${lbl}${stTag}`;
+  }
+  return line;
+}
+
 function updateIntegrationDrawerMeta(it) {
   const verEl = $('int-drawer-ver');
   const stEl = $('int-drawer-status');
@@ -3433,6 +3512,10 @@ function updateIntegrationDrawerMeta(it) {
   const cacheEl = $('int-drawer-cache-preview');
   if (cacheEl) {
     cacheEl.textContent = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '保存并启用后将自动刷新缓存（也可点左下角「测试连通」立即查看）');
+  }
+  const usageEl = $('int-drawer-usage');
+  if (usageEl) {
+    usageEl.textContent = formatIntegrationUsageText(it.usage);
   }
 }
 
@@ -3514,6 +3597,7 @@ function renderIntegrationDrawer(it) {
 
     <div class="int-drawer-section">
       <h4 class="int-drawer-section-title">实时状态与开放能力</h4>
+      <div id="int-drawer-usage" class="int-usage-box tabular">${esc(formatIntegrationUsageText(it.usage))}</div>
       <div id="int-drawer-cache-preview" class="int-cache-preview">${esc(cacheLine)}</div>
       ${actsHtml ? `<div class="row" style="gap:6px; flex-wrap:wrap;">${actsHtml}</div>` : ''}
       <div id="int-test-result-${sid}" class="cred-test-result" hidden></div>
