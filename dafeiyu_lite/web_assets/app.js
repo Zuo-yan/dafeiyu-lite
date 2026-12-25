@@ -4528,6 +4528,7 @@ async function geocodeOwnerAddress() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         address: addr,
+        region_value: $('cog-region-value')?.value.trim() || '',
         provider: $('cog-map-provider')?.value || 'auto',
         sync_weather: !!$('cog-sync-weather')?.checked,
       }),

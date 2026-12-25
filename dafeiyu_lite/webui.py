@@ -1065,12 +1065,14 @@ class WebUIServer:
         address = str((body or {}).get("address") or "").strip()
         city_hint = str((body or {}).get("city_hint") or "").strip()
         provider = str((body or {}).get("provider") or "").strip()
+        region_value = str((body or {}).get("region_value") or "").strip()
         sync_weather = bool((body or {}).get("sync_weather", True))
         try:
             res = await self.hub.geocode_owner_address(
                 address,
                 city_hint=city_hint,
                 provider=provider,
+                region_value=region_value,
                 sync_weather=sync_weather,
             )
             return web.json_response(res)

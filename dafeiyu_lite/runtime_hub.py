@@ -1083,19 +1083,60 @@ class RuntimeHub:
         *,
         city_hint: str = "",
         provider: str = "",
+        region_value: str = "",
         sync_weather: bool = True,
     ) -> dict:
         prof = self.cognition.get_profile()
         pref = provider or str(prof["maps"].get("provider") or "auto")
-        region_val = str(prof["owner"].get("region_value") or "")
-        is_cn = (not region_val) or region_val.upper().startswith("CN") or any("\u4e00" <= ch <= "\u9fff" for ch in address)
+        effective_region = str(region_value or "").strip() or str(prof["owner"].get("region_value") or "").strip()
+        if effective_region == "__sync_spacetime__":
+            effective_region = ""
+
+        # 从四级级联地区值提取国家代码与区域前缀，避免用户只填镇/小区简称时跨国撞名
+        country_code = ""
+        region_prefix = ""
+        last_region_tok = ""
+        parts = [p.strip() for p in effective_region.split("|") if p.strip()] if "|" in effective_region else []
+        if parts:
+            head = parts[0].upper()
+            if len(head) == 2 and head.isascii() and head.isalpha():
+                country_code = head
+            if country_code == "CN":
+                clean_parts = [p for p in parts[1:] if p not in ("市辖区", "县")]
+                region_prefix = "".join(clean_parts)
+                last_region_tok = clean_parts[-1] if clean_parts else ""
+            else:
+                clean_parts = parts[1:]
+                region_prefix = " ".join(clean_parts)
+                last_region_tok = clean_parts[-1] if clean_parts else ""
+
+        clean_addr = str(address or "").strip()
+        query_addr = clean_addr
+        if region_prefix and clean_addr:
+            bare_last = last_region_tok[:-1] if len(last_region_tok) >= 3 and last_region_tok[-1] in "省市区县镇" else last_region_tok
+            already_has_region = (
+                clean_addr.startswith(region_prefix)
+                or (bool(bare_last) and len(bare_last) >= 2 and bare_last in clean_addr)
+            )
+            if not already_has_region:
+                query_addr = f"{region_prefix}{clean_addr}" if country_code == "CN" else f"{region_prefix} {clean_addr}"
+
+        is_cn = (country_code == "CN") or (
+            not country_code and (not effective_region) and any("\u4e00" <= ch <= "\u9fff" for ch in clean_addr)
+        )
+        effective_city_hint = city_hint or (last_region_tok if country_code == "CN" else "") or self.cognition.get_public_user_location()
         geo = await self.cognition.maps.geocode(
-            address,
-            city_hint=city_hint or self.cognition.get_public_user_location(),
+            query_addr,
+            city_hint=effective_city_hint,
             preferred_provider=pref,
             is_cn_hint=is_cn,
+            country_code=country_code,
         )
-        self.cognition.apply_geocoded_owner_location(geo, detail_address=address)
+        self.cognition.apply_geocoded_owner_location(
+            geo,
+            detail_address=clean_addr,
+            region_value=effective_region,
+        )
         pub_loc = self.cognition.get_public_user_location()
         if pub_loc:
             self.config.user_location_label = pub_loc[:80]

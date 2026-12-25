@@ -341,6 +341,7 @@ class MapServiceClient:
         city_hint: str = "",
         preferred_provider: str = "auto",
         is_cn_hint: bool = True,
+        country_code: str = "",
     ) -> dict[str, Any]:
         clean_addr = str(address or "").strip()
         if not clean_addr:
@@ -350,7 +351,7 @@ class MapServiceClient:
             raise RuntimeError("尚未配置高德地图或 Google Maps API Key")
         if provider == "amap":
             return await self._geocode_amap(clean_addr, city_hint=city_hint)
-        return await self._geocode_google(clean_addr)
+        return await self._geocode_google(clean_addr, country_code=country_code)
 
     async def _geocode_amap(self, address: str, *, city_hint: str = "") -> dict[str, Any]:
         key = self.secret_store.get_key("amap")
@@ -394,11 +395,15 @@ class MapServiceClient:
             "gcj_lon": round(gcj_lon, 6),
         }
 
-    async def _geocode_google(self, address: str) -> dict[str, Any]:
+    async def _geocode_google(self, address: str, *, country_code: str = "") -> dict[str, Any]:
         key = self.secret_store.get_key("google")
         if not key:
             raise RuntimeError("尚未配置 Google Maps API Key")
-        params = {"address": address, "language": "zh-CN", "key": key}
+        params: dict[str, str] = {"address": address, "language": "zh-CN", "key": key}
+        cc = str(country_code or "").strip().upper()
+        if len(cc) == 2 and cc.isascii() and cc.isalpha():
+            params["region"] = cc.lower()
+            params["components"] = f"country:{cc}"
         timeout = aiohttp.ClientTimeout(total=8.0)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(f"{self.google_base_url}/maps/api/geocode/json", params=params) as resp:
@@ -936,8 +941,16 @@ class OwnerCognitionManager:
         self._save()
         return self.get_profile()
 
-    def apply_geocoded_owner_location(self, geo: dict[str, Any], *, detail_address: str = "") -> dict[str, Any]:
+    def apply_geocoded_owner_location(
+        self,
+        geo: dict[str, Any],
+        *,
+        detail_address: str = "",
+        region_value: str = "",
+    ) -> dict[str, Any]:
         owner = self._profile["owner"]
+        if region_value and region_value.strip():
+            owner["region_value"] = region_value.strip()[:120]
         if detail_address:
             owner["detail_address"] = detail_address.strip()[:160]
         owner["formatted_address"] = str(geo.get("formatted_address") or "").strip()[:200]

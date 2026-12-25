@@ -4440,7 +4440,10 @@ class CoreTests(unittest.TestCase):
                 }
             )
 
+        google_geo_calls: list[dict[str, str]] = []
+
         async def _google_geo(request: web.Request) -> web.Response:
+            google_geo_calls.append(dict(request.query))
             return web.json_response(
                 {
                     "status": "OK",
@@ -4627,10 +4630,37 @@ class CoreTests(unittest.TestCase):
                         self.assertNotIn("808室", hub.config.user_location_label)
                         self.assertEqual(hub.integrations.get_config("weather")["city"], "__sync_spacetime__")
 
+                        # 验证简短镇名 + 四级地区值走 Google 渠道时自动拼接省市区前缀与国家硬限定（防止跨国漂移）
+                        google_geo_calls.clear()
+                        r_geo_short = await client.post(
+                            "/api/cognition/geocode",
+                            json={
+                                "address": "南渡",
+                                "region_value": "CN|江苏省|常州市|溧阳市",
+                                "provider": "google",
+                                "sync_weather": True,
+                            },
+                        )
+                        self.assertEqual(r_geo_short.status, 200)
+                        d_geo_short = await r_geo_short.json()
+                        self.assertTrue(d_geo_short["ok"])
+                        self.assertEqual(len(google_geo_calls), 1)
+                        self.assertEqual(google_geo_calls[0].get("address"), "江苏省常州市溧阳市南渡")
+                        self.assertEqual(google_geo_calls[0].get("components"), "country:CN")
+                        self.assertEqual(google_geo_calls[0].get("region"), "cn")
+                        self.assertEqual(
+                            d_geo_short["snapshot"]["profile"]["owner"]["region_value"],
+                            "CN|江苏省|常州市|溧阳市",
+                        )
+
                         # 一键地理编码解析精确坐标（自动转为 WGS84 同步给天气）
                         r_geo = await client.post(
                             "/api/cognition/geocode",
-                            json={"address": "江苏省常州市天宁区和平北路秘密小区88栋808室", "sync_weather": True},
+                            json={
+                                "address": "江苏省常州市天宁区和平北路秘密小区88栋808室",
+                                "region_value": "CN|江苏省|常州市|天宁区",
+                                "sync_weather": True,
+                            },
                         )
                         self.assertEqual(r_geo.status, 200)
                         d_geo = await r_geo.json()
