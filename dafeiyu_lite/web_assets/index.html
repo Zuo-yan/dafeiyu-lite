@@ -1337,6 +1337,29 @@
   </div>
 </aside>
 
+<!-- 拓展功能详细设置抽屉 -->
+<aside id="integration-drawer" class="drawer drawer-wide" role="dialog" aria-modal="true" aria-labelledby="int-drawer-title" inert aria-hidden="true">
+  <div class="drawer-head">
+    <div class="row" style="gap:8px; flex-wrap:wrap; min-width:0;">
+      <h3 id="int-drawer-title">拓展详细设置</h3>
+      <span id="int-drawer-ver" class="badge tabular"></span>
+      <span id="int-drawer-status" class="badge"></span>
+    </div>
+    <button id="btn-close-int-drawer" class="btn btn-ghost btn-sm" type="button" aria-label="关闭">关闭</button>
+  </div>
+  <div id="int-drawer-body" class="drawer-body"></div>
+  <div class="drawer-foot">
+    <div class="row" style="gap:8px;">
+      <button id="btn-int-drawer-test" class="btn btn-secondary btn-sm" type="button">测试连通</button>
+      <button id="btn-int-drawer-uninstall" class="btn btn-danger btn-sm" type="button">卸载</button>
+    </div>
+    <div class="row" style="margin-left:auto; gap:8px;">
+      <button id="btn-int-drawer-cancel" class="btn btn-secondary" type="button">关闭</button>
+      <button id="btn-int-drawer-save" class="btn btn-primary" type="button">保存配置</button>
+    </div>
+  </div>
+</aside>
+
 <!-- 优雅确认弹窗（替代原生 confirm） -->
 <div id="confirm-modal" inert aria-labelledby="confirm-title" aria-describedby="confirm-desc" class="modal-wrap" role="dialog" aria-modal="true" aria-hidden="true">
   <div class="modal-box">

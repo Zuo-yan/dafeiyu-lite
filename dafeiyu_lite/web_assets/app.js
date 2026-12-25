@@ -51,6 +51,8 @@ const state = {
   intHostLocation: '',
   intRegionDefs: {},
   cascaderCache: {},
+  intItems: [],
+  activeIntDrawerId: null,
   qrPollTimers: {},
 };
 
@@ -3037,22 +3039,39 @@ function bindEvents() {
   });
   $('int-np-allow-group')?.addEventListener('change', (e) => saveNowPlayingPrivacy(e.target.checked));
   $('integrations-list')?.addEventListener('click', (e) => {
-    const saveBtn = e.target.closest('[data-int-save]');
-    if (saveBtn) { saveIntegrationCard(saveBtn.dataset.intSave); return; }
-    const testBtn = e.target.closest('[data-int-test]');
-    if (testBtn) { testIntegrationCard(testBtn.dataset.intTest); return; }
-    const clearBtn = e.target.closest('[data-int-clear]');
-    if (clearBtn) { clearIntegrationSecrets(clearBtn.dataset.intClear); return; }
+    const openBtn = e.target.closest('[data-int-open]');
+    if (openBtn) { openIntegrationDrawer(openBtn.dataset.intOpen); return; }
     const updBtn = e.target.closest('[data-int-install]');
     if (updBtn) { installCatalogPlugin(updBtn.dataset.intInstall); return; }
-    const qrStartBtn = e.target.closest('[data-int-qr-start]');
-    if (qrStartBtn) { startIntegrationQrLogin(qrStartBtn.dataset.intQrStart); return; }
-    const qrCancelBtn = e.target.closest('[data-int-qr-cancel]');
-    if (qrCancelBtn) { stopIntegrationQrPoll(qrCancelBtn.dataset.intQrCancel, true); return; }
     const rmBtn = e.target.closest('[data-int-uninstall]');
     if (rmBtn) { uninstallIntegrationPlugin(rmBtn.dataset.intUninstall); }
   });
   $('integrations-list')?.addEventListener('change', (e) => {
+    const toggle = e.target.closest('input[data-int-quick-toggle]');
+    if (toggle) {
+      quickToggleIntegration(toggle.dataset.intQuickToggle, toggle.checked);
+    }
+  });
+  $('btn-close-int-drawer')?.addEventListener('click', closeIntegrationDrawer);
+  $('btn-int-drawer-cancel')?.addEventListener('click', closeIntegrationDrawer);
+  $('btn-int-drawer-save')?.addEventListener('click', () => {
+    if (state.activeIntDrawerId) saveIntegrationCard(state.activeIntDrawerId);
+  });
+  $('btn-int-drawer-test')?.addEventListener('click', () => {
+    if (state.activeIntDrawerId) testIntegrationCard(state.activeIntDrawerId);
+  });
+  $('btn-int-drawer-uninstall')?.addEventListener('click', () => {
+    if (state.activeIntDrawerId) uninstallIntegrationPlugin(state.activeIntDrawerId);
+  });
+  $('int-drawer-body')?.addEventListener('click', (e) => {
+    const clearBtn = e.target.closest('[data-int-clear]');
+    if (clearBtn) { clearIntegrationSecrets(clearBtn.dataset.intClear); return; }
+    const qrStartBtn = e.target.closest('[data-int-qr-start]');
+    if (qrStartBtn) { startIntegrationQrLogin(qrStartBtn.dataset.intQrStart); return; }
+    const qrCancelBtn = e.target.closest('[data-int-qr-cancel]');
+    if (qrCancelBtn) { stopIntegrationQrPoll(qrCancelBtn.dataset.intQrCancel, true); }
+  });
+  $('int-drawer-body')?.addEventListener('change', (e) => {
     const wcSel = e.target.closest('select[data-wc-level]');
     if (wcSel) {
       const wrap = wcSel.closest('.world-cascader');
@@ -3126,6 +3145,7 @@ function bindEvents() {
   // 遮罩与全局快捷键
   $('backdrop').addEventListener('click', () => {
     if ($('confirm-modal').classList.contains('open')) closeConfirm(false);
+    else if ($('integration-drawer')?.classList.contains('open')) closeIntegrationDrawer();
     else if ($('sticker-drawer').classList.contains('open')) closeStickerDrawer();
     else setMobileSidebar(false);
   });
@@ -3134,7 +3154,7 @@ function bindEvents() {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Tab') {
-      const layer = [$('confirm-modal'), $('sticker-drawer'), $('sidebar')].find((el) => el.classList.contains('open'));
+      const layer = [$('confirm-modal'), $('integration-drawer'), $('sticker-drawer'), $('sidebar')].find((el) => el?.classList.contains('open'));
       if (layer) {
         const controls = [...layer.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')].filter((el) => el.getClientRects().length);
         const first = controls[0], last = controls[controls.length - 1];
@@ -3146,6 +3166,7 @@ function bindEvents() {
       if ($('media-lightbox')?.classList.contains('open')) closeMediaLightbox();
       else if ($('confirm-modal').classList.contains('open')) closeConfirm(false);
       else if ($('history-modal')?.classList.contains('open')) closeHistoryModal();
+      else if ($('integration-drawer')?.classList.contains('open')) closeIntegrationDrawer();
       else if ($('sticker-drawer').classList.contains('open')) closeStickerDrawer();
       else setMobileSidebar(false);
     }
@@ -3294,8 +3315,29 @@ function renderConfigField(sid, f, currentVal, hostLocation) {
   `;
 }
 
+function formatIntegrationSummary(it) {
+  if (it.last_error) return { text: `异常：${it.last_error}`, cls: 'is-error' };
+  if (it.cached_ambient) return { text: it.cached_ambient, cls: 'is-live' };
+  if (it.service_id === 'weather' && it.config?.city) {
+    const raw = String(it.config.city).trim();
+    if (raw === '__sync_spacetime__') {
+      return { text: '当前关注：自动跟随「时空自知」主人地点', cls: 'is-live' };
+    }
+    return { text: `当前关注：${raw.replace(/^CN\|/, '').replace(/\|/g, '·')}`, cls: '' };
+  }
+  if (it.auth_mode === 'qr_cookie') {
+    const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
+    return {
+      text: hasSecrets ? '已绑定账号凭据 · 点「详细设置」管理或测试' : '免登录基础能力可用 · 点「详细设置」扫码绑定账号',
+      cls: '',
+    };
+  }
+  return { text: it.description || '', cls: '' };
+}
+
 function renderIntegrations(data) {
   const items = Array.isArray(data?.items) ? data.items : [];
+  state.intItems = items;
   const installedCount = data?.installed_count ?? items.length;
   const enabledCount = data?.enabled_count ?? 0;
   state.intHostLocation = String(data?.host_user_location || '');
@@ -3317,74 +3359,48 @@ function renderIntegrations(data) {
         const authTag = INT_AUTH_LABEL[it.auth_mode] || it.auth_mode || '标准';
         const statusCls = it.last_error ? 'warn' : (it.enabled ? 'ok' : '');
         const statusTxt = it.last_error ? '异常' : (it.enabled ? '已启用' : '未启用');
-        const cfgInputs = (it.config_schema || []).map((f) =>
-          renderConfigField(sid, f, it.config?.[f.key], state.intHostLocation)
-        ).join('');
-        const secInputs = (it.secret_fields || []).map((f) => {
-          const masked = it.secrets_masked?.[f.key] || '';
-          return `
-            <div>
-              <label class="field-label" for="int-sec-${sid}-${esc(f.key)}">${esc(f.label)}${masked ? `（已保存：${esc(masked)}）` : ''}</label>
-              <input id="int-sec-${sid}-${esc(f.key)}" class="input tabular" type="password" autocomplete="off" spellcheck="false" data-int-sec-key="${esc(f.key)}" placeholder="${esc(f.placeholder || '留空保存不覆盖已有密钥')}" />
-            </div>
-          `;
-        }).join('');
-        const actsHtml = (it.actions || []).map((a) => {
-          const pLabel = a.permission === 'owner_write' ? '主人写' : (a.permission === 'personal_read' ? '个人读' : '公共查');
-          const pCls = a.permission === 'owner_write' ? 'warn' : (a.permission === 'personal_read' ? 'gemini' : 'ok');
-          return `<span class="badge ${pCls}" title="${esc(a.description)}">${esc(a.name)} · ${pLabel}</span>`;
-        }).join('');
-        const cacheLine = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '启用并保存后将自动后台刷新缓存（可点击下方「测试连通」立即查看）');
-        const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
+        const summaryInfo = formatIntegrationSummary(it);
         const updateBtn = it.update_available
-          ? `<button type="button" class="btn btn-secondary btn-sm" data-int-install="${sid}">更新到 v${esc(it.latest_version)}</button>`
-          : '';
-        const qrBtn = it.auth_mode === 'qr_cookie'
-          ? `<button type="button" class="btn btn-secondary btn-sm" data-int-qr-start="${sid}">扫码登录</button>`
+          ? `<button type="button" class="btn btn-secondary btn-sm" data-int-install="${sid}">更新</button>`
           : '';
         return `
           <article class="integration-card" data-int-card="${sid}">
             <div class="integration-card-head">
-              <div>
+              <div style="min-width:0;">
                 <div class="row" style="gap:6px; flex-wrap:wrap;">
                   <strong>${esc(it.display_name)}</strong>
                   <span class="badge tabular">v${ver}</span>
                   <span class="badge ${statusCls}">${statusTxt}</span>
+                </div>
+                <div class="row" style="gap:6px; flex-wrap:wrap; margin-top:6px;">
                   <span class="badge gemini">${regionTag}</span>
                   <span class="badge">${esc(authTag)}</span>
                 </div>
-                <div class="integration-desc">${esc(it.description)}</div>
               </div>
-              <label class="toggle-switch" title="启用或停用 ${esc(it.display_name)}">
-                <input id="int-enabled-${sid}" type="checkbox" ${it.enabled ? 'checked' : ''} />
+              <label class="toggle-switch" title="快捷启用或停用 ${esc(it.display_name)}">
+                <input type="checkbox" aria-label="快捷启用 ${esc(it.display_name)}" data-int-quick-toggle="${sid}" ${it.enabled ? 'checked' : ''} />
                 <span class="toggle-slider"></span>
               </label>
             </div>
-            <div class="integration-form-body">
-              ${cfgInputs}
-              ${secInputs}
-              ${it.is_personal_ambient ? `
-                <label class="mem-pin-check" style="align-self:flex-start;">
-                  <input id="int-group-${sid}" type="checkbox" ${it.allow_in_group ? 'checked' : ''} />
-                  <span>允许群聊感知状态（关闭时仅主人私聊可见）</span>
-                </label>
-              ` : ''}
-            </div>
-            <div class="int-cache-preview">${esc(cacheLine)}</div>
-            ${actsHtml ? `<div class="row" style="gap:6px; flex-wrap:wrap;">${actsHtml}</div>` : ''}
-            <div class="cred-actions-row">
-              <button type="button" class="btn btn-primary btn-sm" data-int-save="${sid}">保存配置</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-int-test="${sid}">测试连通</button>
-              ${qrBtn}
+            <div class="int-summary-line ${summaryInfo.cls}">${esc(summaryInfo.text)}</div>
+            <div class="int-card-foot">
+              <button type="button" class="btn btn-primary btn-sm" data-int-open="${sid}">详细设置</button>
               ${updateBtn}
-              ${(it.secret_fields || []).length && hasSecrets ? `<button type="button" class="btn btn-danger btn-sm" data-int-clear="${sid}">清除凭据</button>` : ''}
-              <button type="button" class="btn btn-danger btn-sm" data-int-uninstall="${sid}" style="margin-left:auto;">卸载插件</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-int-uninstall="${sid}" style="margin-left:auto;">卸载</button>
             </div>
-            ${it.auth_mode === 'qr_cookie' ? `<div id="int-qr-box-${sid}" class="int-qr-box" hidden></div>` : ''}
-            <div id="int-test-result-${sid}" class="cred-test-result" hidden></div>
           </article>
         `;
       }).join('');
+    }
+  }
+
+  // 若详细设置抽屉正打开，同步更新头部徽章与实时缓存预览（不覆盖未保存输入）
+  if (state.activeIntDrawerId) {
+    const activeItem = items.find((x) => x.service_id === state.activeIntDrawerId);
+    if (!activeItem) {
+      closeIntegrationDrawer();
+    } else {
+      updateIntegrationDrawerMeta(activeItem);
     }
   }
 
@@ -3403,7 +3419,156 @@ function renderIntegrations(data) {
       $('int-np-status').textContent = '当前暂无实时播放上报（后续接入网易云/Spotify/本机小助手后自动实时展示）';
     }
   }
+}
+
+function updateIntegrationDrawerMeta(it) {
+  const verEl = $('int-drawer-ver');
+  const stEl = $('int-drawer-status');
+  if ($('int-drawer-title')) $('int-drawer-title').textContent = it.display_name || it.service_id;
+  if (verEl) verEl.textContent = `v${it.plugin_version || '1.0.0'}`;
+  if (stEl) {
+    stEl.textContent = it.last_error ? '异常' : (it.enabled ? '已启用' : '未启用');
+    stEl.className = `badge ${it.last_error ? 'warn' : (it.enabled ? 'ok' : '')}`;
+  }
+  const cacheEl = $('int-drawer-cache-preview');
+  if (cacheEl) {
+    cacheEl.textContent = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '保存并启用后将自动刷新缓存（也可点左下角「测试连通」立即查看）');
+  }
+}
+
+function renderIntegrationDrawer(it) {
+  const body = $('int-drawer-body');
+  if (!body || !it) return;
+  const sid = esc(it.service_id);
+  updateIntegrationDrawerMeta(it);
+
+  const cfgInputs = (it.config_schema || []).map((f) =>
+    renderConfigField(sid, f, it.config?.[f.key], state.intHostLocation)
+  ).join('');
+  const secInputs = (it.secret_fields || []).map((f) => {
+    const masked = it.secrets_masked?.[f.key] || '';
+    return `
+      <div>
+        <label class="field-label" for="int-sec-${sid}-${esc(f.key)}">${esc(f.label)}${masked ? `（已保存：${esc(masked)}）` : ''}</label>
+        <input id="int-sec-${sid}-${esc(f.key)}" class="input tabular" type="password" autocomplete="off" spellcheck="false" data-int-sec-key="${esc(f.key)}" placeholder="${esc(f.placeholder || '留空保存不覆盖已有密钥')}" />
+      </div>
+    `;
+  }).join('');
+  const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
+  const actsHtml = (it.actions || []).map((a) => {
+    const pLabel = a.permission === 'owner_write' ? '主人写' : (a.permission === 'personal_read' ? '个人读' : '公共查');
+    const pCls = a.permission === 'owner_write' ? 'warn' : (a.permission === 'personal_read' ? 'gemini' : 'ok');
+    return `<span class="badge ${pCls}" title="${esc(a.description)}">${esc(a.name)} · ${pLabel}</span>`;
+  }).join('');
+  const cacheLine = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '保存并启用后将自动刷新缓存（也可点左下角「测试连通」立即查看）');
+  const showAuthSection = it.auth_mode === 'qr_cookie' || (it.secret_fields || []).length > 0;
+
+  body.innerHTML = `
+    <div class="int-drawer-section">
+      <div class="row-between" style="gap:10px;">
+        <h4 class="int-drawer-section-title">基础状态与隐私</h4>
+        <label class="toggle-switch" title="启用或停用 ${esc(it.display_name)}">
+          <input id="int-enabled-${sid}" type="checkbox" ${it.enabled ? 'checked' : ''} />
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+      <div class="integration-desc" style="margin-top:0;">${esc(it.description)}</div>
+      ${it.is_personal_ambient ? `
+        <label class="mem-pin-check" style="align-self:flex-start;">
+          <input id="int-group-${sid}" type="checkbox" ${it.allow_in_group ? 'checked' : ''} />
+          <span>允许群聊感知状态（关闭时仅主人私聊可见）</span>
+        </label>
+      ` : ''}
+    </div>
+
+    ${cfgInputs ? `
+      <div class="int-drawer-section">
+        <h4 class="int-drawer-section-title">参数配置</h4>
+        <div class="integration-form-body">${cfgInputs}</div>
+      </div>
+    ` : ''}
+
+    ${showAuthSection ? `
+      <div class="int-drawer-section">
+        <div class="row-between" style="gap:8px; flex-wrap:wrap;">
+          <h4 class="int-drawer-section-title">账号授权与凭据</h4>
+          <div class="row" style="gap:6px;">
+            ${it.auth_mode === 'qr_cookie' ? `<button type="button" class="btn btn-secondary btn-sm" data-int-qr-start="${sid}">扫码登录</button>` : ''}
+            ${hasSecrets ? `<button type="button" class="btn btn-danger btn-sm" data-int-clear="${sid}">清除凭据</button>` : ''}
+          </div>
+        </div>
+        ${it.auth_mode === 'qr_cookie' ? `<div id="int-qr-box-${sid}" class="int-qr-box" hidden></div>` : ''}
+        ${secInputs ? `
+          <details class="advanced-fold">
+            <summary class="advanced-fold-summary">
+              <span>手动录入凭据 / 查看脱敏状态</span>
+              <span class="badge ${hasSecrets ? 'ok' : ''}">${hasSecrets ? '已保存' : '未录入'}</span>
+            </summary>
+            <div class="advanced-fold-body" style="display:flex; flex-direction:column; gap:10px;">
+              ${secInputs}
+            </div>
+          </details>
+        ` : ''}
+      </div>
+    ` : ''}
+
+    <div class="int-drawer-section">
+      <h4 class="int-drawer-section-title">实时状态与开放能力</h4>
+      <div id="int-drawer-cache-preview" class="int-cache-preview">${esc(cacheLine)}</div>
+      ${actsHtml ? `<div class="row" style="gap:6px; flex-wrap:wrap;">${actsHtml}</div>` : ''}
+      <div id="int-test-result-${sid}" class="cred-test-result" hidden></div>
+    </div>
+  `;
   hydrateWorldCascaders();
+}
+
+function openIntegrationDrawer(serviceId) {
+  const it = (state.intItems || []).find((x) => x.service_id === serviceId);
+  if (!it) return;
+  stopAllQrPolls();
+  state.activeIntDrawerId = serviceId;
+  renderIntegrationDrawer(it);
+  const drawer = $('integration-drawer');
+  if (drawer) {
+    drawer.inert = false;
+    drawer.setAttribute('aria-hidden', 'false');
+    drawer.classList.add('open');
+  }
+  $('backdrop')?.classList.add('open');
+  setTimeout(() => $('btn-close-int-drawer')?.focus(), 50);
+}
+
+function closeIntegrationDrawer() {
+  stopAllQrPolls();
+  state.activeIntDrawerId = null;
+  const drawer = $('integration-drawer');
+  if (drawer) {
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+    drawer.inert = true;
+  }
+  if (
+    !$('sticker-drawer')?.classList.contains('open')
+    && !$('confirm-modal')?.classList.contains('open')
+    && !$('sidebar')?.classList.contains('open')
+  ) {
+    $('backdrop')?.classList.remove('open');
+  }
+}
+
+async function quickToggleIntegration(serviceId, enabled) {
+  try {
+    const res = await api(`/api/integrations/${encodeURIComponent(serviceId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: { enabled: !!enabled } }),
+    });
+    if (res.summary) renderIntegrations(res.summary);
+    showToast(`${enabled ? '已启用' : '已停用'}「${res.item?.display_name || serviceId}」`, 'ok');
+  } catch (e) {
+    showToast(`切换失败：${e.message}`, 'err');
+    await loadIntegrations();
+  }
 }
 
 function parseWcValue(raw, data) {
@@ -3756,18 +3921,20 @@ async function installPluginFromUrl() {
 }
 
 async function saveIntegrationCard(serviceId) {
-  const card = document.querySelector(`[data-int-card="${serviceId}"]`);
-  if (!card) return;
+  const scopeEl = state.activeIntDrawerId === serviceId
+    ? $('int-drawer-body')
+    : document.querySelector(`[data-int-card="${serviceId}"]`);
+  if (!scopeEl) return;
   const cfg = {
     enabled: !!$(`int-enabled-${serviceId}`)?.checked,
   };
   const grpEl = $(`int-group-${serviceId}`);
   if (grpEl) cfg.allow_in_group = !!grpEl.checked;
-  card.querySelectorAll('[data-int-cfg-key]').forEach((inp) => {
+  scopeEl.querySelectorAll('[data-int-cfg-key]').forEach((inp) => {
     cfg[inp.dataset.intCfgKey] = inp.value.trim();
   });
   const secrets = {};
-  card.querySelectorAll('[data-int-sec-key]').forEach((inp) => {
+  scopeEl.querySelectorAll('[data-int-sec-key]').forEach((inp) => {
     const val = inp.value.trim();
     if (val) secrets[inp.dataset.intSecKey] = val;
   });
@@ -3780,6 +3947,9 @@ async function saveIntegrationCard(serviceId) {
       body: JSON.stringify(payload),
     });
     if (res.summary) renderIntegrations(res.summary);
+    if (state.activeIntDrawerId === serviceId && res.item) {
+      renderIntegrationDrawer(res.item);
+    }
     showToast(`已保存「${res.item?.display_name || serviceId}」配置`, 'ok');
   } catch (e) {
     showToast(`保存失败：${e.message}`, 'err');
@@ -3896,6 +4066,9 @@ async function clearIntegrationSecrets(serviceId) {
   try {
     const res = await api(`/api/integrations/${encodeURIComponent(serviceId)}/secrets`, { method: 'DELETE' });
     if (res.summary) renderIntegrations(res.summary);
+    if (state.activeIntDrawerId === serviceId && res.item) {
+      renderIntegrationDrawer(res.item);
+    }
     showToast('已清除该连接的凭据', 'ok');
   } catch (e) {
     showToast(`清除失败：${e.message}`, 'err');
