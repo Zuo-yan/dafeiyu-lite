@@ -1,10 +1,20 @@
 {
-  "current_version": "0.19.2",
+  "current_version": "0.19.3",
   "releases": [
+    {
+      "version": "0.19.3",
+      "date": "2026-12-25",
+      "tag": "最新",
+      "title": "新安装的拓展功能默认自动启用（原地升级保留原开关状态）",
+      "highlights": [
+        "从拓展目录安装、上传 .zip 或通过 HTTPS URL 导入全新拓展功能时，自动将 enabled 设为 true 并立即生效，无需额外再点一次启用开关",
+        "对已安装过的拓展执行原地升级或重装时，完整保留用户原有的启停状态，同步更新控制台安装成功提示文案"
+      ]
+    },
     {
       "version": "0.19.2",
       "date": "2026-12-25",
-      "tag": "最新",
+      "tag": "功能",
       "title": "天气接入开源全球「国家 → 省/州 → 市 → 区/县」四级联动行政区划",
       "highlights": [
         "整合开源数据集 modood/Administrative-divisions-of-China（WTFPL v2）与 dr5hn/countries-states-cities-database（ODbL v1.0），生成 217 KB 紧凑离线文件 regions_data.json（覆盖 248 个国家/地区、5000+ 州/省及中国 34 省区市全部地级市与 2800+ 区/县，含常州天宁/钟楼/新北/武进/金坛/溧阳），并随目录附带 ATTRIBUTION.md 署名",

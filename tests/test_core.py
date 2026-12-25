@@ -3388,7 +3388,13 @@ class CoreTests(unittest.TestCase):
                     inst_res = await hub.integrations.install_catalog_plugin("weather")
                     self.assertEqual(inst_res["item"]["service_id"], "weather")
                     self.assertEqual(inst_res["item"]["plugin_version"], "1.3.0")
+                    self.assertTrue(inst_res["item"]["enabled"])
                     self.assertEqual(inst_res["summary"]["installed_count"], 1)
+                    self.assertEqual(inst_res["summary"]["enabled_count"], 1)
+                    # 手动关闭后原地重装升级，仍保留用户关闭状态
+                    hub.integrations.update_service("weather", config_updates={"enabled": False})
+                    reinst_res = await hub.integrations.install_catalog_plugin("weather")
+                    self.assertFalse(reinst_res["item"]["enabled"])
                     self.assertTrue((rt / "plugins" / "weather" / "plugin.py").is_file())
                     self.assertTrue((rt / "plugins" / "weather" / "regions_data.json").is_file())
                     self.assertTrue((rt / "plugins" / "weather" / "ATTRIBUTION.md").is_file())

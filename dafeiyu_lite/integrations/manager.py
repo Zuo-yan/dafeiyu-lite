@@ -142,7 +142,11 @@ class IntegrationManager:
         sid = svc.service_id
         self.register(svc, meta={**info.get("meta", {}), "manifest": info.get("manifest", {})})
         existing_cfg = self._configs.get(sid)
-        self._configs[sid] = self._merge_service_config(svc, existing_cfg)
+        merged = self._merge_service_config(svc, existing_cfg)
+        # 全新安装默认自动开启；原地升级已装拓展则保留用户原有的启停开关
+        if existing_cfg is None:
+            merged["enabled"] = True
+        self._configs[sid] = merged
         self._last_error.pop(sid, None)
         self._save_configs()
         return self.get_service_summary(sid)

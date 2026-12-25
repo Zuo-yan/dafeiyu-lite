@@ -3672,7 +3672,7 @@ async function installCatalogPlugin(pluginId) {
       state.intCatalog = res.catalog;
       renderIntegrationCatalog(res.catalog);
     }
-    showToast(`已安装「${res.item?.display_name || pluginId}」v${res.item?.plugin_version || ''}（可在上方启用）`, 'ok');
+    showToast(`已安装并启用「${res.item?.display_name || pluginId}」v${res.item?.plugin_version || ''}`, 'ok');
   } catch (e) {
     showToast(`安装插件失败：${e.message}`, 'err');
   }
@@ -3718,7 +3718,7 @@ async function uploadPluginZip() {
       state.intCatalog = res.catalog;
       renderIntegrationCatalog(res.catalog);
     }
-    showToast(`已导入并加载插件「${res.item?.display_name || ''}」`, 'ok');
+    showToast(`已导入并启用「${res.item?.display_name || ''}」`, 'ok');
   } catch (e) {
     showToast(`上传安装失败：${e.message}`, 'err');
   } finally {
@@ -3747,7 +3747,7 @@ async function installPluginFromUrl() {
       state.intCatalog = res.catalog;
       renderIntegrationCatalog(res.catalog);
     }
-    showToast(`已从链接安装插件「${res.item?.display_name || ''}」`, 'ok');
+    showToast(`已从链接安装并启用「${res.item?.display_name || ''}」`, 'ok');
   } catch (e) {
     showToast(`链接安装失败：${e.message}`, 'err');
   } finally {
