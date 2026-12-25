@@ -23,7 +23,7 @@ from .config import AppConfig
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .embedding_client import GeminiEmbeddingClient, content_sha1
 from .guardrails import QuotaSnapshot, RateLimiter
-from .integrations import IntegrationContext, IntegrationManager
+from .integrations import IntegrationContext, IntegrationHost, IntegrationManager
 from .memory_lifecycle import ContextCompactor, MemoryConsolidator
 from .persona import build_delta_turn_prompt, build_turn_prompt, load_persona_text, load_reply_schema
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
@@ -103,6 +103,13 @@ class RuntimeHub:
         self.integrations = IntegrationManager(
             self.config.integrations_config_path,
             self.config.integrations_secrets_path,
+            plugins_dir=self.config.plugins_dir,
+            extensions_local_dir=self.config.extensions_local_dir,
+            catalog_url=self.config.extensions_catalog_url,
+            host=IntegrationHost(
+                get_user_location=lambda: self.config.user_location_label,
+                get_user_timezone=lambda: self.config.user_timezone,
+            ),
         )
         self._last_integration_refresh: float = 0.0
         self._lifecycle_lock = asyncio.Lock()

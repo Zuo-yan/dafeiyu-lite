@@ -1,4 +1,4 @@
-"""第三方连接中心总管：统一管理插件注册、配置/密钥隔离、三级隐私权限、状态缓存与动作执行。"""
+"""第三方连接中心总管：核心零预装、插件按需下载热加载、配置/密钥隔离与三级隐私权限门控。"""
 
 from __future__ import annotations
 
@@ -14,74 +14,20 @@ from .base import (
     ActionSpec,
     BaseIntegration,
     IntegrationContext,
+    IntegrationHost,
     PERMISSION_OWNER_WRITE,
     PERMISSION_PERSONAL_READ,
-    PERMISSION_PUBLIC_QUERY,
+)
+from .plugins import (
+    DEFAULT_CATALOG_URL,
+    PluginError,
+    PluginStore,
+    is_newer_version,
+    validate_plugin_id,
 )
 from .secrets import IntegrationSecretStore
-from .weather import WeatherIntegration
 
 logger = logging.getLogger(__name__)
-
-# 后续按单功能逐个接入的路线清单（展示在控制台「第三方连接」规划区）
-PLANNED_INTEGRATIONS: tuple[dict[str, str], ...] = (
-    {
-        "service_id": "wiki_moegirl",
-        "display_name": "萌娘百科 & 维基百科",
-        "region": "cn",
-        "auth_mode": "免申请 MediaWiki API",
-        "summary": "作为大肥鱼可调用的知识库工具：按需搜索萌娘百科二次元梗、角色词条与配图，或查询中文维基百科摘要。",
-    },
-    {
-        "service_id": "bilibili",
-        "display_name": "Bilibili（B站）",
-        "region": "cn",
-        "auth_mode": "免申请解析 + 控制台扫码",
-        "summary": "自动解析群/私聊发来的 B站视频链接与 BV 号；扫码后支持读取追番/历史及主人遥控点赞、收藏与稍后再看。",
-    },
-    {
-        "service_id": "netease_music",
-        "display_name": "网易云音乐",
-        "region": "cn",
-        "auth_mode": "控制台扫码 + 实时播放接收口",
-        "summary": "读取最近常听、听歌排行与红心歌单，支持主人聊天遥控收藏红心与加入歌单；配合通用实时播放接口可秒级感知正在听的歌。",
-    },
-    {
-        "service_id": "bangumi",
-        "display_name": "Bangumi 番组计划",
-        "region": "cn",
-        "auth_mode": "官方 Access Token",
-        "summary": "读取你的追番进度与评分，支持聊天直接标记「第 X 集已看」或加入想看。",
-    },
-    {
-        "service_id": "ticktick",
-        "display_name": "滴答清单（TickTick）",
-        "region": "cn",
-        "auth_mode": "官方 OAuth2",
-        "summary": "感知今日待办与到期提醒，支持聊天直接让大肥鱼帮你新建日程提醒或勾选完成。",
-    },
-    {
-        "service_id": "spotify",
-        "display_name": "Spotify",
-        "region": "global",
-        "auth_mode": "官方 OAuth2",
-        "summary": "秒级感知当前正在播放的歌曲与最近常听，支持主人遥控切歌/暂停/红心收藏/加歌单。",
-    },
-    {
-        "service_id": "steam",
-        "display_name": "Steam",
-        "region": "global",
-        "auth_mode": "官方 Web API Key",
-        "summary": "实时感知正在玩的游戏、近两周游玩时长、成就进度与游戏库状态。",
-    },
-    {
-        "service_id": "discord",
-        "display_name": "Discord",
-        "region": "global",
-        "auth_mode": "官方 Bot Token / Webhook",
-        "summary": "向指定 Discord 频道转发/发送消息、查看在线状态，并支持未来跨平台同步接入。",
-    },
-)
 
 _URL_PATTERN = re.compile(r"https?://([^\s<>\"'）】\]，。！？]+)", re.IGNORECASE)
 
@@ -98,23 +44,70 @@ def sanitize_qq_outbound_urls(text: str) -> str:
 
 
 class IntegrationManager:
-    """统一管理全部第三方连接器、三级权限门控、缓存刷新与通用实时播放状态。"""
+    """统一管理按需安装的第三方连接插件、三级权限门控、缓存刷新与通用实时播放状态。"""
 
     NOW_PLAYING_TTL_SEC = 600.0  # 10 分钟未续报自动过期
 
-    def __init__(self, config_path: Path, secrets_path: Path) -> None:
+    def __init__(
+        self,
+        config_path: Path,
+        secrets_path: Path,
+        *,
+        plugins_dir: Path | None = None,
+        extensions_local_dir: Path | None = None,
+        catalog_url: str = DEFAULT_CATALOG_URL,
+        host: IntegrationHost | None = None,
+        allow_local_urls: bool = False,
+    ) -> None:
         self.config_path = Path(config_path)
+        self.plugins_dir = Path(plugins_dir) if plugins_dir is not None else (self.config_path.parent / "plugins")
         self.secret_store = IntegrationSecretStore(secrets_path)
+        self.host = host or IntegrationHost()
+        self.plugin_store = PluginStore(
+            self.plugins_dir,
+            extensions_local_dir=extensions_local_dir,
+            catalog_url=catalog_url,
+            allow_local_urls=allow_local_urls,
+        )
         self._services: dict[str, BaseIntegration] = {}
+        self._plugin_meta: dict[str, dict[str, Any]] = {}
+        self._latest_versions: dict[str, str] = {}
         self._configs: dict[str, dict[str, Any]] = {}
         self._now_playing: dict[str, Any] = {}
         self._last_error: dict[str, str] = {}
 
-        self.register(WeatherIntegration())
+        # 核心零预装：仅发现并加载用户已按需安装在 runtime/plugins/ 下的扩展插件
+        self.reload_installed_plugins()
         self._load_configs()
 
-    def register(self, service: BaseIntegration) -> None:
+    def register(self, service: BaseIntegration, *, meta: dict[str, Any] | None = None) -> None:
+        service.bind_host(self.host)
         self._services[service.service_id] = service
+        if meta is not None:
+            self._plugin_meta[service.service_id] = dict(meta)
+
+    def reload_installed_plugins(self) -> list[str]:
+        """扫描 plugins_dir 下已安装的插件并加载注册（单插件异常不影响其余插件与核心启动）。"""
+        loaded_ids: list[str] = []
+        self._services.clear()
+        self._plugin_meta.clear()
+        for item in self.plugin_store.discover_installed():
+            pdir: Path = item["dir"]
+            try:
+                svc, info = self.plugin_store.load_plugin(pdir, register_module=True)
+                self.register(svc, meta={**info.get("meta", {}), "manifest": info.get("manifest", {})})
+                loaded_ids.append(svc.service_id)
+            except Exception as err:
+                pid = str(item.get("manifest", {}).get("plugin_id") or pdir.name)
+                self._last_error[pid] = f"加载失败: {err}"
+                logger.warning("加载扩展插件 %s 失败（已跳过）: %s", pid, err)
+        return loaded_ids
+
+    def _merge_service_config(self, service: BaseIntegration, saved: Any) -> dict[str, Any]:
+        base = service.default_config()
+        if isinstance(saved, dict):
+            base.update(saved)
+        return base
 
     def _load_configs(self) -> None:
         loaded: dict[str, Any] = {}
@@ -126,13 +119,12 @@ class IntegrationManager:
             except (OSError, json.JSONDecodeError):
                 loaded = {}
         merged: dict[str, dict[str, Any]] = {}
+        # 保留已记录的配置（即使插件暂未加载也不丢失，重装可平滑恢复）
+        for k, v in loaded.items():
+            if k != "_now_playing" and isinstance(v, dict):
+                merged[k] = dict(v)
         for sid, svc in self._services.items():
-            base = svc.default_config()
-            saved = loaded.get(sid)
-            if isinstance(saved, dict):
-                base.update(saved)
-            merged[sid] = base
-        # 保留通用 now_playing 开关配置
+            merged[sid] = self._merge_service_config(svc, loaded.get(sid))
         np_cfg = loaded.get("_now_playing")
         merged["_now_playing"] = {
             "enabled": bool(np_cfg.get("enabled", True)) if isinstance(np_cfg, dict) else True,
@@ -146,6 +138,96 @@ class IntegrationManager:
         tmp.write_text(json.dumps(self._configs, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.config_path)
 
+    def _activate_loaded_plugin(self, svc: BaseIntegration, info: dict[str, Any]) -> dict[str, Any]:
+        sid = svc.service_id
+        self.register(svc, meta={**info.get("meta", {}), "manifest": info.get("manifest", {})})
+        existing_cfg = self._configs.get(sid)
+        self._configs[sid] = self._merge_service_config(svc, existing_cfg)
+        self._last_error.pop(sid, None)
+        self._save_configs()
+        return self.get_service_summary(sid)
+
+    async def fetch_catalog(self, *, force_remote: bool = False) -> dict[str, Any]:
+        raw = await self.plugin_store.fetch_catalog(force_remote=force_remote)
+        plugins_out: list[dict[str, Any]] = []
+        latest_map: dict[str, str] = {}
+        for p in raw.get("plugins") or []:
+            if not isinstance(p, dict):
+                continue
+            pid = str(p.get("plugin_id") or "").strip()
+            if not pid:
+                continue
+            latest_ver = str(p.get("version") or "").strip()
+            if latest_ver:
+                latest_map[pid] = latest_ver
+            installed_svc = self._services.get(pid)
+            installed_ver = installed_svc.plugin_version if installed_svc is not None else ""
+            item = {
+                "plugin_id": pid,
+                "display_name": str(p.get("display_name") or pid),
+                "version": latest_ver,
+                "region": str(p.get("region") or "cn"),
+                "category": str(p.get("category") or "companion"),
+                "auth_mode": str(p.get("auth_mode") or "none"),
+                "status": str(p.get("status") or "planned"),
+                "summary": str(p.get("summary") or ""),
+                "installed": installed_svc is not None,
+                "installed_version": installed_ver,
+                "update_available": bool(
+                    installed_svc is not None
+                    and latest_ver
+                    and is_newer_version(latest_ver, installed_ver)
+                ),
+            }
+            plugins_out.append(item)
+        self._latest_versions = latest_map
+        return {
+            "schema_version": raw.get("schema_version", 1),
+            "repo": str(raw.get("repo") or ""),
+            "source": str(raw.get("source") or "local"),
+            "catalog_url": str(raw.get("catalog_url") or ""),
+            "remote_error": str(raw.get("remote_error") or ""),
+            "plugins": plugins_out,
+        }
+
+    async def install_catalog_plugin(self, plugin_id: str) -> dict[str, Any]:
+        svc, info = await self.plugin_store.install_from_catalog(plugin_id)
+        item = self._activate_loaded_plugin(svc, info)
+        catalog = await self.fetch_catalog(force_remote=False)
+        return {"item": item, "summary": self.list_summary(), "catalog": catalog}
+
+    async def install_zip_plugin(
+        self,
+        zip_bytes: bytes,
+        *,
+        source: str = "upload",
+        source_url: str = "",
+    ) -> dict[str, Any]:
+        svc, info = self.plugin_store.install_from_zip_bytes(zip_bytes, source=source, source_url=source_url)
+        item = self._activate_loaded_plugin(svc, info)
+        catalog = await self.fetch_catalog(force_remote=False)
+        return {"item": item, "summary": self.list_summary(), "catalog": catalog}
+
+    async def install_url_plugin(self, url: str) -> dict[str, Any]:
+        svc, info = await self.plugin_store.install_from_url(url)
+        item = self._activate_loaded_plugin(svc, info)
+        catalog = await self.fetch_catalog(force_remote=False)
+        return {"item": item, "summary": self.list_summary(), "catalog": catalog}
+
+    async def uninstall_plugin(self, plugin_id: str) -> dict[str, Any]:
+        pid = validate_plugin_id(plugin_id)
+        if pid not in self._services and not (self.plugins_dir / pid).exists():
+            raise PluginError(f"插件「{pid}」尚未安装")
+        self._services.pop(pid, None)
+        self._plugin_meta.pop(pid, None)
+        self._last_error.pop(pid, None)
+        self._configs.pop(pid, None)
+        self._save_configs()
+        self.secret_store.clear_service(pid)
+        self.plugin_store.uninstall_plugin(pid)
+        catalog = await self.fetch_catalog(force_remote=False)
+        return {"summary": self.list_summary(), "catalog": catalog}
+
     def get_config(self, service_id: str) -> dict[str, Any]:
         return dict(self._configs.get(service_id, {}))
 
@@ -157,7 +239,7 @@ class IntegrationManager:
         secret_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if service_id not in self._services:
-            raise ValueError(f"未知的第三方服务: {service_id}")
+            raise ValueError(f"未知或未安装的扩展插件: {service_id}")
         cur = dict(self._configs.get(service_id, self._services[service_id].default_config()))
         if config_updates:
             for k, v in config_updates.items():
@@ -173,7 +255,7 @@ class IntegrationManager:
 
     def clear_service_secrets(self, service_id: str) -> dict[str, Any]:
         if service_id not in self._services:
-            raise ValueError(f"未知的第三方服务: {service_id}")
+            raise ValueError(f"未知或未安装的扩展插件: {service_id}")
         self.secret_store.clear_service(service_id)
         return self.get_service_summary(service_id)
 
@@ -314,7 +396,10 @@ class IntegrationManager:
 
         context_parts: list[str] = []
         if ambient_lines:
-            context_parts.append("当前已感知到的实时外部状态（自然聊到相关话题时可顺口接梗，别生硬播报）：\n" + "\n".join(ambient_lines))
+            context_parts.append(
+                "当前已感知到的实时外部状态（自然聊到相关话题时可顺口接梗，别生硬播报）：\n"
+                + "\n".join(ambient_lines)
+            )
         if enriched_lines:
             context_parts.append("本条消息自动解析到的外部内容：\n" + "\n".join(enriched_lines))
 
@@ -339,13 +424,13 @@ class IntegrationManager:
             return None
         svc = self._services.get(sid)
         if svc is None:
-            return ActionResult(ok=False, summary=f"未注册的第三方服务：{sid}", error="unknown_service")
+            return ActionResult(ok=False, summary=f"未安装或未注册的扩展插件：{sid}", error="unknown_service")
         cfg = self.get_config(sid)
         if not cfg.get("enabled", False):
-            return ActionResult(ok=False, summary=f"第三方服务「{svc.display_name}」尚未启用", error="disabled")
+            return ActionResult(ok=False, summary=f"扩展插件「{svc.display_name}」尚未启用", error="disabled")
         spec = next((a for a in svc.list_actions() if a.name == action), None)
         if spec is None:
-            return ActionResult(ok=False, summary=f"服务「{svc.display_name}」不支持动作 {action}", error="unknown_action")
+            return ActionResult(ok=False, summary=f"插件「{svc.display_name}」不支持动作 {action}", error="unknown_action")
 
         if not self._can_use_action(spec, cfg, ctx):
             if spec.permission == PERMISSION_OWNER_WRITE:
@@ -372,7 +457,7 @@ class IntegrationManager:
     async def test_service(self, service_id: str) -> dict[str, Any]:
         svc = self._services.get(service_id)
         if svc is None:
-            raise ValueError(f"未知的第三方服务: {service_id}")
+            raise ValueError(f"未知或未安装的扩展插件: {service_id}")
         cfg = self.get_config(service_id)
         secrets = self.secret_store.get_service(service_id)
         try:
@@ -387,9 +472,16 @@ class IntegrationManager:
         svc = self._services[service_id]
         cfg = self.get_config(service_id)
         secrets = self.secret_store.get_service(service_id)
+        meta = self._plugin_meta.get(service_id, {})
+        latest_ver = self._latest_versions.get(service_id, "")
         return {
             "service_id": svc.service_id,
             "display_name": svc.display_name,
+            "plugin_version": svc.plugin_version,
+            "installed_source": str(meta.get("source") or "local"),
+            "installed_at": meta.get("installed_at"),
+            "latest_version": latest_ver,
+            "update_available": bool(latest_ver and is_newer_version(latest_ver, svc.plugin_version)),
             "region": svc.region,
             "auth_mode": svc.auth_mode,
             "category": svc.category,
@@ -423,7 +515,9 @@ class IntegrationManager:
         )
         return {
             "items": items,
+            "installed_count": len(items),
             "enabled_count": sum(1 for x in items if x["enabled"]),
+            "host_user_location": self.host.get_user_location(),
             "now_playing": {
                 "active": np_active,
                 "title": self._now_playing.get("title", "") if np_active else "",
@@ -431,5 +525,4 @@ class IntegrationManager:
                 "source_app": self._now_playing.get("source_app", "") if np_active else "",
                 "allow_in_group": bool(self._configs.get("_now_playing", {}).get("allow_in_group", False)),
             },
-            "planned": list(PLANNED_INTEGRATIONS),
         }

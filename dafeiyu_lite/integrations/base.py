@@ -43,16 +43,47 @@ class IntegrationContext:
     sender_label: str = ""
 
 
+@dataclass(slots=True, frozen=True)
+class IntegrationHost:
+    """宿主只读上下文回调，供按需加载的扩展插件安全读取非敏感运行时设置。"""
+
+    get_user_location: Callable[[], str] = lambda: ""
+    get_user_timezone: Callable[[], str] = lambda: "Asia/Shanghai"
+
+
 class BaseIntegration(ABC):
     """所有第三方接入插件（天气 / B站 / 网易云 / 百科 / Spotify / Discord / Steam 等）的统一基类。"""
 
     service_id: str = ""
     display_name: str = ""
+    plugin_version: str = "1.0.0"
     region: str = "cn"          # "cn" | "global"
     auth_mode: str = "none"     # "none" | "api_key" | "oauth2" | "qr_cookie"
     category: str = "companion" # "companion" | "media" | "productivity" | "social" | "knowledge"
     description: str = ""
     is_personal_ambient: bool = True  # 状态感知是否涉及个人隐私（默认私聊可见，可单应用勾选允许群聊）
+
+    def bind_host(self, host: IntegrationHost) -> None:
+        """由 IntegrationManager 在插件加载后注入只读宿主能力。"""
+        self._host = host
+
+    def host_user_location(self) -> str:
+        host = getattr(self, "_host", None)
+        if host is None:
+            return ""
+        try:
+            return str(host.get_user_location() or "").strip()
+        except Exception:
+            return ""
+
+    def host_user_timezone(self) -> str:
+        host = getattr(self, "_host", None)
+        if host is None:
+            return "Asia/Shanghai"
+        try:
+            return str(host.get_user_timezone() or "Asia/Shanghai").strip() or "Asia/Shanghai"
+        except Exception:
+            return "Asia/Shanghai"
 
     def default_config(self) -> dict[str, Any]:
         return {
@@ -61,7 +92,13 @@ class BaseIntegration(ABC):
         }
 
     def config_schema(self) -> list[dict[str, Any]]:
-        """返回供控制台动态渲染的非敏感配置字段定义。"""
+        """返回供控制台动态渲染的非敏感配置字段定义。
+
+        支持 `type`:
+        - `"text"` / `"number"`: 普通文本或数值输入框
+        - `"select"`: 固定下拉选项，可提供 `groups: [{"label": ..., "options": [{"value": ..., "label": ...}]}]`
+          或 `options: [{"value": ..., "label": ...}]`
+        """
         return []
 
     def secret_fields(self) -> list[dict[str, Any]]:

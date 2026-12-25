@@ -4252,20 +4252,46 @@ body:has(.backdrop.open) { overflow: hidden; }
   line-height: 1.55;
 }
 
-.integrations-planned-grid {
+.integrations-catalog-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr));
   gap: 12px;
 }
 
-.integration-planned-card {
+.catalog-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   padding: 13px 14px;
   border-radius: 14px;
   background: #f9fcff;
   border: 1px dashed var(--border-strong);
+}
+
+.catalog-card.is-available {
+  background: #ffffff;
+  border-style: solid;
+  border-color: rgba(46, 111, 179, 0.34);
+}
+
+.catalog-card-foot {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.plugin-import-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  gap: 12px;
+}
+
+.plugin-import-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .integration-planned-desc {
