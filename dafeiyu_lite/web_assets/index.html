@@ -841,10 +841,11 @@
             </div>
             <div class="row">
               <input id="mem-new-content" class="input" type="text" placeholder="快速新增一条持久化记忆（回车保存）..." style="flex:1;" />
-              <label class="mem-pin-check" title="置顶后将作为核心画像每轮注入主提示词">
-                <input id="mem-new-pinned" type="checkbox" />
-                <span>常驻置顶</span>
-              </label>
+              <select id="mem-new-tier" class="select mem-new-tier-select" aria-label="新增记忆层级" title="Mythos 核心常驻 / Opus 长期记忆 / Sonnet 日常细节">
+                <option value="opus" selected>Opus 长期</option>
+                <option value="mythos">Mythos 核心</option>
+                <option value="sonnet">Sonnet 细节</option>
+              </select>
               <button id="btn-mem-add" class="btn btn-primary" type="button">新增记忆</button>
             </div>
           </div>
@@ -858,9 +859,10 @@
                 <span id="mem-window-badge" class="badge tabular">窗口：待同步</span>
                 <span id="mem-volume-badge" class="badge tabular">容量：—</span>
               </div>
-              <div class="card-desc">同窗口增量瘦身发送 · 闲时/容量/48h 自动压缩提炼 · 超限向量聚类整理（严密保护置顶记忆）</div>
+              <div class="card-desc">同窗口增量瘦身发送 · Mythos / Opus / Sonnet 三级评分与智能分级（严密保护 Mythos 核心档案）</div>
             </div>
             <div class="row" style="gap:8px; flex-wrap:wrap;">
+              <button id="btn-mem-classify" class="btn btn-primary btn-sm" type="button" title="批量为当前作用域存量记忆自动标注 Mythos 候选 / Opus / Sonnet 与主语，不修改原文">AI 智能分级</button>
               <button id="btn-mem-compact" class="btn btn-secondary btn-sm" type="button">立即压缩窗口</button>
               <button id="btn-mem-consolidate" class="btn btn-secondary btn-sm" type="button">立即整理归纳</button>
             </div>
@@ -893,7 +895,10 @@
             </div>
             <div id="mem-source-pills" class="filter-pills mem-source-pills">
               <button class="filter-pill active" data-mem-source="all" type="button">全部 <span id="mem-src-cnt-all" class="tabular">0</span></button>
-              <button class="filter-pill" data-mem-source="pinned" type="button">常驻置顶 <span id="mem-src-cnt-pinned" class="tabular">0</span></button>
+              <button class="filter-pill tier-pill-mythos" data-mem-source="mythos" type="button">Mythos 核心 <span id="mem-tier-cnt-mythos" class="tabular">0</span></button>
+              <button id="pill-mem-pending-mythos" class="filter-pill tier-pill-pending" data-mem-source="pending_mythos" type="button" hidden>待升 Mythos <span id="mem-tier-cnt-pending" class="tabular">0</span></button>
+              <button class="filter-pill tier-pill-opus" data-mem-source="opus" type="button">Opus 长期 <span id="mem-tier-cnt-opus" class="tabular">0</span></button>
+              <button class="filter-pill tier-pill-sonnet" data-mem-source="sonnet" type="button">Sonnet 细节 <span id="mem-tier-cnt-sonnet" class="tabular">0</span></button>
               <button class="filter-pill" data-mem-source="learned" type="button">自主学习 <span id="mem-src-cnt-learned" class="tabular">0</span></button>
               <button class="filter-pill" data-mem-source="manual" type="button">手动添加 <span id="mem-src-cnt-manual" class="tabular">0</span></button>
               <button class="filter-pill" data-mem-source="legacy" type="button">历史导入 <span id="mem-src-cnt-legacy" class="tabular">0</span></button>
@@ -1256,26 +1261,47 @@
 <div id="history-modal" inert aria-labelledby="history-modal-title" class="modal-wrap history-modal-wrap" role="dialog" aria-modal="true" aria-hidden="true">
   <div class="modal-box history-modal-box">
     <div class="history-head">
-      <div class="row" style="gap:8px; flex-wrap:wrap; min-width:0;">
+      <div class="row" style="gap:10px; flex-wrap:wrap; min-width:0;">
         <h3 id="history-modal-title" class="modal-title" style="margin:0;">历史聊天记录</h3>
         <span id="hist-scope-badge" class="badge gemini">当前作用域</span>
         <span id="hist-stats-badge" class="badge tabular">0 条</span>
       </div>
       <button id="btn-close-history" class="btn btn-secondary btn-sm" type="button">关闭</button>
     </div>
-    <div class="history-banner">全量只读归档 · 仅用于查阅历史消息、用户发图与表情包，不输入模型上下文，不影响推理速度</div>
-    <div class="history-toolbar">
-      <div class="row" style="flex:1; min-width:200px; gap:8px;">
-        <input id="hist-search" class="input" type="text" placeholder="搜索历史消息内容、发送人或表情包别名..." style="flex:1;" />
-        <button id="btn-hist-search" class="btn btn-secondary btn-sm" type="button">搜索</button>
+    <div class="history-workbench">
+      <aside class="history-aside">
+        <div class="history-aside-section">
+          <label class="field-label" for="hist-search">检索历史记录</label>
+          <div class="history-search-box">
+            <input id="hist-search" class="input" type="text" placeholder="搜索消息、发送人或表情包..." />
+            <button id="btn-hist-search" class="btn btn-primary btn-sm" type="button">搜索</button>
+          </div>
+        </div>
+        <div class="history-kpi-grid">
+          <div class="history-kpi">
+            <span class="history-kpi-label">归档总消息</span>
+            <strong id="hist-kpi-total" class="history-kpi-val tabular">0</strong>
+          </div>
+          <div class="history-kpi">
+            <span class="history-kpi-label">用户发图</span>
+            <strong id="hist-kpi-images" class="history-kpi-val tabular">0</strong>
+          </div>
+          <div class="history-kpi">
+            <span class="history-kpi-label">肥鱼表情包</span>
+            <strong id="hist-kpi-stickers" class="history-kpi-val tabular">0</strong>
+          </div>
+        </div>
+        <div class="history-banner">全量只读归档 · 仅用于查阅历史消息、用户发图与表情包，不输入模型上下文，不影响推理速度</div>
+        <div class="history-aside-foot">
+          <span id="hist-foot-info" class="muted tabular">—</span>
+          <button id="btn-hist-more" class="btn btn-secondary btn-sm" type="button" hidden>加载更早记录</button>
+        </div>
+      </aside>
+      <div class="history-main">
+        <div id="history-list" class="history-list">
+          <div class="empty-state">点击打开后自动加载历史聊天记录</div>
+        </div>
       </div>
-    </div>
-    <div id="history-list" class="history-list">
-      <div class="empty-state">点击打开后自动加载历史聊天记录</div>
-    </div>
-    <div class="history-foot">
-      <span id="hist-foot-info" class="muted tabular">—</span>
-      <button id="btn-hist-more" class="btn btn-secondary btn-sm" type="button" hidden>加载更早记录</button>
     </div>
   </div>
 </div>

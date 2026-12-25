@@ -1275,7 +1275,7 @@ class CoreTests(unittest.TestCase):
                 allow_memory_write=True,
             )
             self.assertIn("记忆仅限本私聊独立存储", priv_bundle.prompt_text)
-            self.assertIn("主动学习与记忆纠错规则", priv_bundle.prompt_text)
+            self.assertIn("主动学习、三级记忆分级与纠错规则", priv_bundle.prompt_text)
 
     def test_webui_memories_source_filter_and_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1383,8 +1383,8 @@ class CoreTests(unittest.TestCase):
                 available_stickers=(),
                 allow_memory_write=True,
             )
-            self.assertIn("核心常驻记忆", bundle.prompt_text)
-            self.assertIn("（无命中相关记忆）", bundle.prompt_text)
+            self.assertIn("Mythos 核心常驻档案", bundle.prompt_text)
+            self.assertIn("（无命中相关长期记忆）", bundle.prompt_text)
             sp_note = build_spacetime_note(
                 bot_location="美国",
                 bot_tz="America/Los_Angeles",
@@ -3065,6 +3065,181 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(res2, [])
                 self.assertEqual(len(client.api.c2c_sent), 1)
                 self.assertEqual(client.api.group_attempts, 1)
+
+        asyncio.run(_run())
+
+    def test_three_tier_memory_mythos_opus_sonnet_scoring_promotion_and_classify(self) -> None:
+        import time
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.storage import TIER_MYTHOS, TIER_OPUS, TIER_SONNET
+        from dafeiyu_lite.webui import WebUIServer
+
+        # 1. CSS 级联回归断言：确保宽屏历史弹窗规则位于 .modal-box 之后不被覆盖
+        css_text = (
+            Path(__file__).resolve().parents[1] / "dafeiyu_lite" / "web_assets" / "styles.css"
+        ).read_text(encoding="utf-8")
+        pos_base = css_text.find("\n.modal-box {")
+        pos_hist = css_text.find("\n.modal-box.history-modal-box {")
+        self.assertGreater(pos_base, 0)
+        self.assertGreater(pos_hist, pos_base)
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(runtime_dir=rt, db_path=rt / "tiers.sqlite3", settings_path=rt / "settings.json")
+                hub = RuntimeHub(cfg, load_persisted=False)
+                scope = "group:tier_test"
+
+                # 手动写入三级记忆
+                m_mythos = hub.store.add_memory(scope, "佐言上夜班、白天睡觉晚上活跃", source="manual", tier="mythos", importance=10, subject="佐言")
+                m_opus = hub.store.add_memory(scope, "佐言常用 RTX 显卡在本地调试开源模型", source="learned", tier="opus", importance=6, subject="佐言")
+                m_other = hub.store.add_memory(scope, "阿明也喜欢用显卡在本地调试开源模型", source="learned", tier="opus", importance=6, subject="阿明")
+                old_ts = time.time() - 50 * 86400
+                m_sonnet_old = hub.store.add_memory(scope, "昨晚在楼下买了一碗加蛋炒粉很好吃", source="learned", tier="sonnet", importance=2, subject="佐言", now=old_ts)
+                m_sonnet_fresh = hub.store.add_memory(scope, "今天早上喝了冰美式说有点苦", source="learned", tier="sonnet", importance=2, subject="佐言")
+                self.assertTrue(all(x is not None for x in (m_mythos, m_opus, m_other, m_sonnet_old, m_sonnet_fresh)))
+
+                # 模型提议 mythos -> 进入待确认候选（tier=Opus, pending_mythos=True, importance>=8）
+                applied = hub.store.apply_memory_op(
+                    scope,
+                    {
+                        "action": "add",
+                        "target_id": None,
+                        "content": "佐言阳历生日是8月12日",
+                        "tier": "mythos",
+                        "importance": 9,
+                        "subject": "佐言",
+                    },
+                )
+                self.assertTrue(applied)
+                pending_list = hub.store.list_memories(scope, only_pending_mythos=True)
+                self.assertEqual(len(pending_list), 1)
+                pending_rec = pending_list[0]
+                self.assertEqual(pending_rec.tier, TIER_OPUS)
+                self.assertTrue(pending_rec.pending_mythos)
+                self.assertGreaterEqual(pending_rec.importance, 8)
+                self.assertFalse(pending_rec.pinned)
+
+                # 验证三段提示词分组（Mythos / Opus / Sonnet）
+                all_mems = hub.store.list_memories(scope)
+                mythos_items = [m for m in all_mems if m.tier == TIER_MYTHOS]
+                opus_items = [m for m in all_mems if m.tier == TIER_OPUS]
+                sonnet_items = [m for m in all_mems if m.tier == TIER_SONNET]
+                bundle = build_turn_prompt(
+                    persona_text="大肥鱼人设",
+                    schema={},
+                    pinned_memories=mythos_items,
+                    recalled_memories=opus_items + sonnet_items,
+                    recent_turns=[],
+                    available_stickers=(),
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_label="佐言",
+                    is_owner=True,
+                    current_text="最近显卡怎么样",
+                    image_status="none",
+                    allow_memory_write=True,
+                    quoted_ref=None,
+                    quoted_raw_text="",
+                )
+                self.assertIn("Mythos 核心常驻档案", bundle.prompt_text)
+                self.assertIn("Opus 长期记忆", bundle.prompt_text)
+                self.assertIn("Sonnet 日常小细节", bundle.prompt_text)
+
+                # 验证群聊主语加权（同向量分下，“佐言”发言优先排主语=佐言的记忆）
+                import array
+                vec = array.array("f", [1.0, 0.0, 0.0, 0.0])
+                for mid_i, txt_i in ((m_opus, "佐言常用 RTX 显卡在本地调试开源模型"), (m_other, "阿明也喜欢用显卡在本地调试开源模型")):
+                    hub.store.upsert_memory_vector(mid_i, model="m", dim=4, content_hash=f"h{mid_i}", vec=vec)
+                ranked, _scores = hub.store.hybrid_search_memories(
+                    scope,
+                    "显卡调试",
+                    vec,
+                    model="m",
+                    dim=4,
+                    limit=5,
+                    min_vec_score=0.1,
+                    sender_label="佐言",
+                    is_owner=True,
+                )
+                self.assertGreaterEqual(len(ranked), 2)
+                self.assertEqual(ranked[0].id, m_opus)
+
+                # 验证 Sonnet 同天连发 3 次不误晋升，跨天（≥18h）再次被回忆时自动晋升 Opus
+                t0 = time.time() - 72 * 3600
+                self.assertEqual(hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0), [])
+                self.assertEqual(hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0 + 3600), [])
+                self.assertEqual(hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0 + 7200), [])
+                # 同天虽已满 3 次，但未跨天，仍保持 Sonnet
+                still_sonnet = next(m for m in hub.store.list_memories(scope) if m.id == m_sonnet_fresh)
+                self.assertEqual(still_sonnet.tier, TIER_SONNET)
+                # 跨天（≥18h）再次被回忆 → 自动晋升 Opus
+                promoted = hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0 + 30 * 3600)
+                self.assertEqual(promoted, [m_sonnet_fresh])
+                refreshed = next(m for m in hub.store.list_memories(scope) if m.id == m_sonnet_fresh)
+                self.assertEqual(refreshed.tier, TIER_OPUS)
+                self.assertGreaterEqual(refreshed.recall_count, 4)
+
+                # 验证 WebUI API 分级筛选、一键确认升 Mythos 与 AI 智能分级
+                class _ClassifyBackend(LLMBackend):
+                    backend_name = "agy_acp"
+
+                    async def start(self) -> None:
+                        return None
+
+                    async def close(self) -> None:
+                        return None
+
+                    async def check_quota(self, *, force: bool = False):
+                        return True, QuotaSnapshot(90.0, 90.0, 0.0, "ok")
+
+                    async def reset_scope(self, scope_key: str) -> None:
+                        return None
+
+                    async def generate(self, req: ReplyRequest) -> ReplyResult:
+                        return ReplyResult("ok", "", {"action": "none"}, 10.0, "agy_acp", "m", "{}")
+
+                    async def complete_text(self, *, scope_key: str, prompt_text: str, schema=None, model_override="", timeout_sec=None, reset_scope=False):
+                        out = {
+                            "items": [
+                                {"id": m_opus, "tier": "mythos", "importance": 9, "subject": "佐言"},
+                                {"id": m_sonnet_old, "tier": "sonnet", "importance": 2, "subject": "佐言"},
+                            ]
+                        }
+                        return (json.dumps(out, ensure_ascii=False), "m", 15.0, {})
+
+                hub.backend = _ClassifyBackend()
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    # 一键确认将待定候选升为 Mythos
+                    r_patch = await client.patch(
+                        f"/api/memories/{pending_rec.id}",
+                        json={"scope_key": scope, "tier": "mythos", "pending_mythos": False},
+                    )
+                    self.assertEqual(r_patch.status, 200)
+                    d_patch = await r_patch.json()
+                    self.assertTrue(d_patch["ok"])
+                    self.assertEqual(d_patch["tier"], TIER_MYTHOS)
+                    self.assertTrue(d_patch["pinned"])
+                    self.assertFalse(d_patch["pending_mythos"])
+
+                    # 批量 AI 智能分级（绝不改动原文，推荐 Mythos 写入 pending_mythos=1）
+                    r_cls = await client.post("/api/memory/classify-tiers", json={"scope_key": scope})
+                    self.assertEqual(r_cls.status, 200)
+                    d_cls = await r_cls.json()
+                    self.assertTrue(d_cls["ok"])
+                    self.assertGreaterEqual(d_cls["updated"], 2)
+                    self.assertGreaterEqual(d_cls["mythos_candidates"], 1)
+
+                    # 校验 tier_counts 与 pending_mythos 筛选
+                    r_list = await client.get(f"/api/memories?scope={scope}&source=pending_mythos")
+                    self.assertEqual(r_list.status, 200)
+                    d_list = await r_list.json()
+                    self.assertEqual(d_list["tier_counts"]["mythos"], 2)
+                    self.assertTrue(any(it["id"] == m_opus and it["pending_mythos"] for it in d_list["items"]))
+                    # 原文未被修改
+                    opus_item = next(it for it in d_list["items"] if it["id"] == m_opus)
+                    self.assertEqual(opus_item["content"], "佐言常用 RTX 显卡在本地调试开源模型")
 
         asyncio.run(_run())
 

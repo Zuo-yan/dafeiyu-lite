@@ -398,6 +398,11 @@ class RuntimeHub:
             res = await self.consolidator.consolidate_scope(self, scope_key, force=True)
             return {**res, "lifecycle": self.get_memory_lifecycle_status(scope_key)}
 
+    async def trigger_scope_tier_classification(self, scope_key: str) -> dict:
+        async with self.limiter.lock, self._lifecycle_lock:
+            res = await self.consolidator.classify_scope_memories(self, scope_key)
+            return {**res, "tier_counts": self.store.count_memories_by_tier(scope_key)}
+
     def revert_consolidation(self, scope_key: str, log_id: int) -> dict:
         ok = self.store.revert_consolidation_log(scope_key, int(log_id))
         if ok:
@@ -1352,6 +1357,8 @@ class RuntimeHub:
                             dim=emb_dim,
                             limit=24,
                             exclude_ids=pinned_ids,
+                            sender_label=sender_label,
+                            is_owner=is_owner,
                         )
                         fts_recalled = hybrid_cands[: self.config.top_k_memories]
                     else:
@@ -1443,6 +1450,20 @@ class RuntimeHub:
                             recalled = merged[: self.config.top_k_memories]
                         if preflight_dec.used and preflight_dec.need_web_search and allow_native_search:
                             suggest_web_search = True
+
+                    # 为 Sonnet 日常细节保留独立轻巧槽位（最多 3 条，不挤占 Opus 长期记忆席位）
+                    opus_limit = max(2, int(self.config.top_k_memories) - 2)
+                    opus_recalled = [m for m in recalled if getattr(m, "tier", 2) != 3][:opus_limit]
+                    sonnet_pool = [m for m in recalled if getattr(m, "tier", 2) == 3]
+                    if len(sonnet_pool) < 3 and hybrid_cands:
+                        seen_s = {m.id for m in sonnet_pool}
+                        for cand in hybrid_cands:
+                            if getattr(cand, "tier", 2) == 3 and cand.id not in seen_s and _vec_scores.get(cand.id, 0.0) >= 0.52:
+                                sonnet_pool.append(cand)
+                                seen_s.add(cand.id)
+                                if len(sonnet_pool) >= 3:
+                                    break
+                    recalled = opus_recalled + sonnet_pool[:3]
 
                     # 表情包智能三态节奏控制：
                     # 1) 连续 2 轮已发表情包且开启了间隔限制 -> 第 3 轮硬休息（blocked），防连续刷屏
@@ -1759,6 +1780,8 @@ class RuntimeHub:
                     )
                     if today_special_days and not greeted_today and reply_mentions_special_day_greeting(final_reply, today_special_days):
                         self.store.set_kv(greet_kv_key, "1")
+                    if recalled:
+                        self.store.record_memory_recalls(scope_key, [m.id for m in recalled])
                     memory_op_label = ""
                     memory_saved = False
                     if allow_memory:
@@ -1786,10 +1809,17 @@ class RuntimeHub:
                         if dup_hit is not None:
                             memory_op_label = "语义去重跳过"
                         else:
-                            mem_id = self.store.apply_memory_op(scope_key, op)
+                            default_subj = "佐言" if is_owner else sender_label
+                            mem_id = self.store.apply_memory_op(scope_key, op, default_subject=default_subj)
                             if mem_id is not None:
                                 memory_saved = True
-                                memory_op_label = "更新记忆" if act == "update" else "新增记忆"
+                                tier_tag = str(op.get("tier") or "").strip().lower()
+                                tier_suffix = (
+                                    "(待确认Mythos)"
+                                    if tier_tag == "mythos"
+                                    else (f"({tier_tag.capitalize()})" if tier_tag in ("opus", "sonnet") else "")
+                                )
+                                memory_op_label = ("更新记忆" if act == "update" else "新增记忆") + tier_suffix
                                 if new_mem_vec is not None:
                                     self.store.upsert_memory_vector(
                                         mem_id,
