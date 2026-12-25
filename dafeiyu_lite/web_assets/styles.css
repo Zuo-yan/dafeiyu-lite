@@ -4254,6 +4254,18 @@ body:has(.backdrop.open) { overflow: hidden; }
   gap: 8px;
 }
 
+.world-cascader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.world-cascader-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+}
+
 .int-cache-preview {
   padding: 9px 12px;
   border-radius: 11px;

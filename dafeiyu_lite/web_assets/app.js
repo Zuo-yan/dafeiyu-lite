@@ -50,6 +50,7 @@ const state = {
   intCatalogFilter: 'all',
   intHostLocation: '',
   intRegionDefs: {},
+  cascaderCache: {},
   qrPollTimers: {},
 };
 
@@ -3052,6 +3053,12 @@ function bindEvents() {
     if (rmBtn) { uninstallIntegrationPlugin(rmBtn.dataset.intUninstall); }
   });
   $('integrations-list')?.addEventListener('change', (e) => {
+    const wcSel = e.target.closest('select[data-wc-level]');
+    if (wcSel) {
+      const wrap = wcSel.closest('.world-cascader');
+      if (wrap) handleWorldCascaderChange(wrap, wcSel.dataset.wcLevel || '');
+      return;
+    }
     const provSel = e.target.closest('select[data-int-region-prov]');
     if (provSel) {
       const ref = provSel.dataset.intRegionProv || '';
@@ -3185,6 +3192,26 @@ function renderConfigField(sid, f, currentVal, hostLocation) {
   const key = esc(f.key);
   const id = `int-cfg-${sid}-${key}`;
   const valStr = String(currentVal ?? f.default ?? '');
+  if (f.type === 'world_cascader') {
+    const dataUrl = String(f.data_url || `/api/integrations/${sid}/data/regions`);
+    const showSyncHint = valStr === '__sync_spacetime__';
+    const locLabel = hostLocation || '未填写（可在「合规与护栏 → 时空自知」设置）';
+    return `
+      <div class="world-cascader" data-wc-url="${esc(dataUrl)}" data-wc-value="${esc(valStr)}">
+        <label class="field-label" for="${id}-country">${esc(f.label)}</label>
+        <input id="${id}" type="hidden" data-int-cfg-key="${key}" value="${esc(valStr)}" />
+        <div class="world-cascader-grid">
+          <select id="${id}-country" class="select" aria-label="选择国家或地区" data-wc-level="country">
+            <option value="">加载全球行政区划中…</option>
+          </select>
+          <select class="select" aria-label="选择省或州" data-wc-level="prov" hidden></select>
+          <select class="select" aria-label="选择城市" data-wc-level="city" hidden></select>
+          <select class="select" aria-label="选择区或县" data-wc-level="area" hidden></select>
+        </div>
+        <div class="field-hint" data-int-sync-hint${showSyncHint ? '' : ' hidden'}>当前「时空自知」地点：${esc(locLabel)}</div>
+      </div>
+    `;
+  }
   if (f.type === 'region_select') {
     const regions = Array.isArray(f.regions) ? f.regions : [];
     const refKey = `${sid}:${f.key}`;
@@ -3374,6 +3401,181 @@ function renderIntegrations(data) {
       $('int-np-status').textContent = `当前感知到主人正在播放${appPart}：${songPart}`;
     } else {
       $('int-np-status').textContent = '当前暂无实时播放上报（后续接入网易云/Spotify/本机小助手后自动实时展示）';
+    }
+  }
+  hydrateWorldCascaders();
+}
+
+function parseWcValue(raw, data) {
+  const s = String(raw || '').trim();
+  const cnPca = data?.cn_pca || {};
+  if (!s || s === '__sync_spacetime__') {
+    return { country: s === '__sync_spacetime__' ? '__sync_spacetime__' : 'CN', prov: '北京市', city: '市辖区', area: '' };
+  }
+  if (s.includes('|')) {
+    const parts = s.split('|').map((p) => p.trim());
+    const cc = (parts[0] || '').toUpperCase();
+    if (cc === 'CN') {
+      const prov = parts[1] || '';
+      let city = parts[2] || '';
+      let area = parts[3] || '';
+      const citiesMap = cnPca[prov] || {};
+      if (city && !citiesMap[city] && citiesMap['市辖区'] && (citiesMap['市辖区'] || []).includes(city)) {
+        area = city;
+        city = '市辖区';
+      }
+      return { country: 'CN', prov, city, area };
+    }
+    return { country: cc, prov: parts[1] || '', city: '', area: '' };
+  }
+  // 兼容旧纯文本值（如 "常州"、"北京"、"杭州"）
+  for (const [prov, citiesMap] of Object.entries(cnPca)) {
+    const bareProv = prov.replace(/(省|市|特别行政区|自治区)$/, '');
+    if (s === prov || s === bareProv) {
+      const keys = Object.keys(citiesMap || {});
+      return { country: 'CN', prov, city: keys.includes('市辖区') ? '市辖区' : (keys[0] || ''), area: '' };
+    }
+    for (const [city, areas] of Object.entries(citiesMap || {})) {
+      const bareCity = city.replace(/(市|盟|州|地区)$/, '');
+      if (s === city || s === bareCity) {
+        return { country: 'CN', prov, city, area: '' };
+      }
+      for (const a of (areas || [])) {
+        if (s === a) return { country: 'CN', prov, city, area: a };
+      }
+    }
+  }
+  return { country: 'CN', prov: '北京市', city: '市辖区', area: '', legacyLabel: s };
+}
+
+function fillSelectOptions(sel, items, selected) {
+  sel.innerHTML = items.map((it) => {
+    const v = String(it.value ?? '');
+    const l = String(it.label ?? v);
+    return `<option value="${esc(v)}"${v === selected ? ' selected' : ''}>${esc(l)}</option>`;
+  }).join('');
+}
+
+function applyWorldCascaderUI(wrap, data, selState) {
+  const cSel = wrap.querySelector('[data-wc-level="country"]');
+  const pSel = wrap.querySelector('[data-wc-level="prov"]');
+  const mSel = wrap.querySelector('[data-wc-level="city"]');
+  const aSel = wrap.querySelector('[data-wc-level="area"]');
+  const hiddenInp = wrap.querySelector('input[data-int-cfg-key]');
+  const syncHint = wrap.querySelector('[data-int-sync-hint]');
+  if (!cSel || !pSel || !mSel || !aSel || !hiddenInp) return;
+
+  const countries = Array.isArray(data?.countries) ? data.countries : [];
+  const cnPca = data?.cn_pca || {};
+  const country = selState.country || 'CN';
+  fillSelectOptions(
+    cSel,
+    countries.map((c) => ({ value: c.c, label: c.n })),
+    country,
+  );
+  if (syncHint) syncHint.hidden = country !== '__sync_spacetime__';
+
+  if (country === '__sync_spacetime__') {
+    pSel.hidden = true;
+    mSel.hidden = true;
+    aSel.hidden = true;
+    hiddenInp.value = '__sync_spacetime__';
+    wrap.dataset.wcValue = hiddenInp.value;
+    return;
+  }
+
+  if (country === 'CN') {
+    const provNames = Object.keys(cnPca);
+    const prov = provNames.includes(selState.prov) ? selState.prov : (provNames[0] || '');
+    fillSelectOptions(pSel, provNames.map((p) => ({ value: p, label: p })), prov);
+    pSel.hidden = false;
+
+    const citiesMap = cnPca[prov] || {};
+    const cityKeys = Object.keys(citiesMap);
+    const isDirectMunicipality = cityKeys.length === 1 && cityKeys[0] === '市辖区';
+    if (isDirectMunicipality) {
+      mSel.hidden = true;
+      const areas = citiesMap['市辖区'] || [];
+      const area = areas.includes(selState.area) ? selState.area : '';
+      fillSelectOptions(
+        aSel,
+        [{ value: '', label: '全市（默认）' }, ...areas.map((a) => ({ value: a, label: a }))],
+        area,
+      );
+      aSel.hidden = !areas.length;
+      hiddenInp.value = area ? `CN|${prov}|${area}` : `CN|${prov}`;
+    } else {
+      const city = cityKeys.includes(selState.city) ? selState.city : (cityKeys[0] || '');
+      fillSelectOptions(mSel, cityKeys.map((c) => ({ value: c, label: c })), city);
+      mSel.hidden = !cityKeys.length;
+      const areas = citiesMap[city] || [];
+      const area = areas.includes(selState.area) ? selState.area : '';
+      if (areas.length) {
+        fillSelectOptions(
+          aSel,
+          [{ value: '', label: '全市（默认）' }, ...areas.map((a) => ({ value: a, label: a }))],
+          area,
+        );
+        aSel.hidden = false;
+      } else {
+        aSel.hidden = true;
+      }
+      hiddenInp.value = area ? `CN|${prov}|${city}|${area}` : `CN|${prov}|${city}`;
+    }
+    wrap.dataset.wcValue = hiddenInp.value;
+    return;
+  }
+
+  // 其他国家：展示州/省（若该国有）
+  const cObj = countries.find((c) => c.c === country);
+  const states = Array.isArray(cObj?.s) ? cObj.s : [];
+  mSel.hidden = true;
+  aSel.hidden = true;
+  if (states.length) {
+    const stateNames = states.map((s) => String(s[0] || '')).filter(Boolean);
+    const prov = stateNames.includes(selState.prov) ? selState.prov : stateNames[0];
+    fillSelectOptions(pSel, stateNames.map((n) => ({ value: n, label: n })), prov);
+    pSel.hidden = false;
+    hiddenInp.value = `${country}|${prov}`;
+  } else {
+    pSel.hidden = true;
+    hiddenInp.value = country;
+  }
+  wrap.dataset.wcValue = hiddenInp.value;
+}
+
+function handleWorldCascaderChange(wrap, level) {
+  const url = wrap.dataset.wcUrl || '';
+  const data = state.cascaderCache?.[url];
+  if (!data) return;
+  const cSel = wrap.querySelector('[data-wc-level="country"]');
+  const pSel = wrap.querySelector('[data-wc-level="prov"]');
+  const mSel = wrap.querySelector('[data-wc-level="city"]');
+  const aSel = wrap.querySelector('[data-wc-level="area"]');
+  const next = {
+    country: cSel?.value || 'CN',
+    prov: level === 'country' ? '' : (pSel?.value || ''),
+    city: (level === 'country' || level === 'prov') ? '' : (mSel?.value || ''),
+    area: (level === 'area') ? (aSel?.value || '') : '',
+  };
+  applyWorldCascaderUI(wrap, data, next);
+}
+
+async function hydrateWorldCascaders() {
+  const wraps = [...document.querySelectorAll('.world-cascader')];
+  for (const wrap of wraps) {
+    const url = wrap.dataset.wcUrl || '';
+    if (!url) continue;
+    try {
+      if (!state.cascaderCache[url]) {
+        state.cascaderCache[url] = await api(url);
+      }
+      const data = state.cascaderCache[url];
+      const parsed = parseWcValue(wrap.dataset.wcValue || '', data);
+      applyWorldCascaderUI(wrap, data, parsed);
+    } catch (e) {
+      const cSel = wrap.querySelector('[data-wc-level="country"]');
+      if (cSel) cSel.innerHTML = `<option value="">加载地区数据失败：${esc(e.message)}</option>`;
     }
   }
 }

@@ -3382,26 +3382,32 @@ class CoreTests(unittest.TestCase):
                         await hub.integrations.install_catalog_plugin("weather")
                     self.assertEqual(hub.integrations.list_summary()["installed_count"], 0)
 
-                    # 恢复正确 SHA-256 并从模拟市场按需安装 weather v1.2.0（含 cn_regions.json）
+                    # 恢复正确 SHA-256 并从模拟市场按需安装 weather v1.3.0（含 regions_data.json 与 ATTRIBUTION.md）
                     bad_sha_mode["enabled"] = False
                     await hub.integrations.fetch_catalog(force_remote=True)
                     inst_res = await hub.integrations.install_catalog_plugin("weather")
                     self.assertEqual(inst_res["item"]["service_id"], "weather")
-                    self.assertEqual(inst_res["item"]["plugin_version"], "1.2.0")
+                    self.assertEqual(inst_res["item"]["plugin_version"], "1.3.0")
                     self.assertEqual(inst_res["summary"]["installed_count"], 1)
                     self.assertTrue((rt / "plugins" / "weather" / "plugin.py").is_file())
-                    self.assertTrue((rt / "plugins" / "weather" / "cn_regions.json").is_file())
+                    self.assertTrue((rt / "plugins" / "weather" / "regions_data.json").is_file())
+                    self.assertTrue((rt / "plugins" / "weather" / "ATTRIBUTION.md").is_file())
 
-                    # 校验天气配置为全国省/市二级联动（region_select），且江苏省包含「常州」
+                    # 校验天气配置为全球四级联动（world_cascader）且数据端点可按需返回
                     schema = inst_res["item"]["config_schema"]
-                    self.assertEqual(schema[0]["type"], "region_select")
-                    self.assertIn("regions", schema[0])
-                    js_region = next(r for r in schema[0]["regions"] if r["province"] == "江苏省")
-                    self.assertIn("常州", js_region["cities"])
-                    smart_region = next(r for r in schema[0]["regions"] if r["province"] == "智能联动")
-                    self.assertEqual(smart_region["cities"][0]["value"], "__sync_spacetime__")
+                    self.assertEqual(schema[0]["type"], "world_cascader")
+                    self.assertEqual(schema[0]["data_url"], "/api/integrations/weather/data/regions")
 
                     weather = hub.integrations._services["weather"]
+                    # 海外国家/州 0ms 直出开源内置坐标（无外网请求）
+                    us_lat, us_lon, us_lbl = await weather._resolve_city("US|俄勒冈州")  # type: ignore[attr-defined]
+                    self.assertAlmostEqual(us_lat, 43.9, delta=1.5)
+                    self.assertAlmostEqual(us_lon, -120.5, delta=2.0)
+                    self.assertIn("俄勒冈", us_lbl)
+                    jp_lat, jp_lon, jp_lbl = await weather._resolve_city("JP|东京")  # type: ignore[attr-defined]
+                    self.assertAlmostEqual(jp_lat, 35.68, delta=0.5)
+                    self.assertIn("东京", jp_lbl)
+                    # 中国旧纯文本值与四级结构化值均精确解析
                     cz_lat, cz_lon, cz_label = await weather._resolve_city("常州")  # type: ignore[attr-defined]
                     self.assertAlmostEqual(cz_lat, 31.7736, places=2)
                     self.assertAlmostEqual(cz_lon, 119.9540, places=2)
@@ -3574,6 +3580,15 @@ class CoreTests(unittest.TestCase):
                         self.assertEqual(r_cat.status, 200)
                         d_cat = await r_cat.json()
                         self.assertTrue(any(p["plugin_id"] == "wiki_moegirl" for p in d_cat["plugins"]))
+
+                        # 校验只读行政区划数据端点（缓存头 + 200+ 国家 + 常州武进区/溧阳市）
+                        r_reg = await client.get("/api/integrations/weather/data/regions")
+                        self.assertEqual(r_reg.status, 200)
+                        self.assertIn("max-age=86400", r_reg.headers.get("Cache-Control", ""))
+                        d_reg = await r_reg.json()
+                        self.assertGreaterEqual(len(d_reg["countries"]), 200)
+                        self.assertIn("武进区", d_reg["cn_pca"]["江苏省"]["常州市"])
+                        self.assertIn("溧阳市", d_reg["cn_pca"]["江苏省"]["常州市"])
 
                         # 拦截含路径穿越的恶意 zip
                         evil_buf = io.BytesIO()

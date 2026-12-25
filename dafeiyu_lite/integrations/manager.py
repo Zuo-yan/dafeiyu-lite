@@ -468,6 +468,12 @@ class IntegrationManager:
             self._last_error[service_id] = f"{type(err).__name__}: {err}"
             return {"ok": False, "detail": f"{type(err).__name__}: {err}"}
 
+    def get_service_public_data(self, service_id: str, key: str) -> Any:
+        svc = self._services.get(service_id)
+        if svc is None:
+            raise ValueError(f"未知或未安装的拓展功能: {service_id}")
+        return svc.get_public_data(key)
+
     async def start_qr_login(self, service_id: str) -> dict[str, Any]:
         svc = self._services.get(service_id)
         if svc is None:
