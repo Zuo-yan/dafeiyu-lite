@@ -4198,6 +4198,83 @@ tbody tr:hover td {
 button, label, select { touch-action: manipulation; }
 body:has(.backdrop.open) { overflow: hidden; }
 
+/* ==================== 第三方连接中心 ==================== */
+.integration-safety-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.integrations-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr));
+  gap: 14px;
+}
+
+.integration-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 15px 16px;
+  border-radius: 16px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border-strong);
+}
+
+.integration-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.integration-desc {
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.integration-form-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.int-cache-preview {
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: #ffffff;
+  border: 1px dashed rgba(46, 111, 179, 0.3);
+  font-size: 12.5px;
+  color: var(--accent-hover);
+  line-height: 1.55;
+}
+
+.integrations-planned-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+  gap: 12px;
+}
+
+.integration-planned-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 14px;
+  border-radius: 14px;
+  background: #f9fcff;
+  border: 1px dashed var(--border-strong);
+}
+
+.integration-planned-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-soft);
+  line-height: 1.55;
+}
+
 /* ==================== 响应式适配 ==================== */
 @media (max-width: 1200px) {
   .overview-bento-top {

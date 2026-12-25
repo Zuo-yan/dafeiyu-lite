@@ -11,6 +11,7 @@ const TAB_TITLES = {
   persona: '极简人设工坊',
   stickers: '表情包库',
   memories: '记忆与上下文',
+  integrations: '第三方连接',
   guardrails: '合规与护栏',
   sandbox: '网页试聊沙箱',
   changelog: '版本更新记录',
@@ -256,6 +257,7 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
   if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
+  if (tabName === 'integrations') loadIntegrations();
   if (tabName === 'guardrails') loadGuardrails();
   if (tabName === 'changelog') loadChangelog();
 }
@@ -617,6 +619,9 @@ async function refreshAll({ silent = false } = {}) {
     $('side-model-name').innerHTML = `${brandIconHtml(liveBrand, 'xs')}<span>${esc(displayModel)}</span>`;
     $('side-model-name').title = displayModel;
     $('nav-stk-cnt').textContent = `${s.stickers_enabled}/${s.stickers_total}`;
+    if ($('nav-integrations-cnt') && typeof s.integrations_enabled === 'number') {
+      $('nav-integrations-cnt').textContent = String(s.integrations_enabled);
+    }
 
     // KPI 卡片
     $('kpi-model').innerHTML = `${brandIconHtml(liveBrand, 'sm')}<span class="kpi-model-text">${esc(displayModel)}</span>`;
@@ -2715,7 +2720,9 @@ async function sendSandbox() {
     }
     const win = res.window;
     const winNote = win ? (win.mode === 'delta' ? ` · 增量窗#${win.turns_in_window || 2}` : ' · 新窗首轮') : '';
-    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    const intAct = res.integration_action;
+    const intNote = intAct ? ` · 连接:${intAct.service}.${intAct.action}${intAct.ok ? '' : '(拦截)'}` : '';
+    const metaHtml = `<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(revNote)}${esc(memNote)}</div>`;
     if (bubbles.length > 1) {
       thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
       bubbles.slice(1).forEach((textItem, idx) => {
@@ -3000,6 +3007,16 @@ function bindEvents() {
   $('btn-cred-test-vertex')?.addEventListener('click', () => testGeminiCredentials('vertex_ai'));
   $('btn-cred-clear-vertex')?.addEventListener('click', () => clearGeminiCredentials('vertex_ai'));
   $('btn-changelog-refresh')?.addEventListener('click', () => loadChangelog(true));
+  $('btn-int-refresh')?.addEventListener('click', () => loadIntegrations());
+  $('int-np-allow-group')?.addEventListener('change', (e) => saveNowPlayingPrivacy(e.target.checked));
+  $('integrations-list')?.addEventListener('click', (e) => {
+    const saveBtn = e.target.closest('[data-int-save]');
+    if (saveBtn) { saveIntegrationCard(saveBtn.dataset.intSave); return; }
+    const testBtn = e.target.closest('[data-int-test]');
+    if (testBtn) { testIntegrationCard(testBtn.dataset.intTest); return; }
+    const clearBtn = e.target.closest('[data-int-clear]');
+    if (clearBtn) { clearIntegrationSecrets(clearBtn.dataset.intClear); }
+  });
   $('hdr-version')?.addEventListener('click', () => switchTab('changelog'));
   $('hdr-version')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -3068,6 +3085,217 @@ function bindEvents() {
       savePersona();
     }
   });
+}
+
+/* ==================== 第三方连接中心 ==================== */
+const INT_AUTH_LABEL = {
+  none: '零申请免 Key',
+  api_key: 'API Key / Token',
+  oauth2: '官方 OAuth2',
+  qr_cookie: '控制台扫码',
+};
+
+function renderIntegrations(data) {
+  const items = Array.isArray(data?.items) ? data.items : [];
+  if ($('nav-integrations-cnt')) {
+    $('nav-integrations-cnt').textContent = String(data?.enabled_count ?? 0);
+  }
+  const listEl = $('integrations-list');
+  if (listEl) {
+    if (!items.length) {
+      listEl.innerHTML = '<div class="empty-state">暂无已注册的第三方连接</div>';
+    } else {
+      listEl.innerHTML = items.map((it) => {
+        const sid = esc(it.service_id);
+        const regionTag = it.region === 'cn' ? '国内可用' : '海外直连';
+        const authTag = INT_AUTH_LABEL[it.auth_mode] || it.auth_mode || '标准';
+        const statusCls = it.last_error ? 'warn' : (it.enabled ? 'ok' : '');
+        const statusTxt = it.last_error ? '异常' : (it.enabled ? '已启用' : '未启用');
+        const cfgInputs = (it.config_schema || []).map((f) => {
+          const val = it.config?.[f.key] ?? f.default ?? '';
+          return `
+            <div>
+              <label class="field-label" for="int-cfg-${sid}-${esc(f.key)}">${esc(f.label)}</label>
+              <input id="int-cfg-${sid}-${esc(f.key)}" class="input" type="${f.type === 'number' ? 'number' : 'text'}" data-int-cfg-key="${esc(f.key)}" placeholder="${esc(f.placeholder || '')}" value="${esc(String(val))}" />
+            </div>
+          `;
+        }).join('');
+        const secInputs = (it.secret_fields || []).map((f) => {
+          const masked = it.secrets_masked?.[f.key] || '';
+          return `
+            <div>
+              <label class="field-label" for="int-sec-${sid}-${esc(f.key)}">${esc(f.label)}${masked ? `（已保存：${esc(masked)}）` : ''}</label>
+              <input id="int-sec-${sid}-${esc(f.key)}" class="input tabular" type="password" autocomplete="off" spellcheck="false" data-int-sec-key="${esc(f.key)}" placeholder="${esc(f.placeholder || '留空保存不覆盖已有密钥')}" />
+            </div>
+          `;
+        }).join('');
+        const actsHtml = (it.actions || []).map((a) => {
+          const pLabel = a.permission === 'owner_write' ? '主人写' : (a.permission === 'personal_read' ? '个人读' : '公共查');
+          const pCls = a.permission === 'owner_write' ? 'warn' : (a.permission === 'personal_read' ? 'gemini' : 'ok');
+          return `<span class="badge ${pCls}" title="${esc(a.description)}">${esc(a.name)} · ${pLabel}</span>`;
+        }).join('');
+        const cacheLine = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '启用并保存后将自动后台刷新缓存（可点击下方「测试连通」立即查看）');
+        const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
+        return `
+          <article class="integration-card" data-int-card="${sid}">
+            <div class="integration-card-head">
+              <div>
+                <div class="row" style="gap:6px; flex-wrap:wrap;">
+                  <strong>${esc(it.display_name)}</strong>
+                  <span class="badge ${statusCls}">${statusTxt}</span>
+                  <span class="badge gemini">${regionTag}</span>
+                  <span class="badge">${esc(authTag)}</span>
+                </div>
+                <div class="integration-desc">${esc(it.description)}</div>
+              </div>
+              <label class="toggle-switch" title="启用或停用 ${esc(it.display_name)}">
+                <input id="int-enabled-${sid}" type="checkbox" ${it.enabled ? 'checked' : ''} />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+            <div class="integration-form-body">
+              ${cfgInputs}
+              ${secInputs}
+              ${it.is_personal_ambient ? `
+                <label class="mem-pin-check" style="align-self:flex-start;">
+                  <input id="int-group-${sid}" type="checkbox" ${it.allow_in_group ? 'checked' : ''} />
+                  <span>允许群聊感知状态（关闭时仅主人私聊可见）</span>
+                </label>
+              ` : ''}
+            </div>
+            <div class="int-cache-preview">${esc(cacheLine)}</div>
+            ${actsHtml ? `<div class="row" style="gap:6px; flex-wrap:wrap;">${actsHtml}</div>` : ''}
+            <div class="cred-actions-row">
+              <button type="button" class="btn btn-primary btn-sm" data-int-save="${sid}">保存配置</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-int-test="${sid}">测试连通</button>
+              ${(it.secret_fields || []).length && hasSecrets ? `<button type="button" class="btn btn-danger btn-sm" data-int-clear="${sid}">清除凭据</button>` : ''}
+            </div>
+            <div id="int-test-result-${sid}" class="cred-test-result" hidden></div>
+          </article>
+        `;
+      }).join('');
+    }
+  }
+
+  const np = data?.now_playing || {};
+  if ($('int-np-allow-group')) $('int-np-allow-group').checked = !!np.allow_in_group;
+  if ($('int-np-badge')) {
+    $('int-np-badge').textContent = np.active ? '正在播放' : '未上报';
+    $('int-np-badge').className = `badge ${np.active ? 'ok' : ''}`;
+  }
+  if ($('int-np-status')) {
+    if (np.active && np.title) {
+      const appPart = np.source_app ? `（${np.source_app}）` : '';
+      const songPart = np.artist ? `${np.artist}《${np.title}》` : `《${np.title}》`;
+      $('int-np-status').textContent = `当前感知到主人正在播放${appPart}：${songPart}`;
+    } else {
+      $('int-np-status').textContent = '当前暂无实时播放上报（后续接入网易云/Spotify/本机小助手后自动实时展示）';
+    }
+  }
+
+  const plannedEl = $('integrations-planned-grid');
+  if (plannedEl) {
+    const planned = Array.isArray(data?.planned) ? data.planned : [];
+    plannedEl.innerHTML = planned.map((p) => `
+      <div class="integration-planned-card">
+        <div class="row-between" style="gap:6px;">
+          <strong>${esc(p.display_name)}</strong>
+          <span class="badge ${p.region === 'cn' ? 'gemini' : ''}">${p.region === 'cn' ? '国内' : '海外'}</span>
+        </div>
+        <div class="muted" style="font-size:11.5px;">${esc(p.auth_mode)}</div>
+        <p class="integration-planned-desc">${esc(p.summary)}</p>
+      </div>
+    `).join('');
+  }
+}
+
+async function loadIntegrations() {
+  try {
+    const data = await api('/api/integrations');
+    renderIntegrations(data);
+  } catch (e) {
+    showToast(`加载第三方连接失败：${e.message}`, 'err');
+  }
+}
+
+async function saveIntegrationCard(serviceId) {
+  const card = document.querySelector(`[data-int-card="${serviceId}"]`);
+  if (!card) return;
+  const cfg = {
+    enabled: !!$(`int-enabled-${serviceId}`)?.checked,
+  };
+  const grpEl = $(`int-group-${serviceId}`);
+  if (grpEl) cfg.allow_in_group = !!grpEl.checked;
+  card.querySelectorAll('[data-int-cfg-key]').forEach((inp) => {
+    cfg[inp.dataset.intCfgKey] = inp.value.trim();
+  });
+  const secrets = {};
+  card.querySelectorAll('[data-int-sec-key]').forEach((inp) => {
+    const val = inp.value.trim();
+    if (val) secrets[inp.dataset.intSecKey] = val;
+  });
+  try {
+    const payload = { config: cfg };
+    if (Object.keys(secrets).length) payload.secrets = secrets;
+    const res = await api(`/api/integrations/${encodeURIComponent(serviceId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.summary) renderIntegrations(res.summary);
+    showToast(`已保存「${res.item?.display_name || serviceId}」配置`, 'ok');
+  } catch (e) {
+    showToast(`保存失败：${e.message}`, 'err');
+  }
+}
+
+async function testIntegrationCard(serviceId) {
+  const outEl = $(`int-test-result-${serviceId}`);
+  if (outEl) {
+    outEl.hidden = false;
+    outEl.className = 'cred-test-result';
+    outEl.textContent = '正在测试连通性…';
+  }
+  try {
+    const res = await api(`/api/integrations/${encodeURIComponent(serviceId)}/test`, {
+      method: 'POST',
+    });
+    if (outEl) {
+      outEl.hidden = false;
+      outEl.className = `cred-test-result ${res.ok ? 'ok' : 'err'}`;
+      outEl.textContent = `${res.ok ? '连通成功' : '连通失败'}${res.latency_ms ? `（${res.latency_ms}ms）` : ''}：${res.detail || ''}`;
+    }
+    if (res.ok) await loadIntegrations();
+  } catch (e) {
+    if (outEl) {
+      outEl.hidden = false;
+      outEl.className = 'cred-test-result err';
+      outEl.textContent = `测试请求异常：${e.message}`;
+    }
+  }
+}
+
+async function clearIntegrationSecrets(serviceId) {
+  try {
+    const res = await api(`/api/integrations/${encodeURIComponent(serviceId)}/secrets`, { method: 'DELETE' });
+    if (res.summary) renderIntegrations(res.summary);
+    showToast('已清除该连接的凭据', 'ok');
+  } catch (e) {
+    showToast(`清除失败：${e.message}`, 'err');
+  }
+}
+
+async function saveNowPlayingPrivacy(allowInGroup) {
+  try {
+    await api('/api/integrations/now-playing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allow_in_group: !!allowInGroup }),
+    });
+    showToast(allowInGroup ? '已允许群聊感知实时播放曲目' : '实时播放已收紧为仅主人私聊感知', 'ok');
+  } catch (e) {
+    showToast(`更新实时播放隐私设置失败：${e.message}`, 'err');
+  }
 }
 
 /* ==================== 启动引导 ==================== */

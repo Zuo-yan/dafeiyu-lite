@@ -60,6 +60,14 @@
         </svg>
         <span>记忆与上下文</span>
       </button>
+      <button class="nav-item" data-tab="integrations" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+        </svg>
+        <span>第三方连接</span>
+        <span id="nav-integrations-cnt" class="nav-count tabular">0</span>
+      </button>
       <button class="nav-item" data-tab="sandbox" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>
@@ -1176,6 +1184,51 @@
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- ==================== 6.5 第三方连接中心 ==================== -->
+      <section id="tab-integrations" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">第三方账号与外部 API 连接中心</h2>
+              <div class="card-desc">三级隐私权限保护：公共查询全员可用 · 个人状态默认仅私聊可见（可按应用单独放行群聊） · 所有写操作硬性仅限主人触发</div>
+            </div>
+            <button id="btn-int-refresh" class="btn btn-secondary btn-sm" type="button">刷新状态</button>
+          </div>
+          <div class="integration-safety-strip">
+            <span class="badge ok">独立密钥存储 0600</span>
+            <span class="badge gemini">QQ 出站外链自动防拦截</span>
+            <span class="badge">状态缓存轻注入 · 零阻塞主对话</span>
+          </div>
+          <div id="integrations-list" class="integrations-grid">
+            <div class="empty-state">正在加载已注册的第三方连接…</div>
+          </div>
+        </div>
+
+        <div id="int-now-playing-card" class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">通用实时播放接收口 <span id="int-np-badge" class="badge">未上报</span></h2>
+              <div class="card-desc">预留标准接口 <code>POST /api/integrations/now-playing</code>，后续挂上本机 SMTC 小助手即可通吃网易云 / QQ 音乐 / Apple Music 秒级感知在听曲目（10 分钟未续报自动过期）</div>
+            </div>
+            <label class="mem-pin-check" title="开启后群聊里也能自然提及主人此刻正在播放的歌曲">
+              <input id="int-np-allow-group" type="checkbox" />
+              <span>允许群聊感知实时播放</span>
+            </label>
+          </div>
+          <div id="int-np-status" class="int-cache-preview">当前暂无实时播放上报</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">分阶段接入路线（国内优先 → 海外常用）</h2>
+              <div class="card-desc">严格按单一功能逐站接入并独立提交，每站均可单独启停与控制群聊隐私</div>
+            </div>
+          </div>
+          <div id="integrations-planned-grid" class="integrations-planned-grid"></div>
         </div>
       </section>
 

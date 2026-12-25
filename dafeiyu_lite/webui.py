@@ -152,6 +152,11 @@ class WebUIServer:
         app.router.add_get("/api/vectors/status", self._handle_get_vectors_status)
         app.router.add_post("/api/vectors/rebuild", self._handle_rebuild_vectors)
         app.router.add_get("/api/changelog", self._handle_get_changelog)
+        app.router.add_get("/api/integrations", self._handle_list_integrations)
+        app.router.add_post("/api/integrations/now-playing", self._handle_update_now_playing)
+        app.router.add_post("/api/integrations/{service_id}", self._handle_update_integration)
+        app.router.add_post("/api/integrations/{service_id}/test", self._handle_test_integration)
+        app.router.add_delete("/api/integrations/{service_id}/secrets", self._handle_clear_integration_secrets)
         app.router.add_get("/api/gemini-credentials", self._handle_get_gemini_credentials)
         app.router.add_post("/api/gemini-credentials", self._handle_save_gemini_credentials)
         app.router.add_post("/api/gemini-credentials/test", self._handle_test_gemini_credentials)
@@ -789,6 +794,67 @@ class WebUIServer:
         if not path.is_file():
             raise web.HTTPNotFound(text="更新记录不存在")
         return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+    async def _handle_list_integrations(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.hub.integrations.list_summary())
+
+    async def _handle_update_integration(self, request: web.Request) -> web.Response:
+        service_id = request.match_info["service_id"].strip()
+        body = await request.json() if request.can_read_body else {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status=400)
+        cfg_updates = body.get("config") if isinstance(body.get("config"), dict) else {}
+        sec_updates = body.get("secrets") if isinstance(body.get("secrets"), dict) else None
+        try:
+            item = self.hub.integrations.update_service(
+                service_id,
+                config_updates=cfg_updates,
+                secret_updates=sec_updates,
+            )
+            if item.get("enabled"):
+                try:
+                    await self.hub.integrations.refresh_ambient_caches()
+                    item = self.hub.integrations.get_service_summary(service_id)
+                except Exception:
+                    pass
+            return web.json_response({"ok": True, "item": item, "summary": self.hub.integrations.list_summary()})
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_test_integration(self, request: web.Request) -> web.Response:
+        service_id = request.match_info["service_id"].strip()
+        try:
+            res = await self.hub.integrations.test_service(service_id)
+            return web.json_response(res)
+        except ValueError as err:
+            return web.json_response({"ok": False, "detail": str(err)}, status=404)
+        except Exception as err:
+            return web.json_response({"ok": False, "detail": str(err)}, status=500)
+
+    async def _handle_clear_integration_secrets(self, request: web.Request) -> web.Response:
+        service_id = request.match_info["service_id"].strip()
+        try:
+            item = self.hub.integrations.clear_service_secrets(service_id)
+            return web.json_response({"ok": True, "item": item, "summary": self.hub.integrations.list_summary()})
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=404)
+
+    async def _handle_update_now_playing(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status=400)
+        allow_group = body.get("allow_in_group") if "allow_in_group" in body else None
+        np = self.hub.integrations.update_now_playing(
+            title=str(body.get("title") or ""),
+            artist=str(body.get("artist") or ""),
+            album=str(body.get("album") or ""),
+            source_app=str(body.get("source_app") or ""),
+            playing=bool(body.get("playing", True)),
+            allow_in_group=(bool(allow_group) if allow_group is not None else None),
+        )
+        return web.json_response({"ok": True, "now_playing": np})
 
     async def _handle_get_gemini_credentials(self, _request: web.Request) -> web.Response:
         return web.json_response(self.hub.get_gemini_credentials_summary())
