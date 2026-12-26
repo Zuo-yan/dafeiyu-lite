@@ -1130,6 +1130,9 @@ class LiteStore:
 
     # ---------- 30 秒同群同人图文聚合 ----------
 
+    def discard_pending_media(self, scope_key: str, sender_id: str) -> None:
+        self._pending_media.pop((scope_key, sender_id), None)
+
     def link_pending_media(
         self,
         scope_key: str,
@@ -1187,7 +1190,9 @@ class LiteStore:
 
         # 情况 4：本条是纯文字提问且有看图请求信号（例如“帮我看看刚才发的图”）但当前无图：
         # 不盲目拿别人的图，仅返回文本；若后续 30 秒内同人补发纯图，可接续。
-        if clean_text and any(k in clean_text for k in ("看图", "看看图", "这张图", "刚才那张图", "上面的图", "我发的图")):
+        if clean_text:
+            self._pending_media.pop(key, None)
+        if clean_text and safe_detail(clean_text) and any(k in clean_text for k in ("看图", "看看图", "这张图", "刚才那张图", "上面的图", "我发的图")):
             self._pending_media[key] = PendingMediaEntry(
                 kind="question", urls=(), text=clean_text, created_at=ts
             )
