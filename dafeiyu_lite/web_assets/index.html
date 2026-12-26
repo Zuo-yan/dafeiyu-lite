@@ -3,7 +3,9 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<title>大肥鱼 Lite 控制台 · 潮汐工作台</title>
+<meta name="theme-color" content="#FAF9FF" />
+<title>大肥鱼 Lite 控制台 · Material 3 工作台</title>
+<script src="/assets/md3.js?v=__ASSET_VERSION__"></script>
 <link rel="stylesheet" href="/assets/styles.css?v=__ASSET_VERSION__" />
 </head>
 <body>
@@ -53,6 +55,11 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
           <kbd>Ctrl K</kbd>
         </button>
+          <button id="btn-theme-cycle" class="md3-icon-btn theme-cycle-btn" type="button" aria-label="切换主题模式" title="切换主题：跟随系统">
+            <svg class="theme-ico-auto" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none"/></svg>
+            <svg class="theme-ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+            <svg class="theme-ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>
+          </button>
           <details id="console-controls">
             <summary aria-label="运行状态与偏好" title="运行状态与偏好"><img src="/assets/mascot_avatar.png?v=__ASSET_VERSION__" alt="" /><i></i></summary>
             <div class="control-pop">
@@ -63,6 +70,14 @@
         </button>
         <span id="hdr-qq" class="badge"><span class="dot"></span>QQ 状态加载中</span>
         <span id="hdr-tos" class="badge"><span class="dot"></span>护栏同步中</span>
+              <div class="theme-switcher-box" role="group" aria-label="界面主题模式">
+                <span class="theme-switcher-label">界面主题</span>
+                <div id="theme-switcher" class="theme-segmented">
+                  <button type="button" class="theme-seg-btn active" data-theme-mode="auto" aria-pressed="true">跟随系统</button>
+                  <button type="button" class="theme-seg-btn" data-theme-mode="light" aria-pressed="false">浅色</button>
+                  <button type="button" class="theme-seg-btn" data-theme-mode="dark" aria-pressed="false">深色</button>
+                </div>
+              </div>
               <div class="sidebar-footer">
       <div class="runtime-pill">
         <div class="runtime-pill-top">
