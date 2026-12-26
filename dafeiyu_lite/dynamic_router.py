@@ -10,6 +10,7 @@ from .backends.agy_acp import is_excluded_model, pool_key_for_model
 from .guardrails import QuotaPool, QuotaSnapshot
 
 VALID_DYNAMIC_MODES = ("fixed", "dual", "auto")
+VALID_AUTO_STRATEGIES = ("balanced", "economy", "quality")
 VALID_EFFORT_TARGETS = ("low", "medium", "high", "xhigh", "keep")
 _EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
 _EFFORT_RANK = {"low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
@@ -141,14 +142,35 @@ def _abundant_other_pool(quota_snap: QuotaSnapshot | None, cur_pool: str, cur_pc
     return best
 
 
+_AUTO_STRATEGY_PREFIXES: dict[str, dict[str, tuple[str, ...]]] = {
+    "balanced": {
+        "casual": ("gemini-neon", "gemini-carbon", "claude-sonnet"),
+        "standard": ("gemini-carbon", "gemini-hydrogen", "gemini-helium", "claude-sonnet"),
+        "deep": ("gemini-helium", "gemini-hydrogen", "claude-opus", "claude-sonnet"),
+    },
+    "economy": {
+        "casual": ("gemini-neon", "gemini-carbon", "claude-sonnet"),
+        "standard": ("gemini-neon", "gemini-carbon", "claude-sonnet"),
+        "deep": ("gemini-hydrogen", "gemini-carbon", "gemini-helium", "claude-sonnet"),
+    },
+    "quality": {
+        "casual": ("gemini-hydrogen", "gemini-helium", "gemini-carbon", "claude-sonnet"),
+        "standard": ("gemini-helium", "gemini-hydrogen", "claude-opus", "claude-sonnet"),
+        "deep": ("gemini-helium", "claude-opus", "gemini-hydrogen", "claude-sonnet"),
+    },
+}
+
+
 def _pick_auto_catalog_model(
     *,
     tier: str,
     base_model: str,
     catalog: Mapping[str, str],
     prefer_pool: str = "",
+    strategy: str = "balanced",
+    default_effort: str = "medium",
 ) -> str:
-    """在全自动模式下按任务档位从可用目录中自动挑选合适家族模型（保留用户主模型作为均衡锚点）。"""
+    """在全自动模式下按策略倾向与任务档位从账号可用目录中彻底自动选型（无需人工锚定模型）。"""
     valid = [
         (mid, label)
         for mid, label in catalog.items()
@@ -161,9 +183,18 @@ def _pick_auto_catalog_model(
 
     # 借道时只在目标池内选型，未知型号也不能退回已紧张的原池再报告借道成功。
     if prefer_pool and not any(mid == base_model for mid, _ in valid):
-        base_model = min((mid for mid, _ in valid),
-                         key=lambda mid: (_EFFORT_RANK.get(split_model_effort(mid)[1], 6), mid))
+        base_model = min(
+            (mid for mid, _ in valid),
+            key=lambda mid: (_EFFORT_RANK.get(split_model_effort(mid)[1], 6), mid),
+        )
 
+    clean_strategy = (strategy or "balanced").strip().lower()
+    if clean_strategy not in _AUTO_STRATEGY_PREFIXES:
+        clean_strategy = "balanced"
+    clean_tier = tier if tier in ("casual", "standard", "deep") else "standard"
+    target_effort = (default_effort or "medium").strip().lower()
+    if target_effort not in _EFFORT_RANK:
+        target_effort = "medium"
 
     def _find_prefix(prefixes: tuple[str, ...], effort: str) -> str:
         for pref in prefixes:
@@ -173,16 +204,12 @@ def _pick_auto_catalog_model(
                     return resolve_effort_variant(mid, effort, catalog)
         return ""
 
-    if tier == "casual":
-        # 轻量快速优先：Neon -> Carbon -> 主模型低档
-        hit = _find_prefix(("gemini-neon", "gemini-carbon", "claude-sonnet"), "low")
-        return hit or step_down_effort_to_low(base_model, catalog)
-    if tier == "deep":
-        # 旗舰推理优先：Helium -> Hydrogen -> Opus -> Sonnet -> 主模型高档
-        hit = _find_prefix(("gemini-helium", "gemini-hydrogen", "claude-opus", "claude-sonnet"), "high")
-        return hit or resolve_effort_variant(base_model, "high", catalog)
-    # standard：以用户当前主模型为均衡锚点
-    return base_model
+    prefixes = _AUTO_STRATEGY_PREFIXES[clean_strategy][clean_tier]
+    hit = _find_prefix(prefixes, target_effort)
+    if hit:
+        return hit
+    fallback_mid = base_model if any(mid == base_model for mid, _ in valid) else valid[0][0]
+    return resolve_effort_variant(fallback_mid, target_effort, catalog)
 
 
 @dataclass(slots=True)
@@ -229,6 +256,7 @@ def decide_dynamic_model(
     d2_used: bool = False,
     d2_complexity: str = "",
     d2_confidence: float = 0.0,
+    auto_strategy: str = "balanced",
     dynamic_effort_enabled: bool = True,
     deep_model: str = "",
     deep_threshold: float = 0.68,
@@ -242,13 +270,16 @@ def decide_dynamic_model(
     quota_saver_model: str = "",
     fallback_models: tuple[str, ...] = (),
 ) -> DynamicRoutePlan:
-    """根据所选模式（fixed/dual/auto）、Decision 2 复杂度判别与双池实时配额，确定本轮最优模型与思考档位。"""
+    """根据所选模式（fixed/dual/auto）、策略倾向、动态思考开关与双池实时配额，确定本轮最优模型与思考档位。"""
     clean_mode = (mode or "fixed").strip().lower()
     if clean_mode not in VALID_DYNAMIC_MODES:
         clean_mode = "fixed"
+    clean_strategy = (auto_strategy or "balanced").strip().lower()
+    if clean_strategy not in VALID_AUTO_STRATEGIES:
+        clean_strategy = "balanced"
     clean_base = (base_model or "").strip()
 
-    if clean_mode == "fixed" and not quota_saver_enabled:
+    if clean_mode == "fixed" and not dynamic_effort_enabled and not quota_saver_enabled:
         return DynamicRoutePlan(
             used=False,
             mode="fixed",
@@ -259,11 +290,12 @@ def decide_dynamic_model(
             reason="",
         )
 
-    # 1) 判定任务复杂度（fixed 模式仅走低额度省电，不做复杂度分级）
+    # 1) 判定任务复杂度（dual / auto 始终分类；fixed 在开启动态思考时同样分类以自动调节同家族思考档位）
+    need_complexity = clean_mode in ("dual", "auto") or bool(dynamic_effort_enabled)
     task_level = "standard"
     confidence = 1.0
     source = "fixed"
-    if clean_mode in ("dual", "auto"):
+    if need_complexity:
         if d2_used and d2_complexity in ("casual", "standard", "deep"):
             source = "decision2"
             confidence = float(d2_confidence or 0.0)
@@ -297,25 +329,35 @@ def decide_dynamic_model(
     if clean_mode == "dual":
         if task_level == "deep" and clean_deep:
             chosen = clean_deep
+        elif task_level == "deep":
+            chosen = _pick_auto_catalog_model(
+                tier="deep",
+                base_model=clean_base,
+                catalog=catalog,
+                strategy="balanced",
+                default_effort="medium",
+            )
         else:
             chosen = clean_base
     elif clean_mode == "auto":
-        if task_level == "deep":
-            chosen = clean_deep or _pick_auto_catalog_model(tier="deep", base_model=clean_base, catalog=catalog)
-        elif task_level == "casual":
-            chosen = _pick_auto_catalog_model(tier="casual", base_model=clean_base, catalog=catalog)
-        else:
-            chosen = clean_base
+        # 全权智能调度：彻底去锚定，按策略倾向（均衡/省额/旗舰）从账号目录自动选择三档模型，默认基准中度思考
+        chosen = _pick_auto_catalog_model(
+            tier=task_level,
+            base_model=clean_base,
+            catalog=catalog,
+            strategy=clean_strategy,
+            default_effort="medium",
+        )
 
-    # 3) 按任务档位动态调节同家族思考强度
+    # 3) 全模式通用动态思考强度（默认以 Medium 为中枢，按任务自动调低至 Low 或调高至 High/XHigh，同家族保留热窗）
     effort_applied = ""
-    if clean_mode in ("dual", "auto") and dynamic_effort_enabled:
+    if dynamic_effort_enabled:
         target_eff_map = {
             "casual": casual_effort,
             "standard": standard_effort,
             "deep": deep_effort,
         }
-        desired_eff = str(target_eff_map.get(task_level) or "keep").strip().lower()
+        desired_eff = str(target_eff_map.get(task_level) or "medium").strip().lower()
         if desired_eff != "keep":
             adjusted = resolve_effort_variant(chosen, desired_eff, catalog)
             if adjusted:
@@ -378,14 +420,14 @@ def decide_dynamic_model(
     level_cn = {"casual": "日常闲聊", "standard": "常规问答", "deep": "深度任务"}.get(task_level, task_level)
     src_cn = {"decision2": "D2", "heuristic": "规则", "fixed": "固定"}.get(source, source)
     reason_parts: list[str] = []
-    if clean_mode in ("dual", "auto"):
+    if clean_mode in ("dual", "auto") or dynamic_effort_enabled:
         reason_parts.append(f"{src_cn}:{level_cn}({confidence:.2f})")
     if quota_saver_triggered and quota_saver_detail:
         reason_parts.append(f"省电:{quota_saver_detail}")
     reason = " · ".join(reason_parts)
 
     return DynamicRoutePlan(
-        used=bool(clean_mode != "fixed" or quota_saver_triggered),
+        used=bool(clean_mode != "fixed" or dynamic_effort_enabled or quota_saver_triggered),
         mode=clean_mode,
         selected_model=chosen or clean_base,
         base_model=clean_base,

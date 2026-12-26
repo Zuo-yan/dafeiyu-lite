@@ -41,6 +41,7 @@ from .config import AppConfig, clamp_setting
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .dynamic_router import (
     DynamicRoutePlan,
+    VALID_AUTO_STRATEGIES,
     VALID_DYNAMIC_MODES,
     VALID_EFFORT_TARGETS,
     decide_dynamic_model,
@@ -1938,6 +1939,7 @@ class RuntimeHub:
             "active_cooldowns": cooldowns,
             "dynamic": {
                 "mode": self.config.dynamic_routing_mode,
+                "auto_strategy": self.config.dynamic_auto_strategy,
                 "effort_enabled": self.config.dynamic_effort_enabled,
                 "deep_model": self.config.dynamic_deep_model,
                 "deep_model_label": self._model_display_name(self.config.dynamic_deep_model) if self.config.dynamic_deep_model else "",
@@ -1976,6 +1978,11 @@ class RuntimeHub:
                 if m_val not in VALID_DYNAMIC_MODES:
                     raise ValueError(f"不支持的动态路由模式：{m_val}")
                 self.config.dynamic_routing_mode = m_val
+            if "auto_strategy" in dyn:
+                s_val = str(dyn.get("auto_strategy") or "balanced").strip().lower()
+                if s_val not in VALID_AUTO_STRATEGIES:
+                    raise ValueError(f"不支持的全自动策略倾向：{s_val}")
+                self.config.dynamic_auto_strategy = s_val
             if "effort_enabled" in dyn:
                 self.config.dynamic_effort_enabled = bool(dyn["effort_enabled"])
             for f_name, d_key, label_cn in (
@@ -2414,7 +2421,10 @@ class RuntimeHub:
                     allow_native_search = bool(self.config.web_search_enabled and self.config.backend == "agy_acp")
                     want_dynamic_d2 = bool(
                         self.config.backend == "agy_acp"
-                        and str(self.config.dynamic_routing_mode or "fixed").strip().lower() in ("dual", "auto")
+                        and (
+                            str(self.config.dynamic_routing_mode or "fixed").strip().lower() in ("dual", "auto")
+                            or bool(self.config.dynamic_effort_enabled)
+                        )
                     )
                     preflight_dec = PreflightDecision(used=False)
                     suggest_web_search = False
@@ -2491,6 +2501,7 @@ class RuntimeHub:
                             d2_used=bool(preflight_dec.used),
                             d2_complexity=preflight_dec.task_complexity,
                             d2_confidence=preflight_dec.complexity_confidence,
+                            auto_strategy=self.config.dynamic_auto_strategy,
                             dynamic_effort_enabled=bool(self.config.dynamic_effort_enabled),
                             deep_model=self.config.dynamic_deep_model,
                             deep_threshold=float(self.config.dynamic_deep_threshold),

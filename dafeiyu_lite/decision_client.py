@@ -343,7 +343,10 @@ class GeminiDecisionClient:
                     "才能准确回答，而不仅是闲聊或已知记忆？"
                 ),
             }
-        if str(getattr(self.config, "dynamic_routing_mode", "fixed") or "fixed").strip().lower() in ("dual", "auto"):
+        if (
+            str(getattr(self.config, "dynamic_routing_mode", "fixed") or "fixed").strip().lower() in ("dual", "auto")
+            or bool(getattr(self.config, "dynamic_effort_enabled", False))
+        ):
             questions["task_complexity"] = {
                 "type": "choice",
                 "instructions": "判断当前用户消息所需的推理深度。不要把作为背景的旧对话当成本轮请求。",

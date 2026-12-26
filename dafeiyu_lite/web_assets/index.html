@@ -370,9 +370,9 @@
                 <div class="dyn-mode-body">
                   <div class="dyn-mode-title">
                     <strong>固定单模型</strong>
-                    <span class="dyn-mode-pill">经典稳定</span>
+                    <span class="dyn-mode-pill">语感最稳</span>
                   </div>
-                  <span>全部对话统一走一个模型与思考档位，语感零波动</span>
+                  <span>全天锁定同一模型家族，100% 保留热窗（可搭配动态思考升降）</span>
                 </div>
               </label>
               <label class="dyn-mode-card" data-mode-card="dual">
@@ -382,7 +382,7 @@
                     <strong>双模型分工</strong>
                     <span class="dyn-mode-pill rec">推荐</span>
                   </div>
-                  <span>日常闲聊轻量快回，遇到代码 / 分析 / 长文自动升舱强模型</span>
+                  <span>自定「日常闲聊」与「正经任务」两套模型，遇到重活自动升舱</span>
                 </div>
               </label>
               <label class="dyn-mode-card" data-mode-card="auto">
@@ -390,9 +390,9 @@
                 <div class="dyn-mode-body">
                   <div class="dyn-mode-title">
                     <strong>全权智能调度</strong>
-                    <span class="dyn-mode-pill ai">自动择优</span>
+                    <span class="dyn-mode-pill ai">免选型号</span>
                   </div>
-                  <span>按闲聊 / 常规 / 深度三档自动挑选可用模型与思考强度</span>
+                  <span>彻底免手动锚定，仅选策略倾向即可由系统按目录全自动排班</span>
                 </div>
               </label>
             </div>
@@ -402,19 +402,19 @@
             <!-- 模式专属槽位画布（由 JS 按模式动态渲染 1 槽 / 2 槽 / 3 档路由策略） -->
             <div id="dispatch-stage" class="dispatch-stage" aria-live="polite"></div>
 
-            <!-- 动态思考强度开关条（仅在双模型 / 全权智能调度模式下展示） -->
-            <div id="dispatch-effort-strip" class="dispatch-effort-strip" hidden>
+            <!-- 动态思考强度开关条（全模式通用：默认中度 Medium，按任务动态调低或调高） -->
+            <div id="dispatch-effort-strip" class="dispatch-effort-strip">
               <label class="dispatch-inline-toggle">
                 <input id="dyn-effort-enabled" type="checkbox" checked />
                 <span class="dispatch-inline-copy">
-                  <strong>开启动态思考强度</strong>
-                  <span>同家族在 Low ⇄ Medium ⇄ High 间原地热切（保留增量热窗，不重传上下文）</span>
+                  <strong>开启动态思考强度（默认中度 Medium，按任务自动调低 / 调高）</strong>
+                  <span>全模式通用：轻闲聊自动调低（Low）秒回省额，常规保持中度（Medium），复杂难题自动调高（High / XHigh）；同家族原地热切保留热窗，关闭则锁死所选档位</span>
                 </span>
               </label>
             </div>
 
-            <!-- 高级调度参数（仅在双模型 / 全权智能调度模式下展示，默认折叠） -->
-            <details id="dispatch-advanced-fold" class="advanced-fold dispatch-adv-fold" hidden>
+            <!-- 高级调度参数（默认折叠） -->
+            <details id="dispatch-advanced-fold" class="advanced-fold dispatch-adv-fold">
               <summary class="advanced-fold-summary">
                 <span>高级调度参数（三档思考强度映射 / 升级阈值 / 附图与联网加权）</span>
                 <span class="badge">可选调优</span>
