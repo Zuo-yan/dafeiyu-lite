@@ -4259,6 +4259,16 @@ class LiteStore:
             ).fetchall()
         return [self._row_to_watch_event(r) for r in rows]
 
+    def get_unread_watch_events(self, event_ids: set[int]) -> list[dict]:
+        if not event_ids:
+            return []
+        ids = sorted(event_ids, reverse=True)[:24]
+        marks = ",".join("?" for _ in ids)
+        with closing(self._connect()) as db:
+            return [dict(row) for row in db.execute(
+                f"SELECT id,author,summary FROM watch_events WHERE delivered_via='' AND id IN ({marks})", ids
+            )]
+
     def mark_watch_events_delivered(
         self,
         event_ids: list[int],
