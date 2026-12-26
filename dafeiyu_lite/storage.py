@@ -4182,7 +4182,11 @@ class LiteStore:
         pid = str(plugin_id or "").strip()
         inserted_ids: list[int] = []
         with closing(self._connect()) as db, db:
+            if not db.execute("SELECT 1 FROM watch_tasks WHERE id=? AND plugin_id=?", (task_id, pid)).fetchone():
+                return []
             for ev in events:
+                if not isinstance(ev, dict):
+                    continue
                 uid = str(ev.get("event_uid") or "").strip()
                 summary = str(ev.get("summary") or "").strip()
                 if not uid or not summary:
@@ -4293,6 +4297,20 @@ class LiteStore:
                 [via_clean, ts, *clean_ids],
             )
             return int(cur.rowcount)
+
+    def unread_watch_counts(self) -> dict[int, int]:
+        """按任务统计全部未读，不受列表分页上限影响。"""
+        with closing(self._connect()) as db:
+            return dict(db.execute(
+                "SELECT task_id, COUNT(*) FROM watch_events WHERE delivered_via='' GROUP BY task_id"
+            ))
+
+    def dismiss_all_watch_events(self) -> int:
+        with closing(self._connect()) as db, db:
+            return db.execute(
+                "UPDATE watch_events SET delivered_via='dismissed', delivered_at=? WHERE delivered_via=''",
+                (time.time(),),
+            ).rowcount
 
     def count_unread_watch_events(self, *, plugin_id: str = "") -> int:
         with closing(self._connect()) as db:

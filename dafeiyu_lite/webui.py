@@ -1328,13 +1328,21 @@ class WebUIServer:
         return web.json_response({"ok": True, **self.hub.watch_hub.snapshot(limit_events=24)})
 
     async def _handle_mark_watch_events_read(self, request: web.Request) -> web.Response:
-        body = await request.json() if request.can_read_body else {}
-        ids = body.get("event_ids") if isinstance(body, dict) else None
-        if isinstance(ids, list) and ids:
-            clean_ids = [int(x) for x in ids if str(x).isdigit()]
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "请求内容无效"}, status=400)
+        if body == {}:
+            # 保留控制台原有的全部已读请求。显式空列表只表示没有选中动态。
+            marked = self.hub.store.dismiss_all_watch_events()
         else:
-            clean_ids = [int(ev["id"]) for ev in self.hub.watch_hub.list_events(unread_only=True, limit=100)]
-        marked = self.hub.watch_hub.mark_delivered(clean_ids, via="dismissed")
+            ids = body.get("event_ids") if isinstance(body, dict) else None
+            if not isinstance(ids, list) or len(ids) > 500 or any(
+                type(i) not in (str, int) or not re.fullmatch(r"[0-9]{1,19}", str(i))
+                or not 0 < int(i) < 2**63 for i in ids
+            ):
+                return web.json_response({"ok": False, "error": "无效的动态编号列表"}, status=400)
+            marked = self.hub.watch_hub.mark_delivered([int(i) for i in ids], via="dismissed")
         return web.json_response({"ok": True, "marked": marked, **self.hub.watch_hub.snapshot(limit_events=24)})
 
     async def _handle_self_updater_status(self, _request: web.Request) -> web.Response:

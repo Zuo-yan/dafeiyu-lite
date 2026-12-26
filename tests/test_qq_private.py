@@ -617,6 +617,49 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         self.assertIn("甲" * 179, self.sent[-1][1]["content"])
         self.assertEqual(self.hub.watch_hub.count_unread(), 0)
 
+    async def test_watch_dashboard_counts_and_bulk_read_validation(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.webui import WebUIServer
+
+        self.add_updates(*(f"动态{i}" for i in range(121)))
+        async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:
+            snap = await (await client.get("/api/watch-tasks")).json()
+            self.assertEqual(snap["tasks"][0]["unread_count"], 121)
+            url = "/api/watch-tasks/events/mark-read"
+            self.assertEqual((await client.post(url)).status, 400)
+            for data in ({"event_ids": "bad"}, {"event_ids": [False]}, {"ev_ids": []}, {"event_ids": [2**65]}):
+                self.assertEqual((await client.post(url, json=data)).status, 400)
+            empty = await (await client.post(url, json={"event_ids": []})).json()
+            self.assertEqual(empty["marked"], 0)
+            await self.emit("page", "看看未读动态")
+            data = await (await client.get("/api/watch-tasks")).json()
+            self.assertEqual(data["unread_count"], 118)
+            self.assertEqual(data["tasks"][0]["unread_count"], 118)
+            all_read = await (await client.post(url, json={})).json()
+            self.assertEqual(all_read["marked"], 118)
+            self.assertEqual(all_read["unread_count"], 0)
+            self.assertEqual(all_read["events"][0]["delivered_via"], "chat_query")
+
+    async def test_watch_poll_cannot_reactivate_or_orphan(self):
+        watch = self.hub.watch_hub
+        task = watch.upsert_task(plugin_id="local", task_type="feed", target_key="sea", target_label="sea")
+        tid = task["id"]
+        async def poll(*args):
+            watch.set_task_status(tid, "paused")
+            return {"events": [{"event_uid": "late", "summary": "已暂停"}]}
+        svc = SimpleNamespace(poll_watch_task=poll)
+        mgr = SimpleNamespace(get_service_entry=lambda _: (svc, {"enabled": True}, {}))
+        await watch.poll_due_tasks(mgr)
+        self.assertEqual(watch.get_task(tid)["status"], "paused")
+        self.assertEqual(watch.count_unread(), 0)
+        watch.set_task_status(tid, "active")
+        async def delete(*args):
+            watch.delete_task(tid)
+            return {"events": [{"event_uid": "gone", "summary": "任务已删除"}]}
+        svc.poll_watch_task = delete
+        await watch.poll_due_tasks(mgr)
+        self.assertEqual(watch.count_unread(), 0)
+
 
 class QQProtocol(unittest.IsolatedAsyncioTestCase):
     def test_reference_scene_and_multiple_elements(self):
