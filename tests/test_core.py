@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import unittest
@@ -401,7 +402,7 @@ class CoreTests(unittest.TestCase):
             stk_dir = tmp_path / "stickers"
             data = tmp_path / "data"
             data.mkdir()
-            with sqlite3.connect(data / "MaiBot.db") as db:
+            with closing(sqlite3.connect(data / "MaiBot.db")) as db, db:
                 db.execute("""CREATE TABLE images(id INTEGER PRIMARY KEY, description TEXT,
                     full_path TEXT, query_count INTEGER, image_type TEXT, is_registered INTEGER,
                     is_banned INTEGER, no_file_flag INTEGER)""")

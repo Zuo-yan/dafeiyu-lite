@@ -4055,7 +4055,7 @@ class LiteStore:
         interval = max(60, min(86400, int(poll_interval_sec or 600)))
         params_str = json.dumps(params or {}, ensure_ascii=False)
         cursor_str = json.dumps(cursor or {}, ensure_ascii=False)
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             existing = db.execute(
                 "SELECT * FROM watch_tasks WHERE plugin_id = ? AND task_type = ? AND target_key = ?",
                 (pid, ttype, tkey),
@@ -4087,12 +4087,12 @@ class LiteStore:
         return self._row_to_watch_task(row)
 
     def get_watch_task(self, task_id: int) -> dict[str, Any] | None:
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             row = db.execute("SELECT * FROM watch_tasks WHERE id = ?", (int(task_id),)).fetchone()
         return self._row_to_watch_task(row) if row is not None else None
 
     def get_watch_task_by_target(self, plugin_id: str, task_type: str, target_key: str) -> dict[str, Any] | None:
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             row = db.execute(
                 "SELECT * FROM watch_tasks WHERE plugin_id = ? AND task_type = ? AND target_key = ?",
                 (str(plugin_id or "").strip(), str(task_type or "generic").strip(), str(target_key or "").strip().lower()),
@@ -4109,7 +4109,7 @@ class LiteStore:
             clauses.append("status = ?")
             args.append(str(status).strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             rows = db.execute(
                 f"SELECT * FROM watch_tasks {where} ORDER BY created_at ASC, id ASC",
                 args,
@@ -4154,7 +4154,7 @@ class LiteStore:
             sets.append("last_error = ?")
             args.append(str(last_error)[:240])
         args.append(int(task_id))
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             cur = db.execute(f"UPDATE watch_tasks SET {', '.join(sets)} WHERE id = ?", args)
             if cur.rowcount == 0:
                 return None
@@ -4162,7 +4162,7 @@ class LiteStore:
         return self._row_to_watch_task(row) if row is not None else None
 
     def delete_watch_task(self, task_id: int) -> bool:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("DELETE FROM watch_events WHERE task_id = ?", (int(task_id),))
             cur = db.execute("DELETE FROM watch_tasks WHERE id = ?", (int(task_id),))
             return cur.rowcount > 0
@@ -4181,7 +4181,7 @@ class LiteStore:
         ts = time.time() if now is None else float(now)
         pid = str(plugin_id or "").strip()
         inserted_ids: list[int] = []
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             for ev in events:
                 uid = str(ev.get("event_uid") or "").strip()
                 summary = str(ev.get("summary") or "").strip()
@@ -4257,7 +4257,7 @@ class LiteStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim = max(1, min(100, int(limit or 20)))
         args.append(lim)
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             rows = db.execute(
                 f"SELECT * FROM watch_events {where} ORDER BY created_at DESC, id DESC LIMIT ?",
                 args,
@@ -4287,7 +4287,7 @@ class LiteStore:
         ts = time.time() if now is None else float(now)
         via_clean = str(via or "chat_mention").strip()[:32]
         marks = ",".join("?" for _ in clean_ids)
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             cur = db.execute(
                 f"UPDATE watch_events SET delivered_via = ?, delivered_at = ? WHERE id IN ({marks}) AND delivered_via = ''",
                 [via_clean, ts, *clean_ids],
@@ -4295,7 +4295,7 @@ class LiteStore:
             return int(cur.rowcount)
 
     def count_unread_watch_events(self, *, plugin_id: str = "") -> int:
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             if plugin_id:
                 row = db.execute(
                     "SELECT COUNT(*) AS c FROM watch_events WHERE delivered_via = '' AND plugin_id = ?",
