@@ -6,11 +6,11 @@ from dataclasses import dataclass
 import re
 from typing import Any, Mapping
 
-from .backends.agy_acp import is_excluded_model, pool_key_for_model
+from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
 from .guardrails import QuotaPool, QuotaSnapshot
 
 VALID_DYNAMIC_MODES = ("fixed", "dual", "auto")
-VALID_AUTO_STRATEGIES = ("balanced", "economy", "quality")
+VALID_AUTO_STRATEGIES = ("balanced", "economy", "quality")  # 兼容旧配置读取，auto 模式统一执行均衡排班
 VALID_EFFORT_TARGETS = ("low", "medium", "high", "xhigh", "keep")
 _EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
 _EFFORT_RANK = {"low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
@@ -184,27 +184,94 @@ def _abundant_other_pool(quota_snap: QuotaSnapshot | None, cur_pool: str, cur_pc
     return best
 
 
-# 官方 Antigravity 现役模型等级（从高到低）：
-# - Gemini 池：Gemini 4 Neon（顶配旗舰推理） > Gemini 4 Carbon（前沿重型） > Gemini Helium（最新轻量高速主力）
-#   （Gemini Hydrogen 已被 Helium 迭代，不参与自动路由）
-# - Claude 池：Claude Opus 5.5（旗舰推理） > Claude Sonnet 5.5（均衡主力）
-_AUTO_STRATEGY_PREFIXES: dict[str, dict[str, tuple[str, ...]]] = {
-    "balanced": {
-        "casual": ("gemini-helium", "claude-sonnet"),
-        "standard": ("gemini-carbon", "gemini-helium", "claude-sonnet"),
-        "deep": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium", "claude-sonnet"),
-    },
-    "economy": {
-        "casual": ("gemini-helium", "claude-sonnet"),
-        "standard": ("gemini-helium", "claude-sonnet"),
-        "deep": ("gemini-carbon", "gemini-neon", "gemini-helium", "claude-sonnet"),
-    },
-    "quality": {
-        "casual": ("gemini-carbon", "gemini-helium", "claude-sonnet"),
-        "standard": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium"),
-        "deep": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium"),
-    },
-}
+def _is_superseded_legacy_family(family_id: str, all_families: list[str]) -> bool:
+    """识别已被新一代迭代退场的旧模型家族（如已有 Helium 时的 Hydrogen、已有 4.x/5.x 时的 3.x）。"""
+    low = (family_id or "").lower()
+    norm = re.sub(r"^gemini-\d+(?:[.-]\d+)?-", "gemini-", low)
+    all_norms = [re.sub(r"^gemini-\d+(?:[.-]\d+)?-", "gemini-", f.lower()) for f in all_families]
+    # Gemini Hydrogen 已被 Gemini Helium（或更新的现役多家族）迭代，不参与自动路由
+    if norm == "gemini-hydrogen" and any(n != "gemini-hydrogen" for n in all_norms):
+        return True
+    # Gemini 3.x / 2.x 在账号已有 4.x / 5.x+ 时自动视作退场旧代
+    m = re.match(r"^gemini-(\d+)(?:[.-](\d+))?-", low)
+    if m:
+        major = int(m.group(1))
+        has_newer_major = any(
+            (nm := re.match(r"^gemini-(\d+)(?:[.-](\d+))?-", f.lower())) is not None and int(nm.group(1)) > major
+            for f in all_families
+        )
+        if has_newer_major and major <= 3:
+            return True
+    return False
+
+
+def rank_active_families(
+    catalog: Mapping[str, str],
+    *,
+    prefer_pool: str = "gemini",
+) -> list[str]:
+    """从实时账号目录动态提取并从高到低排列现役模型家族代表 ID（新模型上架/旧模型下架自动适配）。"""
+    ordered = filter_and_sort_models(dict(catalog))
+    valid_ids = list(ordered.keys())
+    if not valid_ids:
+        return []
+
+    pooled = [mid for mid in valid_ids if pool_key_for_model(mid) == prefer_pool] if prefer_pool else valid_ids
+    source_ids = pooled or (valid_ids if not prefer_pool else [])
+    if not source_ids and prefer_pool:
+        return []
+
+    # 每个家族取 1 个代表 ID，保持从高到低的排序顺序
+    family_reps: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for mid in source_ids:
+        fam, _ = split_model_effort(mid)
+        fam_key = fam.lower()
+        if fam_key not in seen:
+            seen.add(fam_key)
+            family_reps.append((fam, mid))
+
+    all_fams = [fam for fam, _ in family_reps]
+    active = [mid for fam, mid in family_reps if not _is_superseded_legacy_family(fam, all_fams)]
+    return active or [mid for _, mid in family_reps]
+
+
+def resolve_auto_balanced_tiers(
+    catalog: Mapping[str, str],
+    *,
+    base_model: str = "",
+    prefer_pool: str = "gemini",
+    default_effort: str = "medium",
+) -> dict[str, str]:
+    """基于实时目录自动计算均衡三档（casual / standard / deep），零硬编码锁死型号名称。
+
+    - 3 个现役家族（如 Neon / Carbon / Helium）：deep=最高旗舰、standard=中段均衡、casual=最快轻量
+    - 4+ 个现役家族（如未来新上 Gemini 5 Xenon）：deep=最新顶配[0]、standard=中段均衡[len//2]、casual=最快现役[-1]
+    - 2 个现役家族（如某中段模型下架）：deep=旗舰[0]、standard=高速[-1]、casual=高速[-1]
+    - 1 个现役家族：三档统一走该现役模型，靠动态思考强度调节快慢与深度
+    """
+    active = rank_active_families(catalog, prefer_pool=prefer_pool)
+    if not active and prefer_pool:
+        active = rank_active_families(catalog, prefer_pool="")
+    if not active:
+        fb = (base_model or "").strip()
+        return {"casual": fb, "standard": fb, "deep": fb}
+
+    deep_rep = active[0]
+    casual_rep = active[-1]
+    if len(active) >= 3:
+        standard_rep = active[len(active) // 2]
+    else:
+        standard_rep = active[-1]
+
+    eff = (default_effort or "medium").strip().lower()
+    if eff not in _EFFORT_RANK:
+        eff = "medium"
+    return {
+        "casual": resolve_effort_variant(casual_rep, eff, catalog),
+        "standard": resolve_effort_variant(standard_rep, eff, catalog),
+        "deep": resolve_effort_variant(deep_rep, eff, catalog),
+    }
 
 
 def _pick_auto_catalog_model(
@@ -216,46 +283,21 @@ def _pick_auto_catalog_model(
     strategy: str = "balanced",
     default_effort: str = "medium",
 ) -> str:
-    """在全自动模式下按策略倾向与任务档位从账号可用目录中彻底自动选型（无需人工锚定模型）。"""
-    valid = [
-        (mid, label)
-        for mid, label in catalog.items()
-        if mid and not is_excluded_model(mid, label)
-    ]
+    """在全自动模式下按账号实时目录自动选型（支持新模型自动上位与旧模型下架无缝适应）。"""
+    _ = strategy  # 自动模式统一采用最优均衡排班，保留入参向后兼容
     if prefer_pool:
-        valid = [(m, l) for m, l in valid if pool_key_for_model(m) == prefer_pool]
-    if not valid:
-        return "" if prefer_pool else base_model
-
-    # 借道时只在目标池内选型，未知型号也不能退回已紧张的原池再报告借道成功。
-    if prefer_pool and not any(mid == base_model for mid, _ in valid):
-        base_model = min(
-            (mid for mid, _ in valid),
-            key=lambda mid: (_EFFORT_RANK.get(split_model_effort(mid)[1], 6), mid),
+        active = rank_active_families(catalog, prefer_pool=prefer_pool)
+        if not active:
+            return ""
+        tiers = resolve_auto_balanced_tiers(
+            catalog, base_model=base_model, prefer_pool=prefer_pool, default_effort=default_effort
         )
-
-    clean_strategy = (strategy or "balanced").strip().lower()
-    if clean_strategy not in _AUTO_STRATEGY_PREFIXES:
-        clean_strategy = "balanced"
+    else:
+        tiers = resolve_auto_balanced_tiers(
+            catalog, base_model=base_model, prefer_pool="gemini", default_effort=default_effort
+        )
     clean_tier = tier if tier in ("casual", "standard", "deep") else "standard"
-    target_effort = (default_effort or "medium").strip().lower()
-    if target_effort not in _EFFORT_RANK:
-        target_effort = "medium"
-
-    def _find_prefix(prefixes: tuple[str, ...], effort: str) -> str:
-        for pref in prefixes:
-            for mid, _ in valid:
-                normalized = re.sub(r"^gemini-\d+(?:\.\d+)?-", "gemini-", mid.lower())
-                if normalized.startswith(pref):
-                    return resolve_effort_variant(mid, effort, catalog)
-        return ""
-
-    prefixes = _AUTO_STRATEGY_PREFIXES[clean_strategy][clean_tier]
-    hit = _find_prefix(prefixes, target_effort)
-    if hit:
-        return hit
-    fallback_mid = base_model if any(mid == base_model for mid, _ in valid) else valid[0][0]
-    return resolve_effort_variant(fallback_mid, target_effort, catalog)
+    return tiers.get(clean_tier) or base_model
 
 
 @dataclass(slots=True)
@@ -322,12 +364,11 @@ def decide_dynamic_model(
     clean_mode = (mode or "fixed").strip().lower()
     if clean_mode not in VALID_DYNAMIC_MODES:
         clean_mode = "fixed"
-    clean_strategy = (auto_strategy or "balanced").strip().lower()
-    if clean_strategy not in VALID_AUTO_STRATEGIES:
-        clean_strategy = "balanced"
+    # 自动模式下动态思考强度强制常开（不可关闭），且统一执行均衡排班
+    effective_effort_enabled = True if clean_mode == "auto" else bool(dynamic_effort_enabled)
     clean_base = (base_model or "").strip()
 
-    if clean_mode == "fixed" and not dynamic_effort_enabled and not quota_saver_enabled:
+    if clean_mode == "fixed" and not effective_effort_enabled and not quota_saver_enabled:
         return DynamicRoutePlan(
             used=False,
             mode="fixed",
@@ -339,7 +380,7 @@ def decide_dynamic_model(
         )
 
     # 1) 判定任务复杂度（dual / auto 始终分类；fixed 在开启动态思考时同样分类以自动调节同家族思考档位）
-    need_complexity = clean_mode in ("dual", "auto") or bool(dynamic_effort_enabled)
+    need_complexity = clean_mode in ("dual", "auto") or effective_effort_enabled
     task_level = "standard"
     confidence = 1.0
     source = "fixed"
@@ -388,19 +429,18 @@ def decide_dynamic_model(
         else:
             chosen = clean_base
     elif clean_mode == "auto":
-        # 全权智能调度：彻底去锚定，按策略倾向（均衡/省额/旗舰）从账号目录自动选择三档模型，默认基准中度思考
+        # 全权智能调度：彻底去锚定，统一基于账号实时目录执行均衡三档排班（新模型上架/下架自动更新）
         chosen = _pick_auto_catalog_model(
             tier=task_level,
             base_model=clean_base,
             catalog=catalog,
-            strategy=clean_strategy,
             default_effort="medium",
         )
 
-    # 3) 两阶段解耦：模型等级路由完成后，再根据本轮任务难度独立调整思考强度（默认中度 Medium，按难度调低 Low 或调高 High/XHigh）
+    # 3) 两阶段解耦：模型等级路由完成后，再根据本轮任务难度独立调整思考强度（自动模式下强制常开，不可关闭）
     effort_applied = ""
     effort_bucket = "medium"
-    if dynamic_effort_enabled:
+    if effective_effort_enabled:
         if d2_used and d2_effort in ("low", "medium", "high"):
             e_conf = float(d2_effort_confidence or 0.0)
             if d2_effort == "high" and e_conf < float(deep_threshold):
@@ -503,14 +543,14 @@ def decide_dynamic_model(
     reason_parts: list[str] = []
     if clean_mode in ("dual", "auto"):
         reason_parts.append(f"{src_cn}:{level_cn}({confidence:.2f})")
-    if dynamic_effort_enabled and effort_applied:
+    if effective_effort_enabled and effort_applied:
         reason_parts.append(f"思考:{effort_applied}")
     if quota_saver_triggered and quota_saver_detail:
         reason_parts.append(f"省电:{quota_saver_detail}")
     reason = " · ".join(reason_parts)
 
     return DynamicRoutePlan(
-        used=bool(clean_mode != "fixed" or dynamic_effort_enabled or quota_saver_triggered),
+        used=bool(clean_mode != "fixed" or effective_effort_enabled or quota_saver_triggered),
         mode=clean_mode,
         selected_model=chosen or clean_base,
         base_model=clean_base,

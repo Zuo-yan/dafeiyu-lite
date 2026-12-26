@@ -390,59 +390,75 @@ const DISPATCH_MODE_LABELS = {
   auto: '全权智能调度',
 };
 
-// 官方 Antigravity 现役模型能力等级（从高到低）：
-// Gemini 池：Neon（旗舰推理） > Carbon（前沿重型） > Helium（最新轻量高速主力）；Hydrogen 已被 Helium 迭代，不参与自动路由
-// Claude 池：Opus 5.5（旗舰推理） > Sonnet 5.5（均衡主力）
-const MODEL_FAMILY_RANK = [
-  { prefix: 'gemini-neon', rank: 10, badge: '旗舰推理' },
-  { prefix: 'gemini-carbon', rank: 20, badge: '前沿重型' },
-  { prefix: 'gemini-argon', rank: 25, badge: '企业旗舰' },
-  { prefix: 'gemini-helium', rank: 30, badge: '高能效主力' },
-  { prefix: 'gemini-hydrogen', rank: 90, badge: '已迭代旧版' },
-  { prefix: 'claude-opus', rank: 10, badge: '旗舰推理' },
-  { prefix: 'claude-sonnet', rank: 20, badge: '均衡主力' },
+// 能力标签展示（排序顺序直接尊重后端按版本代数与 Antigravity 服务端下发的新旧序）
+const MODEL_FAMILY_BADGE_RULES = [
+  { prefix: 'gemini-neon', badge: '旗舰推理' },
+  { prefix: 'gemini-carbon', badge: '前沿重型' },
+  { prefix: 'gemini-argon', badge: '企业旗舰' },
+  { prefix: 'gemini-helium', badge: '高能效主力' },
+  { prefix: 'gemini-hydrogen', badge: '已迭代旧版' },
+  { prefix: 'claude-opus', badge: '旗舰推理' },
+  { prefix: 'claude-sonnet', badge: '均衡主力' },
 ];
 
-function getModelRankMeta(modelId) {
-  const norm = String(modelId || '').toLowerCase().replace(/^gemini-\d+(?:\.\d+)?-/, 'gemini-');
-  for (const item of MODEL_FAMILY_RANK) {
-    if (norm.startsWith(item.prefix)) return item;
+function getModelBadgeText(modelId) {
+  const norm = String(modelId || '').toLowerCase().replace(/^gemini-\d+(?:[.-]\d+)?-/, 'gemini-');
+  for (const item of MODEL_FAMILY_BADGE_RULES) {
+    if (norm.startsWith(item.prefix)) return item.badge;
   }
-  return { prefix: '', rank: 99, badge: '' };
+  return '';
 }
 
-const AUTO_STRATEGY_META = {
-  balanced: {
-    label: '均衡陪伴',
-    tag: '推荐',
-    desc: '闲聊 Helium · 常规 Carbon · 深度 Neon，选定后再按难度调思考',
-    prefixes: {
-      casual: ['gemini-helium', 'claude-sonnet'],
-      standard: ['gemini-carbon', 'gemini-helium', 'claude-sonnet'],
-      deep: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium', 'claude-sonnet'],
-    },
-  },
-  economy: {
-    label: '省额续航',
-    tag: '省额度',
-    desc: '日常与常规主力走 Helium 省额，深度重活升 Carbon 前沿',
-    prefixes: {
-      casual: ['gemini-helium', 'claude-sonnet'],
-      standard: ['gemini-helium', 'claude-sonnet'],
-      deep: ['gemini-carbon', 'gemini-neon', 'gemini-helium', 'claude-sonnet'],
-    },
-  },
-  quality: {
-    label: '品质旗舰',
-    tag: '高质感',
-    desc: '闲聊 Carbon，常规与深度均走 Neon 顶配旗舰（同家族保热窗）',
-    prefixes: {
-      casual: ['gemini-carbon', 'gemini-helium', 'claude-sonnet'],
-      standard: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium'],
-      deep: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium'],
-    },
-  },
-};
+function isLegacyGeminiFamily(modelId, allModels) {
+  const low = String(modelId || '').toLowerCase();
+  const norm = low.replace(/^gemini-\d+(?:[.-]\d+)?-/, 'gemini-');
+  if (norm.startsWith('gemini-hydrogen')) {
+    return allModels.some((m) => !String(m).toLowerCase().replace(/^gemini-\d+(?:[.-]\d+)?-/, 'gemini-').startsWith('gemini-hydrogen'));
+  }
+  const m = low.match(/^gemini-(\d+)(?:[.-](\d+))?-/);
+  if (m && Number(m[1]) <= 3) {
+    return allModels.some((o) => {
+      const om = String(o).toLowerCase().match(/^gemini-(\d+)(?:[.-](\d+))?-/);
+      return om && Number(om[1]) > Number(m[1]);
+    });
+  }
+  return false;
+}
+
+function resolveAutoBalancedPreviewJs(s, effort = 'medium') {
+  const agy = getBackendCatalog(s, 'agy_acp');
+  const serverResolved = s?.routing?.dynamic?.auto_resolved;
+  if (serverResolved && serverResolved.casual?.model && serverResolved.standard?.model && serverResolved.deep?.model) {
+    return {
+      casual: resolveEffortVariantJs(serverResolved.casual.model, effort, agy.models),
+      standard: resolveEffortVariantJs(serverResolved.standard.model, effort, agy.models),
+      deep: resolveEffortVariantJs(serverResolved.deep.model, effort, agy.models),
+    };
+  }
+  const geminiModels = agy.models.filter((m) => getPoolKeyForModel(m) === 'gemini');
+  const poolModels = geminiModels.length ? geminiModels : agy.models;
+  const fams = [];
+  const seen = new Set();
+  for (const mid of poolModels) {
+    const [fam] = splitModelEffortId(mid);
+    const key = fam.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      fams.push(mid);
+    }
+  }
+  const active = fams.filter((mid) => !isLegacyGeminiFamily(mid, fams));
+  const list = active.length ? active : fams;
+  if (!list.length) return { casual: '', standard: '', deep: '' };
+  const deepRep = list[0];
+  const casualRep = list[list.length - 1];
+  const standardRep = list.length >= 3 ? list[Math.floor(list.length / 2)] : list[list.length - 1];
+  return {
+    casual: resolveEffortVariantJs(casualRep, effort, agy.models),
+    standard: resolveEffortVariantJs(standardRep, effort, agy.models),
+    deep: resolveEffortVariantJs(deepRep, effort, agy.models),
+  };
+}
 
 const DISPATCH_EFFORT_LABELS = {
   low: 'Low',
@@ -503,35 +519,18 @@ function resolveEffortVariantJs(modelId, effort, models) {
   return clean;
 }
 
-function pickAutoCatalogModelJs(tier, baseModel, models, effort, strategy = 'balanced') {
-  if (!models.length) return baseModel;
-  const strat = AUTO_STRATEGY_META[strategy] || AUTO_STRATEGY_META.balanced;
-  const targetEff = effort || 'medium';
-  const prefixes = strat.prefixes[tier] || strat.prefixes.standard;
-  for (const pref of prefixes) {
-    for (const mid of models) {
-      const normalized = mid.toLowerCase().replace(/^gemini-\d+(?:\.\d+)?-/, 'gemini-');
-      if (normalized.startsWith(pref)) {
-        return resolveEffortVariantJs(mid, targetEff, models);
-      }
-    }
-  }
-  const fallbackMid = models.includes(baseModel) ? baseModel : models[0];
-  return resolveEffortVariantJs(fallbackMid, targetEff, models);
-}
-
 function buildServerDispatchSnapshot(s) {
   const rt = s?.routing || {};
   const dyn = rt.dynamic || {};
   const backend = s?.backend || 'agy_acp';
   const bInfo = s?.available_backends?.[backend] || {};
   const primaryModel = bInfo.current_model || s?.model || '';
+  const mode = dyn.mode || 'fixed';
   return {
     backend,
     primaryModel,
-    mode: dyn.mode || 'fixed',
-    autoStrategy: dyn.auto_strategy || 'balanced',
-    effortEnabled: dyn.effort_enabled !== false,
+    mode,
+    effortEnabled: mode === 'auto' ? true : dyn.effort_enabled !== false,
     deepModel: dyn.deep_model || '',
     deepThreshold: Number(dyn.deep_threshold ?? 0.68),
     casualEffort: dyn.casual_effort || 'low',
@@ -575,18 +574,15 @@ function computeDispatchDiff(draft, live, s) {
     hasRoutingChange = true;
     items.push(`模式 → ${DISPATCH_MODE_LABELS[draft.mode] || draft.mode}`);
   }
-  if (draft.autoStrategy !== live.autoStrategy) {
-    hasRoutingChange = true;
-    const stName = AUTO_STRATEGY_META[draft.autoStrategy]?.label || draft.autoStrategy;
-    items.push(`全自动策略 → ${stName}`);
-  }
   if (draft.deepModel !== live.deepModel) {
     hasRoutingChange = true;
     items.push(`强模型 → ${draft.deepModel ? getModelDisplayLabel(s, draft.deepModel) : '自动择优'}`);
   }
-  if (draft.effortEnabled !== live.effortEnabled) {
+  const effDraft = draft.mode === 'auto' ? true : !!draft.effortEnabled;
+  const effLive = live.mode === 'auto' ? true : !!live.effortEnabled;
+  if (effDraft !== effLive) {
     hasRoutingChange = true;
-    items.push(`动态思考 → ${draft.effortEnabled ? '开启（默认 Medium）' : '关闭（固定档位）'}`);
+    items.push(`动态思考 → ${effDraft ? '开启（默认 Medium）' : '关闭（固定档位）'}`);
   }
   if (
     Math.abs(Number(draft.deepThreshold) - Number(live.deepThreshold)) > 1e-4
@@ -715,10 +711,9 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
   const badge = $('dyn-status-badge');
   if (badge) {
     const liveMode = live.mode || 'fixed';
-    const stratPart = liveMode === 'auto' ? ` · ${AUTO_STRATEGY_META[live.autoStrategy]?.label || '均衡陪伴'}` : '';
-    const effPart = live.effortEnabled ? ' · 动态思考' : '';
+    const effPart = (liveMode === 'auto' || live.effortEnabled) ? ' · 动态思考' : '';
     const saverPart = live.saverEnabled ? ` · 省电≤${live.saverThresholdPct}%` : '';
-    badge.textContent = `${DISPATCH_MODE_LABELS[liveMode] || liveMode}${stratPart}${effPart}${saverPart}`;
+    badge.textContent = `${DISPATCH_MODE_LABELS[liveMode] || liveMode}${effPart}${saverPart}`;
     badge.className = `badge tabular ${liveMode !== 'fixed' || live.effortEnabled || live.saverEnabled ? 'ok' : ''}`;
   }
   ['fixed', 'dual', 'auto'].forEach((m) => {
@@ -783,13 +778,8 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
       const primaryChanged = draft.backend !== live.backend || draft.primaryModel !== live.primaryModel;
       const deepChanged = draft.deepModel !== live.deepModel;
       const effOn = draft.effortEnabled;
-      const autoDeepPreview = pickAutoCatalogModelJs(
-        'deep',
-        draft.primaryModel,
-        agyCatalog.models,
-        effOn ? draft.deepEffort : 'medium',
-        'balanced',
-      );
+      const autoBalanced = resolveAutoBalancedPreviewJs(s, effOn ? draft.standardEffort : 'medium');
+      const autoDeepPreview = autoBalanced.deep || draft.primaryModel;
       const primaryDisplayId = effOn
         ? resolveEffortVariantJs(draft.primaryModel, draft.standardEffort, agyCatalog.models)
         : draft.primaryModel;
@@ -830,44 +820,20 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
         </div>
       `;
     } else {
-      // 全权智能调度：两阶段解耦——先按策略选现役模型等级（Helium / Carbon / Neon，不含已迭代 Hydrogen），再按本轮难度独立从 Medium 调低/调高思考强度
-      const effOn = draft.effortEnabled;
-      const stratKey = AUTO_STRATEGY_META[draft.autoStrategy] ? draft.autoStrategy : 'balanced';
-      const baseEff = effOn ? draft.standardEffort : 'medium';
-      const casualPreview = pickAutoCatalogModelJs('casual', draft.primaryModel, agyCatalog.models, baseEff, stratKey);
-      const standardPreview = pickAutoCatalogModelJs('standard', draft.primaryModel, agyCatalog.models, baseEff, stratKey);
-      const deepPreview = pickAutoCatalogModelJs('deep', draft.primaryModel, agyCatalog.models, baseEff, stratKey);
-      const dynTag = effOn ? `动态 ${lowEffLabel}⇄${midEffLabel}⇄${highEffLabel}` : '默认 Medium';
-
-      const strategyButtons = Object.entries(AUTO_STRATEGY_META).map(([key, meta]) => {
-        const active = key === stratKey;
-        return `
-          <button type="button" class="auto-strategy-btn ${active ? 'active' : ''}" data-auto-strategy="${esc(key)}" aria-pressed="${active ? 'true' : 'false'}">
-            <span class="auto-strategy-top">
-              <strong>${esc(meta.label)}</strong>
-              <span class="auto-strategy-tag">${esc(meta.tag)}</span>
-            </span>
-            <span class="auto-strategy-desc">${esc(meta.desc)}</span>
-          </button>
-        `;
-      }).join('');
-
+      // 全权智能调度（均衡）：完全由账号实时目录自动分级，新模型上架/下架自动跟进，动态思考常开不可关闭
+      const autoTiers = resolveAutoBalancedPreviewJs(s, draft.standardEffort || 'medium');
+      const dynTag = `动态 ${lowEffLabel}⇄${midEffLabel}⇄${highEffLabel}`;
       stage.innerHTML = `
-        <div class="auto-strategy-panel">
-          <div class="auto-strategy-head">
-            <span class="slot-role-tag">全自动调度倾向（先路由模型等级，再按难度动态调思考）</span>
-            <span class="muted" style="font-size:12px;">仅调度现役 Neon / Carbon / Helium（已跳过旧版 Hydrogen）</span>
-          </div>
-          <div class="auto-strategy-grid" role="group" aria-label="全自动策略倾向">
-            ${strategyButtons}
-          </div>
+        <div class="auto-live-banner">
+          <span class="auto-live-pill">实时目录自适应 · 均衡排班</span>
+          <span>系统每 6 小时及遇目录变动时自动同步账号最新模型（新模型上线自动上位、旧模型下架自动淘汰，已自动跳过旧版 Hydrogen）</span>
         </div>
         <div class="dispatch-stage-grid triple">
           ${renderSlotCardHtml({
             slotKey: 'auto-casual',
             roleTag: '① 日常闲聊档',
-            roleHint: effOn ? `选定后默认 ${midEffLabel}，极简互动降 ${lowEffLabel}、复杂吐槽保中度` : '默认中度思考（Medium）',
-            modelId: casualPreview,
+            roleHint: `自动选用最新高速主力；选定后默认 ${midEffLabel}，极简互动自动调低至 ${lowEffLabel}`,
+            modelId: autoTiers.casual,
             backendKey: 'agy_acp',
             readonly: true,
             effortTag: dynTag,
@@ -875,8 +841,8 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
           ${renderSlotCardHtml({
             slotKey: 'auto-standard',
             roleTag: '② 常规问答档',
-            roleHint: effOn ? `选定后默认 ${midEffLabel}，按问题难度自动调低或调高` : '默认中度思考（Medium）',
-            modelId: standardPreview,
+            roleHint: `自动选用均衡主力；选定后默认 ${midEffLabel}，按具体难度动态调低或调高`,
+            modelId: autoTiers.standard,
             backendKey: 'agy_acp',
             readonly: true,
             effortTag: dynTag,
@@ -884,8 +850,8 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
           ${renderSlotCardHtml({
             slotKey: 'auto-deep',
             roleTag: '③ 深度任务档',
-            roleHint: effOn ? `选定后默认 ${midEffLabel}，高难多步推理自动拉高至 ${highEffLabel}` : '默认中度思考（Medium）',
-            modelId: deepPreview,
+            roleHint: `自动选用当前目录最高旗舰；选定后默认 ${midEffLabel}，高难推理拉高至 ${highEffLabel}`,
+            modelId: autoTiers.deep,
             backendKey: 'agy_acp',
             readonly: true,
             effortTag: dynTag,
@@ -895,11 +861,28 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
     }
   }
 
-  // 4. 动态思考条 & 高级参数折叠区（Google AI Plan 下全模式通用）
+  // 4. 动态思考条 & 高级参数折叠区（自动模式下强制常开、不可关闭）
   const showEffortControls = isAgy;
-  if ($('dispatch-effort-strip')) $('dispatch-effort-strip').hidden = !showEffortControls;
+  const isAutoLocked = isAgy && effectiveMode === 'auto';
+  if ($('dispatch-effort-strip')) {
+    $('dispatch-effort-strip').hidden = !showEffortControls;
+    $('dispatch-effort-strip').classList.toggle('is-locked', isAutoLocked);
+  }
   if ($('dispatch-advanced-fold')) $('dispatch-advanced-fold').hidden = !showEffortControls;
-  if ($('dyn-effort-enabled')) $('dyn-effort-enabled').checked = !!draft.effortEnabled;
+  if ($('dyn-effort-enabled')) {
+    $('dyn-effort-enabled').checked = isAutoLocked ? true : !!draft.effortEnabled;
+    $('dyn-effort-enabled').disabled = isAutoLocked;
+  }
+  if ($('dispatch-effort-title')) {
+    $('dispatch-effort-title').textContent = isAutoLocked
+      ? '动态思考强度已常开（自动模式强制启用 · 默认中度 Medium）'
+      : '路由后再按任务难度动态调思考强度（默认中度 Medium）';
+  }
+  if ($('dispatch-effort-desc')) {
+    $('dispatch-effort-desc').textContent = isAutoLocked
+      ? '自动模式下不可关闭：先按实时目录选定模型等级，再按每条消息难度自动调低（Low）或调高（High / XHigh），同家族原地热切保留热窗'
+      : '先确定本次使用的模型家族，再按该条消息的具体难度自动调低（Low）或调高（High / XHigh）；同家族原地热切保留热窗，关闭则锁死原档';
+  }
   if ($('dyn-effort-casual')) $('dyn-effort-casual').value = draft.casualEffort || 'low';
   if ($('dyn-effort-standard')) $('dyn-effort-standard').value = draft.standardEffort || 'medium';
   if ($('dyn-effort-deep')) $('dyn-effort-deep').value = draft.deepEffort || 'high';
@@ -965,12 +948,12 @@ function renderFailoverSection(s, draft, live) {
           pool: getPoolKeyForModel(mid),
         });
       };
-      const agyCat = getBackendCatalog(s, 'agy_acp');
+      const autoPrev = resolveAutoBalancedPreviewJs(s, draft.standardEffort || 'medium');
       const headModel = (draft.backend === 'agy_acp' && draft.mode === 'auto')
-        ? pickAutoCatalogModelJs('standard', draft.primaryModel, agyCat.models, draft.effortEnabled ? draft.standardEffort : 'medium', draft.autoStrategy)
+        ? (autoPrev.standard || draft.primaryModel)
         : draft.primaryModel;
       const headRole = draft.mode === 'auto'
-        ? `智能常规(${AUTO_STRATEGY_META[draft.autoStrategy]?.label || '均衡'})`
+        ? '智能均衡主档'
         : draft.mode === 'dual' ? '日常主模型' : '主模型';
       pushNode(headModel, headRole);
       pushNode(draft.fallback1, '一级备选');
@@ -1070,10 +1053,9 @@ function renderDispatchSaveBar(draft, live, s) {
   discardBtn.hidden = !diff.hasAnyChange;
   if (!diff.hasAnyChange) {
     const modeName = DISPATCH_MODE_LABELS[live.mode] || live.mode;
-    const effSuffix = live.effortEnabled ? ' · 动态思考(默认 Medium)' : '';
+    const effSuffix = (live.mode === 'auto' || live.effortEnabled) ? ' · 动态思考(默认 Medium)' : '';
     if (live.mode === 'auto') {
-      const stName = AUTO_STRATEGY_META[live.autoStrategy]?.label || '均衡陪伴';
-      summary.innerHTML = `当前已生效：<strong>${esc(modeName)}</strong>（${esc(stName)}）${esc(effSuffix)}`;
+      summary.innerHTML = `当前已生效：<strong>${esc(modeName)}</strong>（均衡自适应）${esc(effSuffix)}`;
     } else {
       const liveLabel = getModelDisplayLabel(s, live.primaryModel, live.backend);
       summary.innerHTML = `当前已生效：<strong>${esc(modeName)}</strong> · 主模型 <strong>${esc(liveLabel || '—')}</strong>${esc(effSuffix)}`;
@@ -1230,13 +1212,11 @@ function openModelPicker(slotKey, triggerEl = null) {
         if (!byFamily.has(item.family)) byFamily.set(item.family, []);
         byFamily.get(item.family).push(item);
       });
-      const sortedFamilies = Array.from(byFamily.entries()).sort(([, varsA], [, varsB]) => {
-        return getModelRankMeta(varsA[0]?.id).rank - getModelRankMeta(varsB[0]?.id).rank;
-      });
-      const rowsHtml = sortedFamilies.map(([familyName, variants]) => {
+      // 保持后端按版本代数与能力层级排好的从高到低顺序，新模型自动靠前
+      const rowsHtml = Array.from(byFamily.entries()).map(([familyName, variants]) => {
         const hasSel = variants.some((v) => v.id === currentVal);
         const famBrand = getModelBrand(variants[0]?.id, 'agy_acp');
-        const tierBadge = getModelRankMeta(variants[0]?.id).badge;
+        const tierBadge = getModelBadgeText(variants[0]?.id);
         const chipsHtml = variants.map((v) => {
           const isSel = v.id === currentVal;
           const isLive = state.status.backend === 'agy_acp' && v.id === livePrimary;
@@ -1318,7 +1298,6 @@ function closeModelPicker() {
 
 function resetDynamicRoutingDefaults() {
   if (!state.dispatchDraft) return;
-  state.dispatchDraft.autoStrategy = 'balanced';
   state.dispatchDraft.effortEnabled = true;
   state.dispatchDraft.casualEffort = 'low';
   state.dispatchDraft.standardEffort = 'medium';
@@ -1329,7 +1308,7 @@ function resetDynamicRoutingDefaults() {
   state.dispatchDraft.saverCrossPool = true;
   state.dispatchDirty = true;
   renderDispatchWorkbench(state.status);
-  showToast('已填入推荐默认值（默认 Medium 中枢 · 均衡陪伴），点击底部「一键应用并保存」生效', 'ok');
+  showToast('已填入推荐默认值（默认 Medium 中枢），点击底部「一键应用并保存」生效', 'ok');
 }
 
 function discardDispatchDraft() {
@@ -1374,8 +1353,7 @@ async function applyDispatchConfig() {
           fallback_2: draft.fallback2 || '',
           dynamic: {
             mode: draft.mode || 'fixed',
-            auto_strategy: draft.autoStrategy || 'balanced',
-            effort_enabled: !!draft.effortEnabled,
+            effort_enabled: draft.mode === 'auto' ? true : !!draft.effortEnabled,
             deep_model: draft.deepModel || '',
             deep_threshold: Number(draft.deepThreshold || 0.68),
             casual_effort: draft.casualEffort || 'low',
@@ -3103,8 +3081,7 @@ function renderModelsSummary() {
     const dyn = s.routing?.dynamic || {};
     const mode = dyn.mode || 'fixed';
     if (mode === 'auto') {
-      const stName = AUTO_STRATEGY_META[dyn.auto_strategy]?.label || '均衡陪伴';
-      primaryEl.textContent = `智能调度 · ${stName}`;
+      primaryEl.textContent = '全权智能调度 · 均衡自适应';
     } else if (mode === 'dual') {
       primaryEl.textContent = `双模型 · ${raw}`;
     } else {
@@ -3964,23 +3941,9 @@ function bindEvents() {
     });
   });
 
-  // 槽位卡片与全自动策略倾向按钮统一事件委托
+  // 槽位卡片统一事件委托 -> 呼出统一模型选择器弹窗
   [$('dispatch-stage'), $('dispatch-saver-slot'), $('dispatch-fallback-slots')].forEach((zone) => {
     zone?.addEventListener('click', (e) => {
-      const stratBtn = e.target.closest('[data-auto-strategy]');
-      if (stratBtn && state.dispatchDraft) {
-        const nextStrat = stratBtn.dataset.autoStrategy;
-        if (AUTO_STRATEGY_META[nextStrat] && state.dispatchDraft.autoStrategy !== nextStrat) {
-          state.dispatchDraft.autoStrategy = nextStrat;
-          state.dispatchDirty = true;
-          renderDispatchWorkbench(state.status);
-          petReact('model_pick', {
-            targetEl: stratBtn,
-            text: `切到「${AUTO_STRATEGY_META[nextStrat].label}」策略啦，三档模型已实时重算！`,
-          });
-        }
-        return;
-      }
       const btn = e.target.closest('[data-pick-slot]');
       if (!btn || btn.disabled) return;
       openModelPicker(btn.dataset.pickSlot, btn);

@@ -1,10 +1,21 @@
 {
-  "current_version": "0.30.0",
+  "current_version": "0.31.0",
   "releases": [
+    {
+      "version": "0.31.0",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "自动模式升级无硬编码「目录实时自适应均衡」、动态思考常开锁死与模型上下架热同步",
+      "highlights": [
+        "重构自动模式底层分级与排序算法（agy_acp.py / dynamic_router.py）：彻底去除硬编码型号锁死，改由账号实时目录按「大版本代数 → 能力层级 → 服务端下发顺序」动态排班（自动过滤 Hydrogen 与旧代模型）；未来新旗舰模型上架即自动上位，旧模型下架无缝自愈",
+        "新增 ACP 零消耗实时目录热刷新机制（refresh_catalog）：服务后台每 6 小时空闲自动同步、点击刷新额度同步、遇到模型下架报错时即时重拉目录，前端三档排班直接消费后端实时计算结果（auto_resolved）",
+        "精简「全权智能调度（最省心）」交互：移除多余的三档策略切换栏，统一采用最优均衡排班，并将自动模式下的动态思考强度设为强制常开不可关闭；同步修复移动端展开高级参数面板时桌宠遮挡下拉框的问题"
+      ]
+    },
     {
       "version": "0.30.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "架构",
       "title": "自动路由剔除旧版 Hydrogen，升级「先选模型等级、再按难度动态调思考」两阶段解耦架构",
       "highlights": [
         "全面剔除已被 Helium 迭代的旧版 Gemini Hydrogen 参与自动路由，现役三档策略完全基于 Neon / Carbon / Helium（+ Claude Opus/Sonnet 跨池）构建：均衡陪伴（Helium / Carbon / Neon）、省额续航（Helium / Helium / Carbon）、品质旗舰（Carbon / Neon / Neon），模型选择器中 Hydrogen 退至底部并标注「已迭代旧版」",

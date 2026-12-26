@@ -289,46 +289,81 @@ class DynamicRouterTests(unittest.TestCase):
         self.assertEqual(p_auto_d.task_level, "deep")
         self.assertEqual(p_auto_d.selected_model, "gemini-4-neon-high")
 
-        # 5) auto 策略倾向对比（economy 省额 Helium / quality 旗舰 Neon）以及关闭动态思考时统一默认 Medium
-        p_auto_eco_std = decide_dynamic_model(
+        # 5) auto 模式强制常开动态思考（即使传入 dynamic_effort_enabled=False 也不关闭），且新模型上架/旧模型下架自动适应
+        p_auto_locked_eff = decide_dynamic_model(
             mode="auto",
-            auto_strategy="economy",
-            base_model="gemini-4-neon-high",
-            catalog=_SAMPLE_CATALOG,
-            quota_snap=q_ok,
-            user_text="推荐一款机械键盘",
-            d2_used=True,
-            d2_complexity="standard",
-            d2_confidence=0.80,
-        )
-        self.assertEqual(p_auto_eco_std.selected_model, "gemini-helium-medium")
-
-        p_auto_qual_std = decide_dynamic_model(
-            mode="auto",
-            auto_strategy="quality",
             base_model="gemini-helium-low",
             catalog=_SAMPLE_CATALOG,
             quota_snap=q_ok,
-            user_text="推荐一款机械键盘",
-            d2_used=True,
-            d2_complexity="standard",
-            d2_confidence=0.80,
-        )
-        self.assertEqual(p_auto_qual_std.selected_model, "gemini-4-neon-medium")
-
-        p_auto_no_dyn_eff = decide_dynamic_model(
-            mode="auto",
-            auto_strategy="balanced",
-            base_model="gemini-helium-low",
-            catalog=_SAMPLE_CATALOG,
-            quota_snap=q_ok,
-            user_text="写一个高性能 SQLite 索引方案",
+            user_text="写一个高性能分布式 SQLite 索引架构重构方案",
             d2_used=True,
             d2_complexity="deep",
             d2_confidence=0.92,
-            dynamic_effort_enabled=False,
+            d2_effort="high",
+            d2_effort_confidence=0.90,
+            dynamic_effort_enabled=False,  # 自动模式下动态思考强制开启，不可关闭
         )
-        self.assertEqual(p_auto_no_dyn_eff.selected_model, "gemini-4-neon-medium")
+        self.assertEqual(p_auto_locked_eff.selected_model, "gemini-4-neon-high")
+
+        # 5b) 模拟未来新旗舰 gemini-5-xenon 上架：零改代码自动上位成为深度档，同时旧代 gemini-3-8-flash 被自动忽略
+        future_catalog = {
+            "gemini-5-xenon-low": "Gemini 5 Xenon (Low)",
+            "gemini-5-xenon-medium": "Gemini 5 Xenon (Medium)",
+            "gemini-5-xenon-high": "Gemini 5 Xenon (High)",
+            "gemini-4-neon-medium": "Gemini Neon (Medium)",
+            "gemini-4-carbon-medium": "Gemini Carbon (Medium)",
+            "gemini-helium-low": "Gemini Helium (Low)",
+            "gemini-helium-medium": "Gemini Helium (Medium)",
+            "gemini-3-8-flash-medium": "Gemini 3.8 Flash (Medium)",
+        }
+        p_future_deep = decide_dynamic_model(
+            mode="auto",
+            base_model="gemini-helium-medium",
+            catalog=future_catalog,
+            quota_snap=q_ok,
+            user_text="帮我重构整套高并发分布式架构",
+            d2_used=True,
+            d2_complexity="deep",
+            d2_confidence=0.95,
+            d2_effort="high",
+            d2_effort_confidence=0.92,
+        )
+        self.assertEqual(p_future_deep.selected_model, "gemini-5-xenon-high")
+
+        p_future_casual = decide_dynamic_model(
+            mode="auto",
+            base_model="gemini-helium-medium",
+            catalog=future_catalog,
+            quota_snap=q_ok,
+            user_text="早安",
+            d2_used=True,
+            d2_complexity="casual",
+            d2_confidence=0.92,
+            d2_effort="low",
+            d2_effort_confidence=0.90,
+        )
+        self.assertEqual(p_future_casual.selected_model, "gemini-helium-low")
+
+        # 5c) 模拟中段 Carbon 下架（仅剩 Neon + Helium）：无缝适应，常规档自然落回 Helium，零报错
+        retired_catalog = {
+            "gemini-4-neon-medium": "Gemini Neon (Medium)",
+            "gemini-4-neon-high": "Gemini Neon (High)",
+            "gemini-helium-low": "Gemini Helium (Low)",
+            "gemini-helium-medium": "Gemini Helium (Medium)",
+        }
+        p_retired_std = decide_dynamic_model(
+            mode="auto",
+            base_model="gemini-4-carbon-medium",
+            catalog=retired_catalog,
+            quota_snap=q_ok,
+            user_text="帮我查一下常州今天天气",
+            d2_used=True,
+            d2_complexity="standard",
+            d2_confidence=0.85,
+            d2_effort="medium",
+            d2_effort_confidence=0.85,
+        )
+        self.assertEqual(p_retired_std.selected_model, "gemini-helium-medium")
 
     def test_quota_saver_two_stages(self) -> None:
         q_tight = _quota(12.0, 40.0, 95.0, 100.0)
@@ -517,7 +552,10 @@ class DynamicRouterTests(unittest.TestCase):
                     d = await r.json()
                     dyn = d["routing"]["dynamic"]
                     self.assertEqual(dyn["mode"], "auto")
-                    self.assertEqual(dyn["auto_strategy"], "quality")
+                    self.assertEqual(dyn["auto_strategy"], "balanced")
+                    self.assertTrue(dyn["effort_enabled"])
+                    self.assertTrue(dyn["effort_locked"])
+                    self.assertIn("auto_resolved", dyn)
                     self.assertEqual(dyn["deep_model"], "claude-opus-5-5-medium")
                     self.assertEqual(dyn["quota_saver_threshold_pct"], 25)
                     self.assertEqual(dyn["quota_saver_model"], "gemini-4-neon-low")
@@ -526,7 +564,7 @@ class DynamicRouterTests(unittest.TestCase):
                 cfg2 = AppConfig(runtime_dir=rt, db_path=rt / "dyn.sqlite3", settings_path=rt / "settings.json")
                 cfg2.load_persisted_settings()
                 self.assertEqual(cfg2.dynamic_routing_mode, "auto")
-                self.assertEqual(cfg2.dynamic_auto_strategy, "quality")
+                self.assertEqual(cfg2.dynamic_auto_strategy, "balanced")
                 self.assertEqual(cfg2.dynamic_deep_model, "claude-opus-5-5-medium")
                 self.assertTrue(cfg2.quota_saver_enabled)
                 self.assertEqual(cfg2.quota_saver_threshold_pct, 25)

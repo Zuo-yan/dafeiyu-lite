@@ -348,7 +348,7 @@ class GeminiDecisionClient:
                 ),
             }
         dyn_mode = str(getattr(self.config, "dynamic_routing_mode", "fixed") or "fixed").strip().lower()
-        dyn_effort = bool(getattr(self.config, "dynamic_effort_enabled", False))
+        dyn_effort = True if dyn_mode == "auto" else bool(getattr(self.config, "dynamic_effort_enabled", False))
         if dyn_mode in ("dual", "auto"):
             questions["task_complexity"] = {
                 "type": "choice",
