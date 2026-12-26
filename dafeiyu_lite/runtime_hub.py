@@ -33,6 +33,12 @@ from .memory_backup import (
 )
 from .config import AppConfig, clamp_setting
 from .decision_client import GeminiDecisionClient, PreflightDecision
+from .dynamic_router import (
+    DynamicRoutePlan,
+    VALID_DYNAMIC_MODES,
+    VALID_EFFORT_TARGETS,
+    decide_dynamic_model,
+)
 from .embedding_client import GeminiEmbeddingClient, content_sha1
 from .guardrails import QuotaSnapshot, RateLimiter
 from .integrations import IntegrationContext, IntegrationHost, IntegrationManager
@@ -1835,6 +1841,22 @@ class RuntimeHub:
                 for m in chain
             ],
             "active_cooldowns": cooldowns,
+            "dynamic": {
+                "mode": self.config.dynamic_routing_mode,
+                "effort_enabled": self.config.dynamic_effort_enabled,
+                "deep_model": self.config.dynamic_deep_model,
+                "deep_model_label": self._model_display_name(self.config.dynamic_deep_model) if self.config.dynamic_deep_model else "",
+                "deep_threshold": self.config.dynamic_deep_threshold,
+                "casual_effort": self.config.dynamic_casual_effort,
+                "standard_effort": self.config.dynamic_standard_effort,
+                "deep_effort": self.config.dynamic_deep_effort,
+                "boost_on_media_search": self.config.dynamic_boost_on_media_search,
+                "quota_saver_enabled": self.config.quota_saver_enabled,
+                "quota_saver_threshold_pct": self.config.quota_saver_threshold_pct,
+                "quota_saver_cross_pool": self.config.quota_saver_cross_pool,
+                "quota_saver_model": self.config.quota_saver_model,
+                "quota_saver_model_label": self._model_display_name(self.config.quota_saver_model) if self.config.quota_saver_model else "",
+            },
         }
 
     def update_routing_config(self, payload: dict) -> dict:
@@ -1851,6 +1873,54 @@ class RuntimeHub:
             setattr(self.config, field_name, val)
         if "cooldown_sec" in payload:
             self.config.model_cooldown_sec = clamp_setting("model_cooldown_sec", int(payload["cooldown_sec"]))
+
+        dyn = payload.get("dynamic")
+        if isinstance(dyn, dict):
+            if "mode" in dyn:
+                m_val = str(dyn.get("mode") or "fixed").strip().lower()
+                if m_val not in VALID_DYNAMIC_MODES:
+                    raise ValueError(f"不支持的动态路由模式：{m_val}")
+                self.config.dynamic_routing_mode = m_val
+            if "effort_enabled" in dyn:
+                self.config.dynamic_effort_enabled = bool(dyn["effort_enabled"])
+            for f_name, d_key, label_cn in (
+                ("dynamic_deep_model", "deep_model", "正经任务强模型"),
+                ("quota_saver_model", "quota_saver_model", "低额度省电模型"),
+            ):
+                if d_key not in dyn:
+                    continue
+                val = str(dyn.get(d_key) or "").strip()
+                if val and is_excluded_model(val):
+                    raise ValueError(f"不能将 Orchestrator 模型 {val} 设为{label_cn}")
+                if val and self.agy_model_catalog and val not in self.agy_model_catalog:
+                    raise ValueError(f"当前账号未提供{label_cn} {val}")
+                setattr(self.config, f_name, val)
+            if "deep_threshold" in dyn:
+                self.config.dynamic_deep_threshold = round(
+                    clamp_setting("dynamic_deep_threshold", float(dyn["deep_threshold"])), 3
+                )
+            for f_name, d_key in (
+                ("dynamic_casual_effort", "casual_effort"),
+                ("dynamic_standard_effort", "standard_effort"),
+                ("dynamic_deep_effort", "deep_effort"),
+            ):
+                if d_key not in dyn:
+                    continue
+                e_val = str(dyn.get(d_key) or "keep").strip().lower()
+                if e_val not in VALID_EFFORT_TARGETS:
+                    raise ValueError(f"无效的思考强度档位：{e_val}")
+                setattr(self.config, f_name, e_val)
+            if "boost_on_media_search" in dyn:
+                self.config.dynamic_boost_on_media_search = bool(dyn["boost_on_media_search"])
+            if "quota_saver_enabled" in dyn:
+                self.config.quota_saver_enabled = bool(dyn["quota_saver_enabled"])
+            if "quota_saver_threshold_pct" in dyn:
+                self.config.quota_saver_threshold_pct = int(
+                    clamp_setting("quota_saver_threshold_pct", int(dyn["quota_saver_threshold_pct"]))
+                )
+            if "quota_saver_cross_pool" in dyn:
+                self.config.quota_saver_cross_pool = bool(dyn["quota_saver_cross_pool"])
+
         self._model_cooldowns.clear()
         self.config.save_persisted_settings()
         return self.get_routing_config()
@@ -1859,11 +1929,20 @@ class RuntimeHub:
         self._model_cooldowns.clear()
         return self.get_routing_config()
 
-    def _build_candidate_models(self, quota_snap: QuotaSnapshot, *, now: float | None = None) -> tuple[list[str], dict[str, str]]:
-        """按「主模型 -> 备选1 -> 保底」构造本轮尝试队列，自动跳过缺额度池并把短熔断模型后置。"""
-        primary = self.config.agy_model
-        if self.config.backend != "agy_acp" or not self.config.model_routing_enabled:
+    def _build_candidate_models(
+        self,
+        quota_snap: QuotaSnapshot,
+        *,
+        primary_override: str = "",
+        now: float | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """按「动态首选 -> 主模型 -> 备选1 -> 保底」构造本轮尝试队列，自动跳过缺额度池并把短熔断模型后置。"""
+        base_primary = self.config.agy_model
+        primary = (primary_override or base_primary).strip() or base_primary
+        if self.config.backend != "agy_acp":
             return [self.current_model_label()], {}
+        if not self.config.model_routing_enabled:
+            return [primary], {}
 
         ts = time.monotonic() if now is None else float(now)
         self._prune_cooldowns(ts)
@@ -1871,7 +1950,7 @@ class RuntimeHub:
             self.backend.model_catalog if isinstance(self.backend, AgyAcpBackend) else {}
         )
         raw_chain: list[str] = []
-        for mid in (primary, self.config.fallback_model_1, self.config.fallback_model_2):
+        for mid in (primary, base_primary, self.config.fallback_model_1, self.config.fallback_model_2):
             m = (mid or "").strip()
             if not m or is_excluded_model(m) or m in raw_chain:
                 continue
@@ -2184,14 +2263,20 @@ class RuntimeHub:
                         assistant_turns_today=assistant_turns_today,
                     )
 
-                    # 前置专用决策（Gemini Decision 2）：单次 ~150ms 并行完成「记忆语义重排 + 原生 search_web 触发建议」
+                    # 前置专用决策（Gemini Decision 2）：单次 ~150ms 并行完成「记忆语义重排 + 原生 search_web 触发建议 + 任务复杂度分级」
                     allow_native_search = bool(self.config.web_search_enabled and self.config.backend == "agy_acp")
+                    want_dynamic_d2 = bool(
+                        self.config.backend == "agy_acp"
+                        and str(self.config.dynamic_routing_mode or "fixed").strip().lower() in ("dual", "auto")
+                    )
                     preflight_dec = PreflightDecision(used=False)
                     suggest_web_search = False
                     search_stage = ""
                     extra_latency_ms = vec_latency_ms
                     recalled = fts_recalled
-                    if self.decision_client.is_available() and (self.config.decision_memory_rerank or allow_native_search):
+                    if self.decision_client.is_available() and (
+                        self.config.decision_memory_rerank or allow_native_search or want_dynamic_d2
+                    ):
                         if hybrid_cands:
                             non_pinned_cands = hybrid_cands
                         else:
@@ -2237,6 +2322,47 @@ class RuntimeHub:
                                 if len(sonnet_pool) >= 3:
                                     break
                     recalled = opus_recalled + sonnet_pool[:3]
+
+                    # 动态模型路由、思考强度自适配与低额度省电降档（agy_acp 生效，优先叠加于三级容灾链之前）
+                    dyn_plan = DynamicRoutePlan(
+                        used=False,
+                        mode="fixed",
+                        selected_model=primary_model,
+                        base_model=primary_model,
+                    )
+                    if self.config.backend == "agy_acp":
+                        live_catalog = self.agy_model_catalog or (
+                            self.backend.model_catalog if isinstance(self.backend, AgyAcpBackend) else {}
+                        )
+                        dyn_plan = decide_dynamic_model(
+                            mode=self.config.dynamic_routing_mode,
+                            base_model=self.config.agy_model,
+                            catalog=live_catalog,
+                            quota_snap=snap,
+                            user_text=text,
+                            has_images=bool(images),
+                            need_web_search=bool(suggest_web_search),
+                            d2_used=bool(preflight_dec.used),
+                            d2_complexity=preflight_dec.task_complexity,
+                            d2_confidence=preflight_dec.complexity_confidence,
+                            dynamic_effort_enabled=bool(self.config.dynamic_effort_enabled),
+                            deep_model=self.config.dynamic_deep_model,
+                            deep_threshold=float(self.config.dynamic_deep_threshold),
+                            casual_effort=self.config.dynamic_casual_effort,
+                            standard_effort=self.config.dynamic_standard_effort,
+                            deep_effort=self.config.dynamic_deep_effort,
+                            boost_on_media_search=bool(self.config.dynamic_boost_on_media_search),
+                            quota_saver_enabled=bool(self.config.quota_saver_enabled),
+                            quota_saver_threshold_pct=int(self.config.quota_saver_threshold_pct),
+                            quota_saver_cross_pool=bool(self.config.quota_saver_cross_pool),
+                            quota_saver_model=self.config.quota_saver_model,
+                            fallback_models=(self.config.fallback_model_1, self.config.fallback_model_2),
+                        )
+                        candidates_models, skip_reasons = self._build_candidate_models(
+                            snap, primary_override=dyn_plan.selected_model
+                        )
+                        if dyn_plan.selected_model:
+                            primary_model = dyn_plan.selected_model
 
                     # 表情包智能三态节奏控制：
                     # 1) 连续 2 轮已发表情包且开启了间隔限制 -> 第 3 轮硬休息（blocked），防连续刷屏
@@ -2779,7 +2905,12 @@ class RuntimeHub:
                 except Exception as err:
                     logger.debug("更新大肥鱼对话心境跳过: %s", err)
 
-                metric_note = f"已路由({primary_model} -> {res.model_name}: {routed_reason})"[:240] if routed_reason else ""
+                note_parts: list[str] = []
+                if dyn_plan.used and dyn_plan.reason:
+                    note_parts.append(f"动态({dyn_plan.reason})")
+                if routed_reason:
+                    note_parts.append(f"已路由({primary_model} -> {res.model_name}: {routed_reason})")
+                metric_note = " · ".join(note_parts)[:240]
                 self.metrics.append(
                     TurnMetric(
                         ts=datetime.datetime.now().strftime("%H:%M:%S"),
@@ -2813,6 +2944,7 @@ class RuntimeHub:
                     "candidate_stickers": len(candidates),
                     "review": review_res.to_dict(),
                     "decision": preflight_dec.to_dict(),
+                    "dynamic_routing": dyn_plan.to_dict(),
                     "integration_action": integration_action_info,
                     "integration_media": integration_media_info,
                     "life_mood": (

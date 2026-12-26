@@ -840,6 +840,106 @@ function renderRouting(s) {
   };
   fillSelect('rt-fallback-1', rt.fallback_1);
   fillSelect('rt-fallback-2', rt.fallback_2);
+  renderDynamicRouting(rt.dynamic, models, agyInfo.model_labels || {});
+}
+
+function syncDynamicModeVisuals() {
+  const mode = document.querySelector('input[name="dyn-mode"]:checked')?.value || 'fixed';
+  const body = $('dyn-routing-body');
+  if (body) body.classList.toggle('is-muted', mode === 'fixed');
+  const saverOn = !!$('dyn-saver-enabled')?.checked;
+  if ($('dyn-saver-threshold')) $('dyn-saver-threshold').disabled = !saverOn;
+  if ($('dyn-saver-cross-pool')) $('dyn-saver-cross-pool').disabled = !saverOn;
+  if ($('dyn-saver-model')) $('dyn-saver-model').disabled = !saverOn || !$('dyn-saver-cross-pool')?.checked;
+}
+
+function renderDynamicRouting(dyn, models, modelLabels) {
+  if (!dyn || typeof dyn !== 'object') return;
+  const mode = dyn.mode || 'fixed';
+  const modeLabels = { fixed: '固定单模型', dual: '双模型分工', auto: '全权决策动态调优' };
+  const badge = $('dyn-status-badge');
+  if (badge) {
+    const saverPart = dyn.quota_saver_enabled ? ` · 省电≤${dyn.quota_saver_threshold_pct ?? 20}%` : '';
+    badge.textContent = `${modeLabels[mode] || mode}${saverPart}`;
+    badge.className = `badge tabular ${mode !== 'fixed' || dyn.quota_saver_enabled ? 'ok' : ''}`;
+  }
+  if (state.dynamicRoutingDirty) return;
+
+  const radio = $(`dyn-mode-${mode}`);
+  if (radio) radio.checked = true;
+  if ($('dyn-effort-enabled')) $('dyn-effort-enabled').checked = dyn.effort_enabled !== false;
+  if ($('dyn-saver-enabled')) $('dyn-saver-enabled').checked = !!dyn.quota_saver_enabled;
+  if ($('dyn-saver-threshold')) $('dyn-saver-threshold').value = String(dyn.quota_saver_threshold_pct ?? 20);
+  if ($('dyn-saver-cross-pool')) $('dyn-saver-cross-pool').checked = dyn.quota_saver_cross_pool !== false;
+  if ($('dyn-effort-casual')) $('dyn-effort-casual').value = dyn.casual_effort || 'low';
+  if ($('dyn-effort-standard')) $('dyn-effort-standard').value = dyn.standard_effort || 'medium';
+  if ($('dyn-effort-deep')) $('dyn-effort-deep').value = dyn.deep_effort || 'high';
+  if ($('dyn-deep-threshold')) $('dyn-deep-threshold').value = String(dyn.deep_threshold ?? 0.68);
+  if ($('dyn-boost-media-search')) $('dyn-boost-media-search').checked = dyn.boost_on_media_search !== false;
+
+  const populateOptSelect = (elId, emptyLabel, selectedVal) => {
+    const sel = $(elId);
+    if (!sel) return;
+    const opts = [`<option value="">${esc(emptyLabel)}</option>`].concat(
+      models.map((mid) => `<option value="${esc(mid)}">${esc(modelLabels[mid] || mid)}</option>`)
+    );
+    sel.innerHTML = opts.join('');
+    sel.value = selectedVal || '';
+  };
+  populateOptSelect('dyn-deep-model', '（自动择优旗舰模型 / 同主模型高档）', dyn.deep_model);
+  populateOptSelect('dyn-saver-model', '（自动压低档位或借道富余池）', dyn.quota_saver_model);
+  syncDynamicModeVisuals();
+}
+
+function resetDynamicRoutingDefaults() {
+  if ($('dyn-effort-enabled')) $('dyn-effort-enabled').checked = true;
+  if ($('dyn-effort-casual')) $('dyn-effort-casual').value = 'low';
+  if ($('dyn-effort-standard')) $('dyn-effort-standard').value = 'medium';
+  if ($('dyn-effort-deep')) $('dyn-effort-deep').value = 'high';
+  if ($('dyn-deep-threshold')) $('dyn-deep-threshold').value = '0.68';
+  if ($('dyn-boost-media-search')) $('dyn-boost-media-search').checked = true;
+  if ($('dyn-saver-threshold')) $('dyn-saver-threshold').value = '20';
+  if ($('dyn-saver-cross-pool')) $('dyn-saver-cross-pool').checked = true;
+  state.dynamicRoutingDirty = true;
+  syncDynamicModeVisuals();
+  showToast('已填入推荐动态调度默认值，点击「保存动态调度」生效', 'ok');
+}
+
+async function saveDynamicRoutingConfig() {
+  const btn = $('btn-save-dynamic-routing');
+  if (btn) btn.disabled = true;
+  try {
+    const mode = document.querySelector('input[name="dyn-mode"]:checked')?.value || 'fixed';
+    await api('/api/routing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dynamic: {
+          mode,
+          effort_enabled: !!$('dyn-effort-enabled')?.checked,
+          deep_model: $('dyn-deep-model')?.value || '',
+          deep_threshold: Number($('dyn-deep-threshold')?.value || 0.68),
+          casual_effort: $('dyn-effort-casual')?.value || 'low',
+          standard_effort: $('dyn-effort-standard')?.value || 'medium',
+          deep_effort: $('dyn-effort-deep')?.value || 'high',
+          boost_on_media_search: !!$('dyn-boost-media-search')?.checked,
+          quota_saver_enabled: !!$('dyn-saver-enabled')?.checked,
+          quota_saver_threshold_pct: Number($('dyn-saver-threshold')?.value || 20),
+          quota_saver_cross_pool: !!$('dyn-saver-cross-pool')?.checked,
+          quota_saver_model: $('dyn-saver-model')?.value || '',
+        },
+      }),
+    });
+    state.dynamicRoutingDirty = false;
+    showToast('动态模型调度与省电策略已保存生效', 'ok');
+    await refreshAll({ silent: true });
+    petReact('routing_saved', { targetEl: btn });
+  } catch (e) {
+    showToast(`保存动态调度失败：${e.message}`, 'err');
+    petReact('error', { targetEl: btn });
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function saveRoutingConfig() {
@@ -3062,6 +3162,8 @@ async function sendSandbox() {
     const moodNote = (lm && lm.mood_label)
       ? ` · 心境:${lm.mood_label}${lm.reason ? `(${lm.reason})` : ''}`
       : '';
+    const dr = res.dynamic_routing;
+    const dynNote = (dr && dr.used && dr.reason) ? ` · 动态[${dr.reason}]` : '';
     const traceList = Array.isArray(res.integrations_trace) ? res.integrations_trace : [];
     const hasActivePlugin = traceList.some((t) => t && (t.kind === 'action' || t.kind === 'enriched'));
     const hasWebSearch = !!(res.web_search && res.web_search.ok);
@@ -3077,7 +3179,7 @@ async function sendSandbox() {
       capParts.push('<span class="badge" title="本轮未调用拓展插件与原生联网">纯模型推理</span>');
     }
     const capStripHtml = `<div class="sb-cap-strip">${capParts.join('')}</div>`;
-    const metaHtml = `${capStripHtml}<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(moodNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    const metaHtml = `${capStripHtml}<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)}${esc(dynNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(moodNote)}${esc(revNote)}${esc(memNote)}</div>`;
     if (bubbles.length > 1) {
       thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
       bubbles.slice(1).forEach((textItem, idx) => {
@@ -3186,6 +3288,14 @@ function bindEvents() {
 
   $('btn-switch-backend').addEventListener('click', applyBackendSwitch);
   $('btn-save-routing').addEventListener('click', saveRoutingConfig);
+  $('btn-save-dynamic-routing')?.addEventListener('click', saveDynamicRoutingConfig);
+  $('btn-dyn-reset-defaults')?.addEventListener('click', resetDynamicRoutingDefaults);
+  ['dyn-mode-fixed', 'dyn-mode-dual', 'dyn-mode-auto', 'dyn-deep-model', 'dyn-effort-enabled', 'dyn-saver-enabled', 'dyn-saver-threshold', 'dyn-saver-cross-pool', 'dyn-saver-model', 'dyn-effort-casual', 'dyn-effort-standard', 'dyn-effort-deep', 'dyn-deep-threshold', 'dyn-boost-media-search'].forEach((id) => {
+    $(id)?.addEventListener('change', () => {
+      state.dynamicRoutingDirty = true;
+      syncDynamicModeVisuals();
+    });
+  });
   ['rt-enabled', 'rt-fallback-1', 'rt-fallback-2'].forEach((id) => $(id).addEventListener('change', (e) => {
     state.routingDirty = true;
     petReact('routing_edit', { targetEl: e.target });

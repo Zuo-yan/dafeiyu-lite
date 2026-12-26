@@ -43,6 +43,18 @@ PERSISTED_FIELDS = (
     "fallback_model_1",
     "fallback_model_2",
     "model_cooldown_sec",
+    "dynamic_routing_mode",
+    "dynamic_effort_enabled",
+    "dynamic_deep_model",
+    "dynamic_deep_threshold",
+    "dynamic_casual_effort",
+    "dynamic_standard_effort",
+    "dynamic_deep_effort",
+    "dynamic_boost_on_media_search",
+    "quota_saver_enabled",
+    "quota_saver_threshold_pct",
+    "quota_saver_cross_pool",
+    "quota_saver_model",
     "strict_tos_mode",
     "max_turns",
     "top_k_memories",
@@ -113,6 +125,8 @@ _SETTING_BOUNDS = {
     "consolidate_min_delta": (5, 200),
     "proactive_festival_hour": (0, 23),
     "memory_auto_backup_keep": (1, 7),
+    "dynamic_deep_threshold": (0.4, 0.95),
+    "quota_saver_threshold_pct": (5, 50),
     "decision_rewrite_threshold": (0.1, 0.99),
     "web_search_threshold": (0.1, 0.99),
     "episode_min_score": (0.1, 0.99),
@@ -268,6 +282,20 @@ class AppConfig:
     fallback_model_1: str = field(default_factory=lambda: os.environ.get("DAFEIYU_FALLBACK_MODEL_1", "claude-sonnet-5-5-low"))
     fallback_model_2: str = field(default_factory=lambda: os.environ.get("DAFEIYU_FALLBACK_MODEL_2", "gemini-4-hydrogen-low"))
     model_cooldown_sec: int = 120
+
+    # 智能动态模型调度、思考强度自适配与低额度省电降档（fixed | dual | auto）
+    dynamic_routing_mode: str = "fixed"
+    dynamic_effort_enabled: bool = True
+    dynamic_deep_model: str = ""
+    dynamic_deep_threshold: float = 0.68
+    dynamic_casual_effort: str = "low"
+    dynamic_standard_effort: str = "medium"
+    dynamic_deep_effort: str = "high"
+    dynamic_boost_on_media_search: bool = True
+    quota_saver_enabled: bool = False
+    quota_saver_threshold_pct: int = 20
+    quota_saver_cross_pool: bool = True
+    quota_saver_model: str = ""
 
     # 后置质检门控配置（off | smart | always）：仅使用 Decision 2 判定，发现问题直接打回原主力模型自修 1 次
     post_review_mode: str = field(default_factory=lambda: os.environ.get("DAFEIYU_POST_REVIEW_MODE", "smart"))
