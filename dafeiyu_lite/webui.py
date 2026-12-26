@@ -198,6 +198,7 @@ class WebUIServer:
         app.router.add_post("/api/life/reroll", self._handle_life_reroll)
         app.router.add_post("/api/life/settings", self._handle_life_settings)
         app.router.add_post("/api/life/meeting/confirm", self._handle_confirm_meeting)
+        app.router.add_post("/api/life/deployed/confirm", self._handle_confirm_deployed)
         app.router.add_post("/api/sandbox/chat", self._handle_sandbox_chat)
         return app
 
@@ -1349,6 +1350,15 @@ class WebUIServer:
     async def _handle_confirm_meeting(self, request: web.Request) -> web.Response:
         try:
             result = self.hub.confirm_first_meeting(await request.json())
+            return web.json_response(result)
+        except MeetingConflict as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_confirm_deployed(self, request: web.Request) -> web.Response:
+        try:
+            result = self.hub.confirm_deployed_date(await request.json())
             return web.json_response(result)
         except MeetingConflict as err:
             return web.json_response({"ok": False, "error": str(err)}, status=409)

@@ -4498,6 +4498,7 @@ function bindEvents() {
   $('btn-life-reroll')?.addEventListener('click', () => rerollLifeSchedule(false));
   $('btn-life-llm-enrich')?.addEventListener('click', () => rerollLifeSchedule(true));
   $('btn-confirm-meeting')?.addEventListener('click', confirmFirstMeeting);
+  $('btn-confirm-deployed')?.addEventListener('click', confirmDeployedDate);
   $('sb-scope')?.addEventListener('change', updateSandboxPersistence);
   $('bond-form')?.addEventListener('submit', saveBondSettings);
   $('bond-form')?.addEventListener('input', (event) => {
@@ -4506,12 +4507,18 @@ function bindEvents() {
       $('btn-confirm-meeting').textContent = input.value === input.dataset.observed ? '确认并锁定' : '校正并锁定';
       return;
     }
+    if (event.target.id === 'bond-deployed-input') {
+      const input = event.target;
+      if ($('btn-confirm-deployed') && !input.disabled) {
+        $('btn-confirm-deployed').textContent = input.value === input.dataset.observed ? '确认并锁定' : '校正并锁定';
+      }
+      return;
+    }
     event.currentTarget.dataset.dirty = 'true';
     $('btn-bond-save').disabled = false;
     updateBondGuide();
   });
   $('btn-life-save-settings')?.addEventListener('click', saveLifeSettings);
-  $('life-enabled')?.addEventListener('change', saveLifeSettings);
   $('life-interact-bar')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-life-act]');
     if (btn) interactWithLife(btn.dataset.lifeAct, btn);
@@ -6187,7 +6194,7 @@ function updateCognitionSliderLabels() {
   if (sp !== 'default') overrides += 1;
   const li = $('cog-tune-life-influence')?.value || 'gentle';
   if (li !== 'gentle') overrides += 1;
-  if ($('cog-tune-proactive-care')?.checked) overrides += 1;
+  if ($('cog-tune-proactive-care') && !$('cog-tune-proactive-care').checked) overrides += 1;
   if (($('cog-tune-directives')?.value || '').trim()) overrides += 1;
 
   const stBadge = $('cog-tuning-status-badge');
@@ -6209,7 +6216,7 @@ function resetCognitionTuningDefaults() {
   if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = 'default';
   if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = 'default';
   if ($('cog-tune-life-influence')) $('cog-tune-life-influence').value = 'gentle';
-  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = false;
+  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = true;
   if ($('cog-tune-directives')) $('cog-tune-directives').value = '';
   updateCognitionSliderLabels();
   showToast('已全部恢复为「跟随人设卡默认」，保存后生效', 'ok');
@@ -6291,18 +6298,84 @@ function renderFirstMeeting(cal) {
     : '主人首次发来 QQ 消息后，自动记录初识日期。网页试聊不计入。';
 }
 
+async function confirmDeployedDate() {
+  const input = $('bond-deployed-input');
+  const button = $('btn-confirm-deployed');
+  if (!input || !button || button.disabled || input.disabled || !input.dataset.observed) return;
+  if (!input.value) {
+    showToast('请先选择上线日期', 'err');
+    input.focus();
+    return;
+  }
+  if (!input.reportValidity()) return;
+  const observed = input.dataset.observed;
+  const chosen = input.value;
+  const changed = chosen !== observed;
+  const ok = await askConfirm({
+    title: changed ? '校正并锁定上线日期' : '确认上线日期',
+    desc: (changed ? '将默认上线日期 ' + observed + ' 校正为 ' : '将上线日期定为 ') +
+      chosen + '。确认后永久锁定，无法再次更改，恢复备份也不会改写这个日期。',
+    okText: '确认并锁定',
+    danger: true,
+  });
+  if (!ok) return;
+  button.disabled = true;
+  try {
+    const res = await api('/api/life/deployed/confirm', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ observed, chosen, confirm: true }),
+    });
+    if (state.cognitionSnap) state.cognitionSnap.life = res.life;
+    renderLifePanel(res.life);
+    showToast('上线日期已锁定为 ' + res.life.companion.deployed, 'ok');
+  } catch (e) {
+    button.disabled = false;
+    showToast(e.message || '确认失败，请重新核对', 'err');
+    try {
+      const fresh = await api('/api/cognition');
+      if (fresh.life) renderLifePanel(fresh.life);
+    } catch {}
+  }
+}
+
+function renderDeployedDate(cal) {
+  const input = $('bond-deployed-input');
+  const button = $('btn-confirm-deployed');
+  const info = $('bond-deployed-info');
+  if (!input || !button || !info) return;
+  const locked = !!cal.deployed_locked;
+  const effective = cal.deployed || cal.today || '';
+  const ready = !!effective && !locked;
+  if (locked) input.type = 'text';
+  else if (input.type !== 'date') input.type = 'date';
+  if (!ready || input.dataset.observed !== effective || !input.value) {
+    input.value = effective;
+  }
+  input.max = cal.today || '';
+  input.dataset.observed = effective;
+  input.disabled = !ready;
+  button.disabled = !ready;
+  button.textContent = locked ? '已锁定' : input.value !== effective ? '校正并锁定' : '确认并锁定';
+  info.textContent = locked
+    ? (cal.deployed_corrected ? '上线日期已校正并锁定。' : '上线日期已确认并锁定。') + '此后不能更改。'
+    : (cal.estimated ? '按最早 QQ 记录估算默认上线日期。' : '默认使用自动记录的上线日期。') + '若日期有误可在确认前校正，锁定后无法更改。';
+}
+
 function renderBond(life) {
   const cal = life.companion;
   const form = $('bond-form');
   if (!form || !cal) return;
   $('bond-together').textContent = cal.together_day ? '第 ' + cal.together_day + ' 天' : '等待初次见面';
   renderFirstMeeting(cal);
+  renderDeployedDate(cal);
   $('bond-met').textContent = cal.met
     ? cal.met + (cal.met_locked ? ' · 已锁定' : ' · 待确认') : '从主人第一次聊天算起';
   $('bond-age').textContent = cal.age_years
     ? cal.age_years + ' 周岁' : '第 ' + cal.deployment_day + ' 天';
-  $('bond-deployed').textContent = (cal.estimated ? '约 ' : '') + cal.deployed + ' 上线'
-    + (cal.age_years ? ' · 已过 ' + cal.age_days + ' 天' : '');
+  $('bond-deployed').textContent = cal.deployed_locked
+    ? cal.deployed + ' · 已锁定' + (cal.age_years ? ' · 已过 ' + cal.age_days + ' 天' : '')
+    : (cal.estimated ? '约 ' : '') + cal.deployed + ' 上线'
+      + (cal.age_years ? ' · 已过 ' + cal.age_days + ' 天' : '');
   const sharing = life.sharing || {};
   $('bond-sharing').hidden = !life.group_bound;
   $('bond-sharing').disabled = !life.group_bound;
@@ -6317,10 +6390,6 @@ function renderBond(life) {
   if (form.dataset.dirty !== 'true') {
     for (const input of form.elements) {
       if (input.type === 'checkbox') input.checked = !!sharing[input.name];
-      if (input.name === 'deployed_override') {
-        input.max = cal.today;
-        input.value = cal[input.name] || '';
-      }
     }
     $('btn-bond-save').disabled = true;
   }
@@ -6331,12 +6400,15 @@ async function saveBondSettings(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const btn = $('btn-bond-save');
-  const payload = { dates: {}, sharing: {} };
+  const payload = { sharing: {} };
   for (const input of form.elements) {
     if (input.type === 'checkbox') payload.sharing[input.name] = input.checked;
-    if (input.name === 'deployed_override') payload.dates.deployed_override = input.value;
   }
   if ($('bond-sharing').disabled) delete payload.sharing;
+  if (!payload.sharing) {
+    btn.disabled = true;
+    return;
+  }
   btn.disabled = true;
   try {
     const res = await api('/api/life/settings', {
@@ -6347,7 +6419,7 @@ async function saveBondSettings(event) {
     delete form.dataset.dirty;
     if (state.cognitionSnap) state.cognitionSnap.life = res.life;
     renderLifePanel(res.life);
-    showToast(payload.sharing ? '上线日期与分享范围已保存' : '上线日期已保存', 'ok');
+    showToast('会话分享范围已保存', 'ok');
   } catch (e) {
     showToast(e.message || '保存陪伴设置失败', 'err');
     btn.disabled = false;
@@ -6362,7 +6434,10 @@ function renderLifePanel(life) {
   const pro = life.proactive || {};
 
   const placeName = life.bot_location || '驻地';
-  if ($('life-enabled')) $('life-enabled').checked = life.enabled !== false;
+  if ($('life-enabled')) {
+    $('life-enabled').checked = true;
+    $('life-enabled').disabled = true;
+  }
   if ($('life-clock-badge')) {
     $('life-clock-badge').textContent = `${placeName} ${life.bot_clock_hm || '--:--'}`;
   }
@@ -6697,7 +6772,7 @@ function renderCognition(snap) {
   if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = rlNorm;
   if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = spNorm;
   if ($('cog-tune-life-influence')) $('cog-tune-life-influence').value = tuning.life_influence || 'gentle';
-  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = !!tuning.proactive_care;
+  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = tuning.proactive_care !== false;
   if ($('cog-tune-directives')) $('cog-tune-directives').value = tuning.custom_directives || '';
   const pvText = String(snap.prompt_preview_private || '').trim();
   if ($('cog-prompt-preview')) {

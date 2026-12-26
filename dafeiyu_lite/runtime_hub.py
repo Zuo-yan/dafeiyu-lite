@@ -24,7 +24,7 @@ from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyReq
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
 from .cognition import OwnerCognitionManager
 from .companionship import (
-    BRIDGE_KEYS, bound_scopes, calendar_note, calendar_snapshot, confirm_meeting, group_pair, initialize_dates,
+    BRIDGE_KEYS, bound_scopes, calendar_note, calendar_snapshot, confirm_deployed, confirm_meeting, group_pair, initialize_dates,
     owner_in_scope, peer_context, peer_route, qq_push_authorized, record_meeting, update_dates, validate_settings_dates,
 )
 from .memory_cues import clean_tags, explicit_memory, has_new_detail, memory_document, safe_detail
@@ -1429,6 +1429,16 @@ class RuntimeHub:
         confirm_meeting(self.store, observed=payload.get("observed"), chosen=payload.get("chosen"),
                         today=self.get_user_now()[0].date())
         self._prompt_scopes.pop(bound_scopes()[0], None)
+        return {"ok": True, "life": self.get_life_snapshot()}
+
+    def confirm_deployed_date(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or payload.get("confirm") is not True:
+            raise ValueError("请明确确认上线日期，确认后无法更改")
+        confirm_deployed(self.store, observed=payload.get("observed"), chosen=payload.get("chosen"),
+                         today=self.get_user_now()[0].date())
+        for sc in bound_scopes():
+            if sc:
+                self._prompt_scopes.pop(sc, None)
         return {"ok": True, "life": self.get_life_snapshot()}
 
     def update_life_settings(self, payload: dict) -> dict:
