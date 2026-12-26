@@ -27,7 +27,7 @@ from .companionship import (
     BRIDGE_KEYS, bound_scopes, calendar_note, calendar_snapshot, confirm_deployed, confirm_meeting, group_pair, initialize_dates,
     owner_in_scope, peer_context, peer_route, qq_push_authorized, record_meeting, update_dates, validate_settings_dates,
 )
-from .memory_cues import clean_tags, explicit_memory, has_new_detail, memory_document, safe_detail
+from .memory_cues import clean_tags, explicit_memory, has_new_detail, is_trivial_chitchat, memory_document, safe_detail
 from .life_engine import DafeiyuLifeEngine
 from .memory_backup import (
     MemoryBackupManager,
@@ -55,7 +55,7 @@ from .persona import _extract_json_object, build_delta_turn_prompt, build_turn_p
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .qq_media import image_extension
 from .self_updater import SelfUpdater, UpdateSettings
-from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone
+from .spacetime import build_compact_spacetime_note, build_spacetime_note, get_spacetime_snapshot, validate_timezone
 from .special_days import (
     SpecialDayRecord,
     extract_special_days_from_text,
@@ -1370,7 +1370,7 @@ class RuntimeHub:
             return self.cognition.get_public_user_location()
         return self.config.user_location_label
 
-    def _build_cognition_and_life_note(
+    def _split_cognition_and_life_notes(
         self,
         *,
         scope_type: str,
@@ -1378,8 +1378,9 @@ class RuntimeHub:
         user_text: str = "",
         now_utc: datetime.datetime | None = None,
         life_view: DafeiyuLifeEngine | None = None,
-    ) -> str:
-        cog_note = self.cognition.build_prompt_note(scope_type=scope_type, is_owner=is_owner)
+    ) -> tuple[str, str]:
+        """将静态主人认知调教与动态生活心境分离，供全量静动分离与热窗按需 Diff 注入复用。"""
+        cog_note = self.cognition.build_prompt_note(scope_type=scope_type, is_owner=is_owner).strip()
         tuning = (self.cognition.get_profile().get("tuning") or {})
         life_inf = str(tuning.get("life_influence") or "gentle")
         view = life_view or self.life.conversation_view(group="group:preview" if scope_type == "group" else "")
@@ -1391,11 +1392,29 @@ class RuntimeHub:
             user_text=user_text,
             now_utc=now_utc,
             **self._life_context_kwargs(),
-        )
+        ).strip()
         if life_note:
             cal = calendar_snapshot(self.store, self.get_user_now(now_utc)[0].date())
-            life_note += "\n" + calendar_note(cal, private_owner=scope_type == "private" and is_owner)
-        parts = [p.strip() for p in (cog_note, life_note) if p and p.strip()]
+            life_note = f"{life_note}\n{calendar_note(cal, private_owner=scope_type == 'private' and is_owner)}"
+        return cog_note, life_note
+
+    def _build_cognition_and_life_note(
+        self,
+        *,
+        scope_type: str,
+        is_owner: bool,
+        user_text: str = "",
+        now_utc: datetime.datetime | None = None,
+        life_view: DafeiyuLifeEngine | None = None,
+    ) -> str:
+        cog_note, life_note = self._split_cognition_and_life_notes(
+            scope_type=scope_type,
+            is_owner=is_owner,
+            user_text=user_text,
+            now_utc=now_utc,
+            life_view=life_view,
+        )
+        parts = [p for p in (cog_note, life_note) if p]
         return "\n".join(parts)
 
     def get_life_snapshot(self, *, now_utc: datetime.datetime | None = None) -> dict:
@@ -2496,13 +2515,26 @@ class RuntimeHub:
                     pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
                     pinned_ids = {m.id for m in pinned_memories}
 
-                    # 单次多模态查询向量（gemini-embedding-2）：同时驱动 L2 记忆 / L3 历史情景 / 表情包候选
+                    # 先判定是否命中闲聊零延迟快路径（避免纯寒暄白烧向量与记忆检索）
+                    memory_fast_path = bool(
+                        not images
+                        and quoted_ref is None
+                        and not ref_raw_text
+                        and is_trivial_chitchat(text)
+                    )
+                    cues = "" if memory_fast_path else detail_query(search_query)
+
+                    # 单次多模态查询向量（gemini-embedding-2）：仅在需要记忆/情景/表情包向量检索时调用
                     query_vec = None
                     vec_latency_ms = 0.0
                     vec_provider = ""
                     vec_failed_over = False
                     vec_skipped = False
-                    if self.embedding_client.is_available():
+                    need_query_vec = bool(
+                        not memory_fast_path
+                        and (bool(cues) or bool(images) or self.config.sticker_vector_enabled)
+                    )
+                    if need_query_vec and self.embedding_client.is_available():
                         emb_res = await self.embedding_client.embed_content(
                             text=search_query,
                             image_paths=images[:1],
@@ -2518,19 +2550,21 @@ class RuntimeHub:
 
                     emb_model = self.embedding_client.model
                     emb_dim = self.embedding_client.dim
-                    cues = detail_query(search_query)
-                    hybrid_cands, _vec_scores = await asyncio.to_thread(
-                        self.store.hybrid_search_memories,
-                        scope_key, cues, query_vec if cues or images else None, model=emb_model, dim=emb_dim,
-                        limit=24, exclude_ids=pinned_ids, sender_label=sender_label, is_owner=is_owner,
-                        include_fallback=False,
-                    )
-                    fts_recalled = hybrid_cands[: self.config.top_k_memories]
-                    recalled_episodes = await asyncio.to_thread(
-                        self._recall_episodes,
-                        scope_key, search_query, query_vec, model=emb_model, dim=emb_dim,
-                        oldest_recent_id=recent_turns[0].id if recent_turns else None,
-                    )
+                    if memory_fast_path:
+                        hybrid_cands, fts_recalled, recalled_episodes = [], [], []
+                    else:
+                        hybrid_cands, _vec_scores = await asyncio.to_thread(
+                            self.store.hybrid_search_memories,
+                            scope_key, cues, query_vec if cues or images else None, model=emb_model, dim=emb_dim,
+                            limit=24, exclude_ids=pinned_ids, sender_label=sender_label, is_owner=is_owner,
+                            include_fallback=False,
+                        )
+                        fts_recalled = hybrid_cands[: self.config.top_k_memories]
+                        recalled_episodes = await asyncio.to_thread(
+                            self._recall_episodes,
+                            scope_key, search_query, query_vec, model=emb_model, dim=emb_dim,
+                            oldest_recent_id=recent_turns[0].id if recent_turns else None,
+                        )
 
                     primary_model = self.config.agy_model if self.config.backend == "agy_acp" else self.current_model_label()
                     user_dt_now, day_start_ts = self.get_user_now()
@@ -2546,7 +2580,7 @@ class RuntimeHub:
                         if today_special_days and not greeted_today
                         else 0
                     )
-                    spacetime_note = build_spacetime_note(
+                    spacetime_kwargs = dict(
                         bot_location=self.config.bot_location_label,
                         bot_tz=self.config.bot_timezone,
                         user_location=self._prompt_location(scope_type),
@@ -2556,6 +2590,9 @@ class RuntimeHub:
                         greeted_today=greeted_today,
                         assistant_turns_today=assistant_turns_today,
                     )
+                    spacetime_note = build_spacetime_note(**spacetime_kwargs)
+                    compact_spacetime_note = build_compact_spacetime_note(**spacetime_kwargs)
+                    spacetime_date_sig = f"{today_str}:{'1' if (today_special_days and not greeted_today and assistant_turns_today < 4) else '0'}"
 
                     # 前置专用决策（Gemini Decision 2）：单次 ~150ms 并行完成「记忆语义重排 + 原生 search_web 触发建议 + 任务复杂度分级」
                     allow_native_search = bool(self.config.web_search_enabled and self.config.backend == "agy_acp")
@@ -2571,7 +2608,18 @@ class RuntimeHub:
                     search_stage = ""
                     extra_latency_ms = vec_latency_ms
                     recalled = fts_recalled
-                    if self.decision_client.is_available() and (
+                    if memory_fast_path:
+                        if want_dynamic_d2:
+                            preflight_dec = PreflightDecision(
+                                used=True,
+                                need_web_search=False,
+                                task_complexity="casual",
+                                complexity_confidence=0.98,
+                                thinking_effort="low",
+                                effort_confidence=0.98,
+                                latency_ms=0.0,
+                            )
+                    elif self.decision_client.is_available() and (
                         self.config.decision_memory_rerank or allow_native_search or want_dynamic_d2
                     ):
                         non_pinned_cands = []
@@ -2719,7 +2767,7 @@ class RuntimeHub:
                         self.life.tick(now_utc=now, **self._life_context_kwargs())
                     life_view = self.life.conversation_view(group=scope_key if scope_type == "group" else "",
                                                             sender=sender_id, preview=preview)
-                    cognition_note = self._build_cognition_and_life_note(
+                    static_cognition_note, dynamic_life_note = self._split_cognition_and_life_notes(
                         scope_type=scope_type, is_owner=is_owner, user_text=text, now_utc=now, life_view=life_view,
                     )
                     hurt_note = ""
@@ -2727,14 +2775,14 @@ class RuntimeHub:
                     if peer.memory_scope and verified_owner and not explicit_memory(text):
                         if scope_type == "private" and self.cognition.get_profile()["tuning"].get("life_influence") != "off":
                             hurt_note = self.life.private_hurt_note(pair, text, now_ts=now.timestamp())
-                        if not hurt_note:
+                        if not hurt_note and not memory_fast_path:
                             cross_note = await asyncio.to_thread(
                                 peer_context,
                                 self.store, peer.memory_scope, text, query_vec=query_vec, model=emb_model,
                                 dim=emb_dim, now_ts=now.timestamp(),
                                 last_local_ts=recent_turns[-1].created_at if recent_turns else 0,
                             )
-                    cognition_note = "\n".join(p for p in (cognition_note, cross_note, hurt_note) if p)
+                    dynamic_life_note = "\n".join(p for p in (dynamic_life_note, cross_note, hurt_note) if p)
                     # 跨会话线索仅当轮可见，不允许模型把对端信息重新存进本地长期库。
                     allow_memory = bool(allow_memory and not images and image_status == "none"
                                         and not (cross_note or hurt_note) and safe_detail(text))
@@ -2752,13 +2800,17 @@ class RuntimeHub:
                                 '"integration_op": {"service": "...", "action": "...", "params": {...}}\n'
                                 "当前可用动作：\n" + private_maps_guide
                             )
-                    # 权限、置顶和只读线索有变化时必须真正换窗，避免关闭开关后模型仍使用上一轮资料。
+                    # 权限、静态认知调教、置顶和只读线索有变化时必须真正换窗，确保热窗内无需重复发送静态认知档案。
                     persona_hash = content_sha1(repr((
                         persona_text, tuple(getattr(self.config, k) for k in BRIDGE_KEYS),
                         self.life.is_enabled(), self._prompt_location(scope_type), is_owner,
                         self.cognition.get_profile()["tuning"].get("life_influence"),
+                        static_cognition_note,
                         tuple((m.id, m.content) for m in pinned_memories), cross_note, hurt_note,
                     )))
+                    life_hash = content_sha1(dynamic_life_note) if dynamic_life_note else "empty"
+                    eff_sticker_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")
+                    stickers_sig = f"{eff_sticker_mode}:{','.join(valid_aliases)}"
                     # 仅成功的生成可以复用。超时或任务取消后，下一次必须重新发送完整上下文。
                     reset_prompt = preview or self._prompt_scopes.pop(backend_scope, None) != persona_hash
                     summary_rec = self.store.get_session_summary(scope_key)
@@ -2772,6 +2824,7 @@ class RuntimeHub:
                     ):
                         active_summary = summary_rec.summary
 
+                    sent_prompt_chars = 0
                     for idx, cand_model in enumerate(candidates_models):
                         cur_reason = ""
                         if cand_model != primary_model:
@@ -2809,7 +2862,8 @@ class RuntimeHub:
                             suggest_web_search=suggest_web_search,
                             integration_context=int_ctx_text,
                             integration_actions_guide=int_actions_guide,
-                            cognition_note=cognition_note,
+                            cognition_note=static_cognition_note,
+                            dynamic_life_note=dynamic_life_note,
                             owner_name=self.get_owner_display_name(),
                             allow_mood_op=self.life.is_enabled(),
                         )
@@ -2826,6 +2880,16 @@ class RuntimeHub:
                         )
                         if is_warm:
                             inj_mem_ids, inj_ep_ids = self.backend.get_session_injected_ids(backend_scope)
+                            delta_state = self.backend.get_session_delta_state(backend_scope)
+                            delta_life_note = "" if (delta_state.get("life_hash") == life_hash) else dynamic_life_note
+                            reuse_stickers = bool(
+                                eff_sticker_mode != "blocked" and delta_state.get("stickers_sig") == stickers_sig
+                            )
+                            delta_spacetime = (
+                                compact_spacetime_note
+                                if (delta_state.get("spacetime_date") == spacetime_date_sig)
+                                else spacetime_note
+                            )
                             delta_bundle = build_delta_turn_prompt(
                                 schema=self.schema,
                                 scope_type=scope_type,
@@ -2842,13 +2906,14 @@ class RuntimeHub:
                                 allow_memory_write=allow_memory,
                                 allow_sticker=allow_sticker,
                                 sticker_mode=sticker_mode,
+                                reuse_stickers=reuse_stickers,
                                 runtime_context_note=runtime_note,
-                                spacetime_note=spacetime_note,
+                                spacetime_note=delta_spacetime,
                                 allow_native_web_search=allow_native_search,
                                 suggest_web_search=suggest_web_search,
                                 integration_context=int_ctx_text,
                                 integration_actions_guide=int_actions_guide,
-                                cognition_note=cognition_note,
+                                cognition_note=delta_life_note,
                                 allow_mood_op=self.life.is_enabled(),
                             )
                             send_prompt = delta_bundle.prompt_text
@@ -2871,6 +2936,7 @@ class RuntimeHub:
                                     model_override=cand_model if self.config.backend == "agy_acp" else "",
                                 )
                             )
+                            sent_prompt_chars = len(send_prompt)
                             used_delta_window = is_warm
                             self.backend.record_session_injection(
                                 backend_scope,
@@ -2878,6 +2944,9 @@ class RuntimeHub:
                                 memory_ids=[m.id for m in pinned_memories] + [m.id for m in recalled],
                                 episode_ids=[ep.id for ep in recalled_episodes],
                                 has_images=bool(images),
+                                life_hash=life_hash,
+                                stickers_sig=stickers_sig,
+                                spacetime_date=spacetime_date_sig,
                             )
                             if not preview:
                                 self._prompt_scopes[backend_scope] = persona_hash
@@ -2999,7 +3068,8 @@ class RuntimeHub:
                                     allow_native_web_search=False,
                                     integration_context=int_ctx_text,
                                     integration_result_note=act_res.summary,
-                                    cognition_note=cognition_note,
+                                    cognition_note=static_cognition_note,
+                                    dynamic_life_note=dynamic_life_note,
                                     owner_name=self.get_owner_display_name(),
                                     allow_mood_op=self.life.is_enabled(),
                                 )
@@ -3097,7 +3167,8 @@ class RuntimeHub:
                             allow_native_web_search=allow_native_search,
                             suggest_web_search=bool(allow_native_search and review_res.need_search),
                             rewrite_feedback=review_res.rewrite_feedback,
-                            cognition_note=cognition_note,
+                            cognition_note=static_cognition_note,
+                            dynamic_life_note=dynamic_life_note,
                             owner_name=self.get_owner_display_name(),
                             allow_mood_op=self.life.is_enabled(),
                         )
@@ -3340,7 +3411,10 @@ class RuntimeHub:
                         "mode": "delta" if used_delta_window else "full",
                         "turns_in_window": self.backend.get_session_snapshot(scope_key).get("turns_in_window", 1),
                         "tokens": self.backend.get_session_snapshot(scope_key).get("tokens", 0),
+                        "prompt_chars": sent_prompt_chars,
+                        "memory_fast_path": memory_fast_path,
                     },
+                    "memory_fast_path": memory_fast_path,
                     "web_search": (
                         {
                             "ok": True,

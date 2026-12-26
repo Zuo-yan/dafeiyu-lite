@@ -25,6 +25,23 @@ _SENSITIVE = re.compile(
 )
 _RECALL = re.compile(r"记得|上回|上次|那次|之前|那天|后来|还记|当时|说过|以前|老样子|又去|再去")
 _CONTINUE = re.compile(r"接着|接上|刚才|刚刚|继续|后来呢|刚聊|刚说|说到哪|上回说|上次说|聊到哪")
+_TRIVIAL_STRIP_RE = re.compile(r"[\s,，。！!~～…·、.?？\"'“”‘’()（）\[\]【】❤️💕✨👍👌😂🤣😭🥺]+")
+_TRIVIAL_EXACT = frozenset({
+    "早", "早安", "早呀", "早啊", "早上好", "午安", "中午好", "下午好", "晚上好",
+    "晚安", "晚安啦", "晚安呀", "安安", "睡啦", "睡了",
+    "你好", "您好", "哈喽", "嗨", "hi", "hello", "hey", "在吗", "在不在", "在嘛",
+    "嗯", "嗯嗯", "嗯呢", "嗯呐", "哦", "哦哦", "噢", "噢噢", "啊", "啊啊", "好", "好的",
+    "好呀", "好啊", "好哒", "好滴", "好耶", "好嘞", "行", "行吧", "可以", "没问题",
+    "收到", "ok", "okay", "okk", "oki", "yes", "yep", "no", "nope",
+    "哈哈", "哈哈哈", "哈哈哈哈", "笑死", "笑死了", "笑死我了", "绷不住", "草", "噗",
+    "牛", "牛逼", "厉害", "绝了", "离谱", "确实", "没错", "懂了", "明白了", "原来如此",
+    "谢谢", "多谢", "谢啦", "感谢", "辛苦了", "辛苦啦", "不客气", "没事", "没关系",
+    "抱抱", "贴贴", "摸摸头", "蹭蹭", "乖", "乖乖", "么么", "拜拜", "再见", "回见", "88", "886",
+})
+_TRIVIAL_REPEAT_RE = re.compile(
+    r"^(?:哈{2,8}|呵{2,6}|嘿{2,6}|嘻{2,6}|嗯{1,5}|哦{1,5}|啊{2,6}|鹅{2,6}|6{3,6}|w{2,6}|h{2,6})$",
+    re.I,
+)
 _REMEMBER = re.compile(
     r"(?:^|[，,。！!；;]\s*)(?:顺便|还有)?(?:请|麻烦)?(?:你)?(?:帮我|给我|替我)?"
     r"(?:记住|记一下|记下来|记好)[，,：:\s]*(.{3,180})$"
@@ -71,6 +88,31 @@ def strong_match(query: str, terms: set[str], tokens: set[str]) -> bool:
 
 def continuing_topic(text: str) -> bool:
     return bool(_CONTINUE.search(text))
+
+
+def is_trivial_chitchat(text: str) -> bool:
+    """保守判定纯寒暄/极短情绪反应，用于免向量、免记忆召回的零延迟快路径。"""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 20:
+        return False
+    if _SENSITIVE.search(raw) or _RECALL.search(raw) or _CONTINUE.search(raw):
+        return False
+    if explicit_memory(raw) is not None:
+        return False
+    cleaned = _TRIVIAL_STRIP_RE.sub("", raw).casefold()
+    if not cleaned or len(cleaned) > 8:
+        return False
+    if ("?" in raw or "？" in raw) and cleaned not in {"在吗", "在不在", "在嘛"}:
+        return False
+    if cleaned in _TRIVIAL_EXACT or bool(_TRIVIAL_REPEAT_RE.fullmatch(cleaned)):
+        return True
+    # 兼容两个白名单短语直接连用（如「哈哈早安」「好的谢谢」「嗯嗯晚安」）
+    for prefix in ("哈哈", "哈哈哈", "嗯", "嗯嗯", "哦", "哦哦", "好的", "好呀", "好哒", "早安", "晚安", "谢谢", "笑死"):
+        if cleaned.startswith(prefix) and len(cleaned) > len(prefix):
+            rest = cleaned[len(prefix):]
+            if rest in _TRIVIAL_EXACT or bool(_TRIVIAL_REPEAT_RE.fullmatch(rest)):
+                return True
+    return False
 
 
 def explicit_memory(text: str) -> dict | None:
