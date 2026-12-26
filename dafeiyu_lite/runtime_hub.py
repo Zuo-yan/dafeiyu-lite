@@ -2477,7 +2477,7 @@ class RuntimeHub:
             recent_aliases=recent_aliases,
             limit=self.config.max_sticker_candidates,
         )
-        if recs:
+        if recs or self.store.list_stickers():
             return list(recs), recent_aliases
         return list(STICKERS.keys()), recent_aliases
 
@@ -2928,7 +2928,12 @@ class RuntimeHub:
                             sticker_vector_used = True
                         else:
                             candidates, recent_aliases = self._select_stickers_for_turn(scope_key, search_query)
+                        # 主人私聊让同一张图真正休息几轮，群聊保留原来的软冷却。
+                        if scope_type == "private" and recent_aliases:
+                            candidates = [c for c in candidates
+                                          if (c.alias if isinstance(c, StickerRecord) else str(c)) not in recent_aliases]
                         valid_aliases = tuple(c.alias if isinstance(c, StickerRecord) else str(c) for c in candidates)
+                        allow_sticker = bool(valid_aliases)
                     else:
                         candidates, recent_aliases, valid_aliases = [], [], ()
 
@@ -3437,12 +3442,14 @@ class RuntimeHub:
                 chosen_file = ""
                 if allow_sticker and res.sticker:
                     chosen_sticker = self.store.resolve_sticker(res.sticker, recent_aliases=recent_aliases)
-                    if chosen_sticker is not None:
+                    if chosen_sticker is not None and not (
+                            scope_type == "private" and chosen_sticker.alias in recent_aliases):
                         chosen_alias = chosen_sticker.alias
                         chosen_file = chosen_sticker.file_name
-                        if persist_turns:
+                        if persist_turns and not await_delivery:
                             self.store.mark_sticker_used(chosen_alias)
-                    elif res.sticker in STICKERS:
+                    elif (res.sticker in STICKERS and res.sticker in valid_aliases
+                          and self.store.get_sticker_by_alias(res.sticker) is None):
                         chosen_alias = res.sticker
                         chosen_file = STICKERS[res.sticker]
 

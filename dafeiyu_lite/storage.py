@@ -2262,18 +2262,18 @@ class LiteStore:
         )
 
     def recent_stickers(self, scope_key: str, *, limit: int = 3) -> list[str]:
-        """返回指定作用域最近使用过的表情包别名，用于防复读冷却。"""
+        """按最近的回复轮数计算冷却，期间没有发表情也应让旧图恢复可选。"""
         with closing(self._connect()) as db:
             rows = db.execute(
                 """
                 SELECT sticker FROM turns
-                WHERE scope_key = ? AND role = 'assistant' AND sticker != ''
+                WHERE scope_key = ? AND role = 'assistant'
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (scope_key, limit),
+                (scope_key, max(0, limit)),
             ).fetchall()
-        return [str(r["sticker"]) for r in rows]
+        return [str(r["sticker"]) for r in rows if r["sticker"]]
 
     # ---------- 表情包库（FTS5 语境检索 + 启停 + 防复读） ----------
 
@@ -2298,9 +2298,12 @@ class LiteStore:
         toks = _tokenize_zh(f"{clean_alias} {tags} {scene} {description}")
         ts = time.time()
         with closing(self._connect()) as db, db:
-            existing = db.execute("SELECT id FROM stickers WHERE alias = ?", (clean_alias,)).fetchone()
+            existing = db.execute("SELECT id,file_name,tags,scene,description FROM stickers WHERE alias = ?",
+                                  (clean_alias,)).fetchone()
             if existing:
                 sid = int(existing["id"])
+                if tuple(existing)[1:] != (file_name, tags, scene, description):
+                    db.execute("DELETE FROM sticker_vectors WHERE sticker_id = ?", (sid,))
                 db.execute(
                     """
                     UPDATE stickers
@@ -2400,6 +2403,9 @@ class LiteStore:
             )
             db.execute("DELETE FROM stickers_fts WHERE sticker_id = ?", (sid,))
             db.execute("INSERT INTO stickers_fts (sticker_id, tokens) VALUES (?, ?)", (sid, toks))
+            if (new_alias, new_tags, new_scene, new_desc) != (
+                    cur_rec.alias, cur_rec.tags, cur_rec.scene, cur_rec.description):
+                db.execute("DELETE FROM sticker_vectors WHERE sticker_id = ?", (sid,))
         return self.get_sticker_by_id(sid)
 
     def delete_sticker(self, sid: int) -> StickerRecord | None:
@@ -2481,25 +2487,24 @@ class LiteStore:
         raw = name_or_hint.strip()
         if not raw:
             return None
-        exact = self.get_sticker_by_alias(raw, only_enabled=True)
-        if exact:
-            return exact
-
-        # 去掉模型偶尔误带的“（...）”附加说明后再匹配一次
         short = raw.split("（", 1)[0].split("(", 1)[0].strip()
-        if short and short != raw:
-            exact2 = self.get_sticker_by_alias(short, only_enabled=True)
-            if exact2:
-                return exact2
+        for alias in dict.fromkeys((raw, short)):
+            exact = self.get_sticker_by_alias(alias)
+            if exact:
+                return exact if exact.enabled else None
 
-        candidates = self.select_candidate_stickers(raw, recent_aliases=recent_aliases, limit=4)
-        terms = _extract_query_terms(raw)
-        if candidates and terms:
-            recent_set = set(recent_aliases)
-            for c in candidates:
-                if c.alias not in recent_set:
-                    return c
-            return candidates[0]
+        # 候选列表含热门保底图。近似名称至少要匹配真实标签或场景，
+        # 否则「没有这个表情」也会被替换成库里最常用的第一张。
+        terms = set(_extract_query_terms(raw)) - {"大肥", "肥鱼", "表情", "情包"}
+        if not terms:
+            return None
+        recent = set(recent_aliases)
+        for c in self.select_candidate_stickers(raw, recent_aliases=recent, limit=10):
+            if c.alias in recent:
+                continue
+            words = _extract_query_terms(f"{c.alias} {c.tags} {c.scene}")
+            if terms.intersection(words):
+                return c
         return None
 
     # ---------- 向量索引：L2 长期记忆 / L3 历史情景 / 多模态表情包 ----------
