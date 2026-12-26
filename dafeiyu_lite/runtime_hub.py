@@ -566,23 +566,53 @@ class RuntimeHub:
         target_scope: str = "",
         restore_turns: bool = False,
     ) -> dict:
-        # 任何导入/还原前先自动拍一份应急快照，确保误操作可随时回退
-        pre_snap = self.memory_backup.create_snapshot(
-            self.store,
-            kind="pre_restore",
-            include_turns=False,
-            tz_name=self.config.user_timezone,
-        )
+        # 先校验模式和目标会话。无效导入不能挤掉真正用于回退的快照。
+        pre_snap = {}
+
+        def save_rollback() -> None:
+            nonlocal pre_snap
+            pre_snap = self.memory_backup.create_snapshot(
+                self.store, kind="pre_restore",
+                include_turns=bool(restore_turns and payload.get("turns")),
+                tz_name=self.config.user_timezone,
+            )
+
         res = restore_memory_bundle(
             self.store,
             payload,
             mode=mode,
             target_scope=target_scope,
             restore_turns=restore_turns,
+            tz_name=self.config.user_timezone,
+            before_restore=save_rollback,
         )
+        if restore_turns and res.get("turns_imported"):
+            initialize_dates(self.store, self.get_user_now()[0])
+        self._prompt_scopes.clear()
+        if res["mode"] == "replace" and set(bound_scopes()).intersection(res["scopes_touched"]):
+            self.life.clear_group_hurt()
         res["pre_restore_backup"] = pre_snap.get("name", "")
-        self.schedule_vector_sync(delay_sec=1.0)
         return res
+
+    async def restore_memories(
+        self, source: str | bytes, *, mode: str, target_scope: str, restore_turns: bool,
+    ) -> dict:
+        """上传和快照恢复共用一个写入边界，防止旧摘要或向量在替换后写回。"""
+        restore = self.import_memories_from_bytes if isinstance(source, bytes) else self.restore_memory_from_snapshot
+        # 向量补算可能等待外部请求，先等它完成再短暂占用聊天锁。
+        async with self._vector_sync_lock, self.limiter.lock, self._lifecycle_lock:
+            task = asyncio.create_task(asyncio.to_thread(
+                restore, source, mode=mode, target_scope=target_scope, restore_turns=restore_turns,
+            ))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # 断开网页不能终止已开始的 SQLite 线程，等它提交或回滚后再放行其他写入。
+                await task
+                raise
+            finally:
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    self.schedule_vector_sync(delay_sec=1.0)
 
     def import_memories_from_bytes(
         self,

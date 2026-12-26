@@ -1684,6 +1684,10 @@ function getSelectedBackupScope() {
 
 function triggerMemoryExport(fmt) {
   const scope = getSelectedBackupScope();
+  if (fmt === 'sqlite' && $('mem-bak-scope')?.value === 'current') {
+    showToast('SQLite 包含所有会话。请先选择全部范围，或用 JSON 导出本会话。', 'warn');
+    return;
+  }
   const incTurns = $('mem-bak-include-turns')?.checked ? '1' : '0';
   const url = `/api/memories/export?format=${encodeURIComponent(fmt)}&scope=${encodeURIComponent(scope)}&include_turns=${incTurns}`;
   window.location.assign(url);
@@ -1735,16 +1739,21 @@ async function saveMemoryBackupSettings() {
 
 async function importMemoryBackupFile(file) {
   if (!file) return;
+  if (file.size > 12 * 1024 * 1024) {
+    showToast('文件超过 12 MiB。请分会话导入或上传压缩备份。', 'err');
+    return;
+  }
   const mode = $('mem-import-mode')?.value || 'merge';
   const scope = getSelectedBackupScope();
   const scopeArg = scope === 'all' ? '' : scope;
-  const restoreTurns = !!$('mem-bak-include-turns')?.checked;
+  const restoreTurns = !!$('mem-bak-restore-turns')?.checked;
   if (mode === 'replace') {
-    const ok = await askConfirm(
-      '覆盖还原记忆',
-      `将用「${file.name}」覆盖恢复${scopeArg ? `作用域 ${scopeArg}` : '备份包内涉及的全部作用域'}。系统会自动先拍一份应急保护快照，确认继续？`,
-      { danger: true },
-    );
+    const ok = await askConfirm({
+      title: '覆盖还原记忆',
+      desc: '用「' + file.name + '」覆盖' + (scopeArg ? '当前会话' : '文件中包含的会话') +
+        (restoreTurns ? '，包括文件内的聊天记录。' : '，保留聊天记录。') + '系统会先保留应急快照。',
+      okText: '确认覆盖',
+    });
     if (!ok) return;
   }
   const btn = $('btn-mem-import');
@@ -1775,7 +1784,7 @@ async function importMemoryBackupFile(file) {
 async function handleMemoryBackupAction(act, name) {
   if (!name) return;
   if (act === 'delete') {
-    const ok = await askConfirm('删除服务端快照', `确定删除快照「${name}」吗？`, { danger: true });
+    const ok = await askConfirm({ title: '删除服务端快照', desc: '确定删除快照「' + name + '」吗？', okText: '删除' });
     if (!ok) return;
     try {
       const res = await api(`/api/memories/backups/${encodeURIComponent(name)}`, { method: 'DELETE' });
@@ -1787,13 +1796,15 @@ async function handleMemoryBackupAction(act, name) {
     return;
   }
   const mode = act === 'replace' ? 'replace' : 'merge';
-  const ok = await askConfirm(
-    mode === 'replace' ? '覆盖还原记忆快照' : '合并还原记忆快照',
-    mode === 'replace'
-      ? `确定用快照「${name}」覆盖恢复对应作用域吗？还原前会自动生成应急保护快照。`
-      : `确定将快照「${name}」中的缺失记忆安全合并回当前数据库吗？（不会删除现有记忆）`,
-    { danger: mode === 'replace' },
-  );
+  const ok = await askConfirm({
+    title: mode === 'replace' ? '覆盖还原记忆快照' : '合并还原记忆快照',
+    desc: '使用快照「' + name + '」' + (mode === 'replace' ? '覆盖' : '合并到') +
+      (getSelectedBackupScope() === 'all' ? '快照内涉及的全部会话' : '当前会话') +
+      ($('mem-bak-restore-turns')?.checked ? '，包含快照内的聊天记录。' : '，保留聊天记录。') +
+      '系统会先保留应急快照。',
+    okText: mode === 'replace' ? '确认覆盖' : '合并',
+    danger: mode === 'replace',
+  });
   if (!ok) return;
   try {
     const scope = getSelectedBackupScope();
@@ -1803,7 +1814,7 @@ async function handleMemoryBackupAction(act, name) {
       body: JSON.stringify({
         mode,
         target_scope: scope === 'all' ? '' : scope,
-        restore_turns: !!$('mem-bak-include-turns')?.checked,
+        restore_turns: !!$('mem-bak-restore-turns')?.checked,
       }),
     });
     renderMemoryBackups(res);

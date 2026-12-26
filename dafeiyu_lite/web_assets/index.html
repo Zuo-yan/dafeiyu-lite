@@ -1391,7 +1391,7 @@
                 <h2 class="card-title">记忆导出、导入与服务端备份</h2>
                 <span id="mem-bak-summary-badge" class="badge ok tabular">每日自动备份 · 保留 2 份</span>
               </div>
-              <div class="card-desc">默认导出最优选全量无损 JSON（含 Mythos/Opus/Sonnet 分级、特殊日子与摘要），支持原样导入迁移；每日自动备份严格限额不占磁盘</div>
+              <div class="card-desc">完整 JSON 含分级记忆、纪念日、会话摘要和陪伴日期。上传上限 12 MiB，解压后上限 24 MiB。SQLite 仅提供全库备份。</div>
             </div>
             <div class="row" style="gap:8px; flex-wrap:wrap;">
               <button id="btn-mem-export-json" class="btn btn-primary btn-sm" type="button">导出 JSON 备份（推荐）</button>
@@ -1409,7 +1409,7 @@
               </select>
               <label class="mem-pin-check" title="勾选后 JSON / Markdown 导出会附带历史聊天记录">
                 <input id="mem-bak-include-turns" type="checkbox" />
-                <span>导出附带历史聊天记录</span>
+                <span>导出时附带聊天记录</span>
               </label>
             </div>
             <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
@@ -1417,6 +1417,10 @@
                 <option value="merge" selected>导入模式：安全合并去重（推荐）</option>
                 <option value="replace">导入模式：覆盖还原（先自动应急备份）</option>
               </select>
+              <label class="mem-pin-check" title="导入文件和还原快照时生效">
+                <input id="mem-bak-restore-turns" type="checkbox" />
+                <span>还原时包含聊天记录</span>
+              </label>
               <input id="mem-import-file" type="file" accept=".json,.gz,application/json,application/gzip" hidden />
               <button id="btn-mem-import" class="btn btn-secondary btn-sm" type="button">选择备份文件导入 (.json / .json.gz)</button>
             </div>
@@ -1431,7 +1435,7 @@
               <div class="mem-bak-policy-row">
                 <label class="mem-pin-check">
                   <input id="mem-auto-bak-enabled" type="checkbox" checked />
-                  <span>每天后台自动备份 1 份紧凑快照（Gzip 压缩，仅几十 KB）</span>
+                  <span>每天自动保存 1 份压缩快照（不含聊天记录）</span>
                 </label>
                 <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
                   <select id="mem-auto-bak-keep" class="select mem-bak-keep-select" aria-label="自动备份保留份数">
