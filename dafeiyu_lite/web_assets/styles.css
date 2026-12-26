@@ -8703,14 +8703,3 @@ html[data-theme="dark"] #quick-nav {
     --pet-bubble-y: 90px;
   }
 }
-
-.mem-bak-toolbar.mem-cloud-panel {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  overflow-wrap: anywhere;
-  margin-block: 12px;
-}
-#mem-cloud-options {
-  display: grid;
-  gap: 8px;
-}

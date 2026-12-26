@@ -2360,8 +2360,6 @@ function formatCompactBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-const backupDrives = { gdrive: 'Google Drive', onedrive: 'OneDrive' };
-
 function renderMemoryBackups(data) {
   if (!data || typeof data !== 'object') return;
   const items = Array.isArray(data.items) ? data.items : [];
@@ -2377,17 +2375,6 @@ function renderMemoryBackups(data) {
   }
   if ($('mem-bak-count-badge')) $('mem-bak-count-badge').textContent = `${items.length} 份`;
 
-  const drives = Object.entries(backupDrives).filter(([key]) => data.cloud?.[key]);
-  $('mem-cloud-options').innerHTML = drives.map(([key, label]) => {
-    const info = data.cloud[key];
-    const status = info.unavailable || info.last || '已配置，上传时验证授权';
-    return `<div class="mem-bak-policy-row">
-      <label class="mem-pin-check"><input type="checkbox" data-cloud-daily="${key}"
-        ${info.daily ? 'checked' : ''} ${info.unavailable && !info.daily ? 'disabled' : ''} />
-        <span>${label}</span></label>
-      <span class="muted">${esc(status)}</span></div>`;
-  }).join('');
-  const available = drives.filter(([key]) => !data.cloud[key].unavailable);
   const listEl = $('mem-backups-list');
   if (!listEl) return;
   if (!items.length) {
@@ -2412,11 +2399,9 @@ function renderMemoryBackups(data) {
             <span class="badge ${km.cls}">${esc(km.label)}</span>
             <strong class="tabular" style="font-size:12.5px;">${esc(it.mtime || it.name)}</strong>
           </div>
-          <div class="muted tabular" style="font-size:11.5px;">${esc(detail)}${it.include_turns ? ' · 含聊天记录' : ''}</div>
+          <div class="muted tabular" style="font-size:11.5px;">${esc(detail)}</div>
         </div>
         <div class="row" style="gap:6px; flex-wrap:wrap;">
-          ${available.map(([key, label]) => `<button class="btn btn-secondary btn-sm" type="button"
-            data-bak-act="${key}" data-bak-name="${esc(it.name)}" data-turns="${!!it.include_turns}">上传到 ${label}</button>`).join('')}
           <a class="btn btn-secondary btn-sm" href="${dlUrl}" download="${esc(it.name)}">下载</a>
           <button class="btn btn-secondary btn-sm" type="button" data-bak-act="merge" data-bak-name="${esc(it.name)}">合并还原</button>
           <button class="btn btn-secondary btn-sm" type="button" data-bak-act="replace" data-bak-name="${esc(it.name)}">覆盖还原</button>
@@ -2483,8 +2468,6 @@ async function saveMemoryBackupSettings() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        cloud_daily: Object.fromEntries(Array.from(document.querySelectorAll('[data-cloud-daily]'),
-          el => [el.dataset.cloudDaily, el.checked])),
         auto_enabled: !!$('mem-auto-bak-enabled')?.checked,
         auto_keep: Number($('mem-auto-bak-keep')?.value || 2),
       }),
@@ -2542,32 +2525,8 @@ async function importMemoryBackupFile(file) {
   }
 }
 
-async function handleMemoryBackupAction(act, name, button) {
+async function handleMemoryBackupAction(act, name) {
   if (!name) return;
-  if (Object.hasOwn(backupDrives, act)) {
-    const label = backupDrives[act];
-    const ok = await askConfirm({
-      title: `上传到 ${label}？`,
-      desc: `${name} 包含私人记忆${button.dataset.turns === 'true' ? '和聊天记录' : ''}，未经加密。将保存到 Dafeiyu/Memory，删除本地快照不会删除云端副本。`,
-      okText: '确认上传',
-    });
-    if (!ok) return;
-    button.disabled = true;
-    button.textContent = '上传中…';
-    try {
-      const res = await api(`/api/memories/backups/${encodeURIComponent(name)}/cloud/${act}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-      });
-      renderMemoryBackups(res);
-      showToast(`已上传到 ${label}`, 'ok');
-    } catch (e) {
-      showToast(e.message, 'err');
-    } finally {
-      button.disabled = false;
-      button.textContent = `上传到 ${label}`;
-    }
-    return;
-  }
   if (act === 'delete') {
     const ok = await askConfirm({ title: '删除服务端快照', desc: '确定删除快照「' + name + '」吗？', okText: '删除' });
     if (!ok) return;
@@ -4295,7 +4254,7 @@ function bindEvents() {
   });
   $('mem-backups-list')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-bak-act]');
-    if (btn) handleMemoryBackupAction(btn.dataset.bakAct, btn.dataset.bakName, btn);
+    if (btn) handleMemoryBackupAction(btn.dataset.bakAct, btn.dataset.bakName);
   });
   $('consolidation-logs-list')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-log-revert]');

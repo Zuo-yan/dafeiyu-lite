@@ -117,8 +117,6 @@ PERSISTED_FIELDS = (
     "proactive_festival_hour",
     "memory_auto_backup_enabled",
     "memory_auto_backup_keep",
-    "memory_cloud_gdrive",
-    "memory_cloud_onedrive",
 )
 
 
@@ -389,8 +387,6 @@ class AppConfig:
     # 记忆服务端每日自动快照备份（默认每天 1 份，仅保留最近 2 份避免占用磁盘）
     memory_auto_backup_enabled: bool = True
     memory_auto_backup_keep: int = 2
-    memory_cloud_gdrive: bool = False
-    memory_cloud_onedrive: bool = False
 
     def __post_init__(self) -> None:
         """当调用方自定义 runtime_dir 且未显式覆盖密钥/配置路径时，自动隔离到该 runtime_dir 内。"""

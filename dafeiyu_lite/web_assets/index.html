@@ -1535,7 +1535,7 @@
 
           <details class="advanced-fold" style="margin-top:10px;">
             <summary class="advanced-fold-summary">
-              <span>自动快照、云端备份与还原</span>
+              <span>服务端自动快照与一键还原</span>
               <span id="mem-bak-count-badge" class="badge tabular">0 份</span>
             </summary>
             <div class="advanced-fold-body">
@@ -1550,18 +1550,9 @@
                     <option value="2" selected>自动备份保留 2 份（推荐）</option>
                     <option value="3">自动备份保留 3 份</option>
                   </select>
+                  <button id="btn-mem-bak-save-cfg" class="btn btn-secondary btn-sm" type="button">保存备份策略</button>
                 </div>
               </div>
-              <section class="mem-bak-toolbar mem-cloud-panel" aria-label="云端备份">
-                <strong>每日快照同步到网盘</strong>
-                <div class="muted">随每日自动备份上传全部会话的记忆，不含聊天记录。文件仅压缩，未加密。云端副本需自行清理。</div>
-                <div id="mem-cloud-options" aria-live="polite"></div>
-                <details>
-                  <summary>如何连接和恢复？</summary>
-                  <p class="muted">请在服务器安装 rclone，在 runtime/cloud/rclone.conf 中授权 gdrive（Google Drive）或 onedrive（OneDrive），再刷新页面。勾选后点击「保存备份策略」。恢复时从网盘 Dafeiyu/Memory 下载文件，使用上方「选择备份文件导入」。</p>
-                </details>
-              </section>
-              <button id="btn-mem-bak-save-cfg" class="btn btn-secondary btn-sm" type="button">保存备份策略</button>
               <div id="mem-backups-list" class="backup-list" style="margin-top:10px;">
                 <div class="empty-state">暂无服务端快照，点击「立即拍服务端快照」或等待每日自动备份</div>
               </div>

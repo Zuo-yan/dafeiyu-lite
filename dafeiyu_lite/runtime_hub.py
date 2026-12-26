@@ -29,7 +29,6 @@ from .companionship import (
 )
 from .memory_cues import clean_tags, explicit_memory, has_new_detail, memory_document, safe_detail
 from .life_engine import DafeiyuLifeEngine
-from .cloud_backup import CloudBackup, PROVIDERS
 from .memory_backup import (
     MemoryBackupManager,
     create_sqlite_hot_backup,
@@ -144,7 +143,6 @@ class RuntimeHub:
             self.config.memory_backup_dir,
             max_auto_keep=int(self.config.memory_auto_backup_keep),
         )
-        self.cloud_backup = CloudBackup(self.config.runtime_dir, self.memory_backup)
         self.self_updater = SelfUpdater(
             app_root=PACKAGE_ROOT,
             runtime_dir=self.config.runtime_dir,
@@ -447,15 +445,13 @@ class RuntimeHub:
             ):
                 try:
                     self.memory_backup.set_max_auto_keep(int(self.config.memory_auto_backup_keep))
-                    snapshot = await asyncio.to_thread(
+                    await asyncio.to_thread(
                         self.memory_backup.create_snapshot, self.store, kind="auto",
                         include_turns=False,
                         tz_name=self.config.user_timezone,
                     )
                 except Exception as err:
                     logger.warning("后台每日自动备份记忆跳过: %s", err)
-                else:
-                    await self.upload_daily_snapshot(snapshot["name"])
 
             # 8) GitHub 仓库自动同步拓展定时巡检（仅在用户主动安装并启用 repo_auto_updater 时执行）
             if self._started and not self.limiter.lock.locked():
@@ -657,36 +653,10 @@ class RuntimeHub:
     def create_sqlite_backup_file(self, dest_path: Path) -> int:
         return create_sqlite_hot_backup(self.config.db_path, dest_path)
 
-    async def upload_memory_snapshot(self, provider: str, name: str) -> None:
-        if provider not in PROVIDERS:
-            raise ValueError("不支持的网盘")
-        try:
-            await self.cloud_backup.upload(provider, name)
-        except Exception as err:
-            error = str(err) if isinstance(err, ValueError) else "网盘上传异常，请稍后重试"
-            self.cloud_backup.last[provider] = f"{self.get_user_now()[0]:%m-%d %H:%M} · {error}"
-            raise ValueError(error) from None
-        self.cloud_backup.last[provider] = f"{self.get_user_now()[0]:%m-%d %H:%M} · 上传成功"
-
-    async def upload_daily_snapshot(self, name: str) -> None:
-        for provider in PROVIDERS:
-            if getattr(self.config, "memory_cloud_" + provider):
-                try:
-                    await self.upload_memory_snapshot(provider, name)
-                except ValueError:
-                    logger.warning("每日快照上传 %s 失败，本地备份已保留", provider)
-
     def get_memory_backups_status(self) -> dict:
         items = self.memory_backup.list_snapshots(tz_name=self.config.user_timezone)
         total_bytes = sum(int(it.get("size_bytes") or 0) for it in items)
         return {
-            "cloud": {
-                key: {
-                    "daily": getattr(self.config, "memory_cloud_" + key),
-                    "unavailable": self.cloud_backup.unavailable(key),
-                    "last": self.cloud_backup.last.get(key, ""),
-                } for key in PROVIDERS
-            },
             "auto_enabled": bool(self.config.memory_auto_backup_enabled),
             "auto_keep": int(self.config.memory_auto_backup_keep),
             "total_bytes": total_bytes,
@@ -710,34 +680,13 @@ class RuntimeHub:
         )
 
     def update_memory_backup_settings(self, payload: dict) -> dict:
-        daily = payload.get("cloud_daily", {})
-        if not isinstance(daily, dict):
-            raise ValueError("无效的网盘设置")
-        for key, value in daily.items():
-            if key not in PROVIDERS or not isinstance(value, bool):
-                raise ValueError("无效的网盘设置")
-            if value and not getattr(self.config, "memory_cloud_" + key):
-                reason = self.cloud_backup.unavailable(key)
-                if reason:
-                    raise ValueError(reason)
-        updates = {"memory_cloud_" + key: value for key, value in daily.items()}
         if "auto_enabled" in payload:
-            if not isinstance(payload["auto_enabled"], bool):
-                raise ValueError("无效的每日备份开关")
-            updates["memory_auto_backup_enabled"] = payload["auto_enabled"]
+            self.config.memory_auto_backup_enabled = bool(payload["auto_enabled"])
         if "auto_keep" in payload:
-            updates["memory_auto_backup_keep"] = int(clamp_setting("memory_auto_backup_keep", int(payload["auto_keep"])))
-        previous = {key: getattr(self.config, key) for key in updates}
-        for key, value in updates.items():
-            setattr(self.config, key, value)
-        try:
-            self.config.save_persisted_settings()
-        except Exception:
-            for key, value in previous.items():
-                setattr(self.config, key, value)
-            raise
-        if "auto_keep" in payload:
-            self.memory_backup.set_max_auto_keep(self.config.memory_auto_backup_keep)
+            keep = int(clamp_setting("memory_auto_backup_keep", int(payload["auto_keep"])))
+            self.config.memory_auto_backup_keep = keep
+            self.memory_backup.set_max_auto_keep(keep)
+        self.config.save_persisted_settings()
         return self.get_memory_backups_status()
 
     def _restore_payload_safely(

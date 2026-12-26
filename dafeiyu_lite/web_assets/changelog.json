@@ -1,10 +1,20 @@
 {
-  "current_version": "0.36.0",
+  "current_version": "0.36.1",
   "releases": [
+    {
+      "version": "0.36.1",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "回退 v0.36.0 网盘云备份改动，恢复至 v0.35.3 记忆备份功能",
+      "highlights": [
+        "移除 Google Drive / OneDrive rclone 网盘备份模块、路由与设置面板，记忆备份界面与能力完全恢复至 v0.35.3",
+        "保留 Claude 模型能力排序单测对齐修复，不改动线上本地记忆与既有快照数据"
+      ]
+    },
     {
       "version": "0.36.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "已回退",
       "title": "记忆快照支持 Google Drive 和 OneDrive",
       "highlights": [
         "可将指定快照上传到网盘，也可以分别开启每日自动上传，默认关闭",
