@@ -1,10 +1,21 @@
 {
-  "current_version": "0.37.0",
+  "current_version": "0.38.0",
   "releases": [
+    {
+      "version": "0.38.0",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "记忆系统 Phase 2：离线实体档案卡蒸馏、时序冲突自动覆写与 O(1) 恒定预算",
+      "highlights": [
+        "新增严格 O(1) 动态记忆打包器（pack_memory_budget）：实体档案卡优先占位、同主体多样性限槽、总字符硬预算（默认 480 字），无论记忆库膨胀至数千上万条，单轮注入开销与思考负担始终恒定",
+        "新增在线写入与后台压缩双向「时序冲突自动覆写」（detect_conflict_update）：发现显卡/常住地/饮品偏好或显式状态变更时自动将旧事实标为 superseded 并留痕 supersedes_id，绝不误伤不同星期的互补习惯与 Mythos 置顶核心记忆",
+        "新增离线睡眠计算「实体档案卡蒸馏」（distill_entity_dossiers）：后台闲时将同一主体积累的多条碎片记忆压缩为 1 张 60~150 字高密度实体卡（category=entity_dossier），完整保留 consolidation_logs 一键撤销与备份兼容"
+      ]
+    },
     {
       "version": "0.37.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "优化",
       "title": "记忆系统 Phase 1：Prompt 静动分离、Delta 热窗真瘦身与闲聊零召回门控",
       "highlights": [
         "重构全量 Prompt 为「静态冻结前缀（人设+精炼协议+静态认知+Mythos）+ 动态后缀（检索记忆+对话+时空生活）」，大幅提升服务端 KV Prefix Cache 命中率并将冗余规则样板瘦身约 40%",

@@ -27,7 +27,16 @@ from .companionship import (
     BRIDGE_KEYS, bound_scopes, calendar_note, calendar_snapshot, confirm_deployed, confirm_meeting, group_pair, initialize_dates,
     owner_in_scope, peer_context, peer_route, qq_push_authorized, record_meeting, update_dates, validate_settings_dates,
 )
-from .memory_cues import clean_tags, explicit_memory, has_new_detail, is_trivial_chitchat, memory_document, safe_detail
+from .memory_cues import (
+    clean_tags,
+    detect_conflict_update,
+    explicit_memory,
+    has_new_detail,
+    is_trivial_chitchat,
+    memory_document,
+    pack_memory_budget,
+    safe_detail,
+)
 from .life_engine import DafeiyuLifeEngine
 from .memory_backup import (
     MemoryBackupManager,
@@ -411,6 +420,12 @@ class RuntimeHub:
                         )
                         if over_cap and vol["new_since_last"] >= int(self.config.consolidate_min_delta) and idle_elapsed >= 300.0:
                             await self.consolidator.consolidate_scope(self, sk, force=False)
+                            continue
+                        # 3.5) 闲时离线实体档案卡蒸馏（同 subject 积累 ≥ entity_dossier_min_items 条碎片自动压缩为 1 张高密度实体卡）
+                        if idle_elapsed >= 300.0 and self.store.list_subject_groups_for_dossier(
+                            sk, min_items=int(self.config.entity_dossier_min_items)
+                        ):
+                            await self.consolidator.distill_entity_dossiers(self, sk, force=False, max_groups=1)
                             continue
 
                     # 4) 72 小时周期全自动三级记忆巡检（从未分类或距上次巡检 ≥ 72h 且存在未锁定活跃记忆）
@@ -2657,15 +2672,16 @@ class RuntimeHub:
                         if preflight_dec.used and preflight_dec.need_web_search and allow_native_search:
                             suggest_web_search = True
 
-                    # 只为实际匹配到的细节留位置，长期记忆可以用完空位，总量不超过设置。
+                    # 严格 O(1) 动态记忆预算打包：实体档案卡优先 + 同主体多样性上限 + 总字符硬预算
                     budget = self.config.top_k_memories
                     pool = list({m.id: m for m in [*recalled, *hybrid_cands]}.values())
-                    details = [m for m in pool if m.tier == 3][:min(3, budget)]
-                    keep = min(len(details), max(0, min(2, budget - 1)))
-                    picked = {m.id for m in details[:keep]}
-                    picked.update([m.id for m in pool if m.tier != 3 or m in details
-                                   if m.id not in picked][:budget - keep])
-                    recalled = [m for m in pool if m.id in picked]
+                    recalled = pack_memory_budget(
+                        pool,
+                        max_items=budget,
+                        max_chars=int(getattr(self.config, "memory_prompt_char_budget", 480)),
+                        max_sonnet=max(0, min(2, budget - 1)),
+                        max_per_subject=3,
+                    )
 
                     # 动态模型路由、思考强度自适配与低额度省电降档（agy_acp 生效，优先叠加于三级容灾链之前）
                     dyn_plan = DynamicRoutePlan(
@@ -3293,6 +3309,44 @@ class RuntimeHub:
                             memory_op_label = "语义去重跳过"
                         else:
                             default_subj = self.get_owner_display_name() if is_owner else sender_label
+                            conflict_superseded = False
+                            can_auto_supersede = bool(scope_type == "private" or is_owner)
+                            if act == "add" and op_content and new_mem_vec is not None and can_auto_supersede:
+                                conflict_rec = None
+                                op_subj = str(op.get("subject") or default_subj or "").strip()
+                                if (
+                                    dup_hit is not None
+                                    and not dup_hit[0].pinned
+                                    and not dup_hit[0].tier_locked
+                                    and dup_hit[0].category != "entity_dossier"
+                                    and detect_conflict_update(dup_hit[0].content, op_content)
+                                ):
+                                    conflict_rec = dup_hit[0]
+                                else:
+                                    c_hit = self.store.find_conflict_candidate_memory(
+                                        scope_key,
+                                        new_mem_vec,
+                                        model=emb_model,
+                                        dim=len(new_mem_vec),
+                                        subject=op_subj,
+                                        min_score=float(getattr(self.config, "memory_conflict_threshold", 0.78)),
+                                    )
+                                    if c_hit is not None and detect_conflict_update(c_hit[0].content, op_content):
+                                        conflict_rec = c_hit[0]
+                                if conflict_rec is not None:
+                                    merged_tags = clean_tags(
+                                        ",".join(p for p in (str(op.get("trigger_tags") or ""), conflict_rec.trigger_tags) if p)
+                                    )
+                                    op = dict(
+                                        op,
+                                        action="update",
+                                        target_id=conflict_rec.id,
+                                        trigger_tags=merged_tags,
+                                    )
+                                    res.memory_op = op
+                                    act = "update"
+                                    doc = memory_document(op_content, merged_tags)
+                                    conflict_superseded = True
                             mem_id = self.store.apply_memory_op(scope_key, op, default_subject=default_subj)
                             if mem_id is not None:
                                 memory_saved = True
@@ -3302,7 +3356,8 @@ class RuntimeHub:
                                     if tier_tag == "mythos"
                                     else (f"({tier_tag.capitalize()})" if tier_tag in ("opus", "sonnet") else "")
                                 )
-                                memory_op_label = ("更新记忆" if act == "update" else "新增记忆") + tier_suffix
+                                base_lbl = "冲突覆写更新" if conflict_superseded else ("更新记忆" if act == "update" else "新增记忆")
+                                memory_op_label = base_lbl + tier_suffix
                                 if new_mem_vec is not None:
                                     self.store.upsert_memory_vector(
                                         mem_id,

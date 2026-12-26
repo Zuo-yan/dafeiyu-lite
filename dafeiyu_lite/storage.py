@@ -2173,6 +2173,98 @@ class LiteStore:
             return None
         return best_rec, best_score
 
+    def find_conflict_candidate_memory(
+        self,
+        scope_key: str,
+        query_vec: array.array,
+        *,
+        model: str,
+        dim: int,
+        subject: str = "",
+        min_score: float = 0.78,
+        exclude_ids: Iterable[int] = (),
+    ) -> tuple[MemoryRecord, float] | None:
+        """查找可能被新事实覆写的非置顶、未锁定同主体相似记忆（绝不触碰 pinned/tier_locked）。"""
+        if not query_vec:
+            return None
+        exclude_set = set(exclude_ids)
+        norm_subj = (subject or "").strip().casefold()
+        best_rec: MemoryRecord | None = None
+        best_score = float(min_score)
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT m.*, v.vec AS v_vec
+                FROM memories m
+                JOIN memory_vectors v ON v.memory_id = m.id
+                WHERE m.scope_key = ? AND m.status = 'active'
+                  AND m.pinned = 0 AND m.tier_locked = 0
+                  AND m.category != 'entity_dossier'
+                  AND v.model = ? AND v.dim = ?
+                """,
+                (scope_key, model, int(dim)),
+            )
+            for r in rows:
+                mid = int(r["id"])
+                if mid in exclude_set:
+                    continue
+                rec_subj = str(r["subject"] or "").strip().casefold()
+                if norm_subj and rec_subj and rec_subj != norm_subj:
+                    continue
+                vec = unpack_vector(r["v_vec"])
+                score = cosine_dot(query_vec, vec)
+                if score >= best_score:
+                    best_score = score
+                    best_rec = self._row_to_memory(r)
+        if best_rec is None:
+            return None
+        return best_rec, best_score
+
+    def list_subject_groups_for_dossier(
+        self,
+        scope_key: str,
+        *,
+        min_items: int = 4,
+        min_chars: int = 160,
+        max_per_group: int = 12,
+    ) -> list[tuple[str, list[MemoryRecord]]]:
+        """按非空 subject 聚合同作用域非置顶、未锁定活跃记忆，返回达到实体档案卡蒸馏阈值的分组。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT * FROM memories
+                WHERE scope_key = ? AND status = 'active'
+                  AND pinned = 0 AND tier_locked = 0
+                  AND TRIM(COALESCE(subject, '')) != ''
+                ORDER BY
+                  CASE WHEN category = 'entity_dossier' THEN 0 ELSE 1 END,
+                  importance DESC, updated_at DESC, id DESC
+                """,
+                (scope_key,),
+            ).fetchall()
+        grouped: dict[str, list[MemoryRecord]] = {}
+        display_name: dict[str, str] = {}
+        for r in rows:
+            rec = self._row_to_memory(r)
+            key = rec.subject.strip().casefold()
+            if not key or key in {"大肥鱼", "本鱼"}:
+                continue
+            display_name.setdefault(key, rec.subject.strip())
+            grouped.setdefault(key, []).append(rec)
+
+        result: list[tuple[str, list[MemoryRecord]]] = []
+        for key, items in grouped.items():
+            non_dossier = [m for m in items if m.category != "entity_dossier"]
+            if len(non_dossier) < max(3, int(min_items)):
+                continue
+            total_chars = sum(len(m.content) for m in non_dossier)
+            if total_chars < max(80, int(min_chars)):
+                continue
+            # 若已有旧实体卡，一并带入本次增量融合，最多处理 max_per_group 条
+            result.append((display_name[key], items[:max_per_group]))
+        result.sort(key=lambda pair: (-len(pair[1]), -sum(len(m.content) for m in pair[1])))
+        return result
+
     def hybrid_search_memories(
         self,
         scope_key: str,
@@ -2928,9 +3020,13 @@ class LiteStore:
         merged_content: str,
         *,
         reason: str = "",
+        category: str = "consolidated",
+        subject: str = "",
+        trigger_tags: str = "",
+        importance: int | None = None,
         now: float | None = None,
     ) -> tuple[int, int] | None:
-        """事务内将同作用域非置顶的多条活跃记忆合并为 1 条并保留软归档与撤销日志。"""
+        """事务内将同作用域非置顶的多条活跃记忆合并为 1 条（支持普通归纳与 entity_dossier 实体档案卡）并保留可撤销日志。"""
         clean_text = (merged_content or "").strip()[:240]
         uniq_ids = list(dict.fromkeys(int(mid) for mid in source_ids if isinstance(mid, int) and not isinstance(mid, bool)))
         if not clean_text or len(uniq_ids) < 2:
@@ -2940,7 +3036,7 @@ class LiteStore:
         with closing(self._connect()) as db, db:
             rows = db.execute(
                 f"""
-                SELECT id FROM memories
+                SELECT id, importance, subject, trigger_tags FROM memories
                 WHERE scope_key = ? AND status = 'active' AND pinned = 0 AND id IN ({placeholders})
                 """,
                 (scope_key, *uniq_ids),
@@ -2948,6 +3044,20 @@ class LiteStore:
             valid_ids = sorted(int(r["id"]) for r in rows)
             if len(valid_ids) < 2:
                 return None
+
+            max_imp = max((int(r["importance"] or 5) for r in rows), default=5)
+            eff_imp = max(1, min(10, int(importance))) if importance is not None else max(5, min(8, max_imp))
+            eff_cat = (category or "consolidated").strip()[:32] or "consolidated"
+            eff_subj = (subject or "").strip()[:40]
+            if not eff_subj:
+                subjs = [str(r["subject"] or "").strip() for r in rows if str(r["subject"] or "").strip()]
+                if subjs and len(set(s.casefold() for s in subjs)) == 1:
+                    eff_subj = subjs[0][:40]
+            merged_tags = clean_tags(
+                ",".join(
+                    p for p in [trigger_tags, *(str(r["trigger_tags"] or "") for r in rows)] if p
+                )
+            )
 
             # 先标记旧条目为 superseded 并移出检索索引（避免与唯一活跃内容索引冲突）
             vp = ",".join("?" for _ in valid_ids)
@@ -2958,15 +3068,15 @@ class LiteStore:
             db.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({vp})", valid_ids)
             db.execute(f"DELETE FROM memory_vectors WHERE memory_id IN ({vp})", valid_ids)
 
-            toks = _tokenize_zh(clean_text)
+            toks = _tokenize_zh(memory_document(clean_text, merged_tags))
             cur = db.execute(
                 """
                 INSERT INTO memories (
                     scope_key, source, category, content, tokens, status, supersedes_id,
-                    pinned, trigger_tags, created_at, updated_at
-                ) VALUES (?, 'consolidated', 'consolidated', ?, ?, 'active', ?, 0, '', ?, ?)
+                    pinned, tier, importance, subject, trigger_tags, created_at, updated_at
+                ) VALUES (?, 'consolidated', ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?)
                 """,
-                (scope_key, clean_text, toks, valid_ids[0], ts, ts),
+                (scope_key, eff_cat, clean_text, toks, valid_ids[0], TIER_OPUS, eff_imp, eff_subj, merged_tags, ts, ts),
             )
             new_id = int(cur.lastrowid)
             db.execute(

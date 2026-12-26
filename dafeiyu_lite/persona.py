@@ -155,7 +155,11 @@ def build_turn_prompt(
     sonnet_list = [m for m in dedup_recalled if getattr(m, "tier", 2) == 3]
     if opus_list:
         mem_lines = [
-            f"- [#{m.id} | Opus★{getattr(m, 'importance', 5)}{('·' + m.subject) if getattr(m, 'subject', '') else ''}] {m.content}"
+            (
+                f"- [#{m.id} | 实体卡{('·' + m.subject) if getattr(m, 'subject', '') else ''}] {m.content}"
+                if getattr(m, "category", "") == "entity_dossier"
+                else f"- [#{m.id} | Opus★{getattr(m, 'importance', 5)}{('·' + m.subject) if getattr(m, 'subject', '') else ''}] {m.content}"
+            )
             for m in opus_list
         ]
         sections.append("## Opus 长期记忆（稳定事实与背景 · 仅相关时自然参考，勿背清单）\n" + "\n".join(mem_lines))
@@ -343,7 +347,17 @@ def build_delta_turn_prompt(
         opus_new = [m for m in mem_list if getattr(m, "tier", 2) != 3]
         sonnet_new = [m for m in mem_list if getattr(m, "tier", 2) == 3]
         if opus_new:
-            lines.append("【新增记忆】\n" + "\n".join(f"- [#{m.id} | ★{getattr(m, 'importance', 5)}] {m.content}" for m in opus_new))
+            lines.append(
+                "【新增记忆】\n"
+                + "\n".join(
+                    (
+                        f"- [#{m.id} | 实体卡{('·' + m.subject) if getattr(m, 'subject', '') else ''}] {m.content}"
+                        if getattr(m, "category", "") == "entity_dossier"
+                        else f"- [#{m.id} | ★{getattr(m, 'importance', 5)}] {m.content}"
+                    )
+                    for m in opus_new
+                )
+            )
         if sonnet_new:
             lines.append("【新增细节】\n" + "\n".join(f"- [#{m.id} | ★{getattr(m, 'importance', 2)}] {m.content}" for m in sonnet_new[:3]))
 
