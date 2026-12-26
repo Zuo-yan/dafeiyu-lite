@@ -12,7 +12,7 @@ import secrets
 import statistics
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Sequence
 from zoneinfo import ZoneInfo
@@ -50,6 +50,7 @@ from .memory_backup import (
     restore_memory_bundle,
 )
 from .config import AppConfig, PACKAGE_ROOT, clamp_setting
+from .context_budget import condense_tool, head_tail
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .dynamic_router import (
     DynamicRoutePlan,
@@ -2691,7 +2692,8 @@ class RuntimeHub:
                         ref_raw_text = ""
                     recent_turns = [t for t in self.store.recent_turns(scope_key, limit=self.config.max_turns)
                                     if not t.exclude_recall]
-                    search_query = text + (" " + quoted_ref.content if quoted_ref else "")
+                    quote = quoted_ref.content if quoted_ref else ref_raw_text
+                    search_query = head_tail(text, 3000) + (" " + head_tail(quote, 900) if quote else "")
                     pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
                     pinned_ids = {m.id for m in pinned_memories}
 

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from .context_budget import MAX_INPUT_CHARS, excerpt
 from .embedding_client import content_sha1, cosine_dot, pack_vector, unpack_vector
 from .memory_cues import clean_tags, has_new_detail, meaningful_terms, memory_document, safe_detail, scene_terms, strong_match
 from .memory_graph import expand_graph_ppr, extract_entity_nodes, extract_query_entities
@@ -564,7 +565,7 @@ class LiteStore:
         # 只有本人私聊的文字可进入本地细节索引；原文仍只有 turns 一份。
         if (role != "user" or not scope_key.startswith("private:") or image_note
                 or not sender_id or sender_id == "webui_owner" or scope_key != f"private:{sender_id}"
-                or not 3 <= len(content) <= 500 or not safe_detail(content)):
+                or not 3 <= len(content) <= MAX_INPUT_CHARS or not safe_detail(content)):
             return
         tokens = _tokenize_zh(content)
         if tokens:
@@ -579,9 +580,9 @@ class LiteStore:
             before = int(row[0]) if row else 2**63 - 1
             rows = db.execute(
                 "SELECT id,scope_key,role,content,image_note,sender_id FROM turns "
-                "WHERE id < ? AND role='user' AND scope_key LIKE 'private:%' AND length(content) <= 500 "
+                "WHERE id < ? AND role='user' AND scope_key LIKE 'private:%' AND length(content) <= ? "
                 "AND media_files IN ('','[]') AND reply_to_msg_id='' AND exclude_recall=0 "
-                "ORDER BY id DESC LIMIT ?", (before, batch)
+                "ORDER BY id DESC LIMIT ?", (before, MAX_INPUT_CHARS, batch)
             ).fetchall()
             for r in rows:
                 self.index_turn_detail(db, *r)
@@ -617,7 +618,7 @@ class LiteStore:
                 continue
             seen.add(body)
             hits.append(EpisodeRecord(-r["id"], scope_key, r["id"], r["id"], r["created_at"],
-                                      r["created_at"], 1, "主人当时说：" + body, 0.0))
+                                      r["created_at"], 1, "主人当时说：" + excerpt(body, terms, 300), 0.0))
             if len(hits) == limit:
                 break
         return hits
