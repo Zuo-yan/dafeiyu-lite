@@ -1,10 +1,20 @@
 {
-  "current_version": "0.35.0",
+  "current_version": "0.35.1",
   "releases": [
+    {
+      "version": "0.35.1",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "修复状态弹层内引擎图标被头像样式误放大导致的排版异常",
+      "highlights": [
+        "将 styles.css 中 4 处 #console-controls img 选择器精确收窄为 #console-controls > summary > img，避免四色环头像的 100% 宽高样式误命中状态弹层里的 Gemini / Claude 品牌图标",
+        "为 .control-pop .brand-icon 显式加固 18×18 无边框无底色约束，并为 .theme-seg-btn:focus-visible 增加内缩聚焦环"
+      ]
+    },
     {
       "version": "0.35.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "重构",
       "title": "升级为纯正 Google Workspace / Gemini 官方工作台外壳与可折叠导航抽屉",
       "highlights": [
         "重构桌面端整体架构：左侧 248px Google M3 Navigation Drawer（一键折叠为 72px 图标轨并持久化状态），主内容区为纯白圆角画布嵌于 #F0F4F9 外壳（深色 #131314 外壳嵌 #1B1C1D 画布）",

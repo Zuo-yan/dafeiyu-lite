@@ -5098,7 +5098,7 @@ body { background: var(--md-sys-color-surface); }
 #console-controls { position: relative; }
 #console-controls summary { list-style:none; cursor: pointer; position:relative; }
 #console-controls summary::-webkit-details-marker { display:none; }
-#console-controls img { width: 40px; height: 40px; display: block; border: var(--rule); border-radius: 50%; background: var(--lemon); }
+#console-controls > summary > img { width: 40px; height: 40px; display: block; border: var(--rule); border-radius: 50%; background: var(--lemon); }
 #console-controls summary i { position:absolute; width:11px; height:11px; right:0; bottom:0; background:#ffb958; border:var(--rule); border-radius:50%; }
 #console-controls[data-gateway=online] summary i { background:#39de9c; }
 #console-controls[data-gateway=error] summary i { background:#f65860; }
@@ -5297,7 +5297,7 @@ body[data-page=sandbox] .cover,body[data-page=stickers] .cover { --cover-tint: v
 }
 @media(max-width:650px) {
   .mast-tools { gap:12px; }
-  #console-controls img { width:34px; height:34px; }
+  #console-controls > summary > img { width:34px; height:34px; }
   .cover { padding:18px 16px; min-height:185px; margin-bottom:22px; border-radius:18px; }
   .cover-copy { max-width:52%; }
   #page-title { font-size:clamp(26px,7.6vw,36px); margin:10px 0 6px; }
@@ -7064,7 +7064,7 @@ html[data-theme-mode="dark"] .theme-cycle-btn .theme-ico-dark {
 }
 
 /* 头像与状态弹层 (M3 Menu Surface) */
-#console-controls img {
+#console-controls > summary > img {
   width: 38px;
   height: 38px;
   border: 2px solid var(--md-sys-color-primary-container);
@@ -8087,12 +8087,25 @@ body {
   background: conic-gradient(from 320deg, #4285F4 0deg 95deg, #34A853 95deg 190deg, #FBBC05 190deg 275deg, #EA4335 275deg 360deg);
 }
 
-#console-controls img {
+#console-controls > summary > img {
   width: 100%;
   height: 100%;
   border: 2px solid var(--g-shell-bg);
   background: var(--md-sys-color-surface-container-lowest);
   box-shadow: none;
+}
+
+.control-pop .brand-icon {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.theme-seg-btn:focus-visible {
+  outline-offset: -2px;
 }
 
 #console-controls summary i {
