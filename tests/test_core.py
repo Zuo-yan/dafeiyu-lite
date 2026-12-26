@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -30,8 +31,8 @@ from dafeiyu_lite.spacetime import build_spacetime_note, get_spacetime_snapshot,
 from dafeiyu_lite.sticker_seed import seed_stickers_from_manifest  # noqa: E402
 from dafeiyu_lite.storage import LiteStore  # noqa: E402
 from dafeiyu_lite.webui import WebUIServer  # noqa: E402
-from scripts.import_legacy_memories import DEFAULT_GROUP_JSON, DEFAULT_PRIVATE_JSON, import_all  # noqa: E402
-from scripts.import_legacy_stickers import DEFAULT_BACKUP_ROOT, import_exclusive_stickers  # noqa: E402
+from scripts.import_legacy_memories import import_all  # noqa: E402
+from scripts.import_legacy_stickers import ALIAS_MAP, import_exclusive_stickers  # noqa: E402
 
 
 class CoreTests(unittest.TestCase):
@@ -139,19 +140,19 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(ref.content, "确实离谱")
             self.assertIsNone(store2.lookup_ref("group:g1", "p1"))
 
-    @unittest.skipUnless(
-        DEFAULT_GROUP_JSON.is_file() and DEFAULT_PRIVATE_JSON.is_file(),
-        "需要本机遗留数据",
-    )
     def test_fts_recall_update_and_legacy_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = LiteStore(Path(tmp) / "mem.sqlite3")
-            g_added, p_added = import_all(store)
+            group = Path(tmp) / "group.json"
+            private = Path(tmp) / "private.json"
+            group.write_text(json.dumps(["拓品 DX5 II 耳机"] + [f"群活动第{i}期" for i in range(49)]), encoding="utf-8")
+            private.write_text(json.dumps([["note", "洗车店预约"]] + [f"个人计划{i}" for i in range(9)]), encoding="utf-8")
+            g_added, p_added = import_all(store, group_json=group, private_json=private)
             self.assertGreaterEqual(g_added, 50)
             self.assertGreaterEqual(p_added, 10)
 
             # 幂等重复导入应返回 0 新增
-            g_dup, p_dup = import_all(store)
+            g_dup, p_dup = import_all(store, group_json=group, private_json=private)
             self.assertEqual((g_dup, p_dup), (0, 0))
 
             # 群聊检索耳机相关记忆，绝不包含私聊秘密
@@ -392,16 +393,25 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(limiter.try_acquire(now=3.0))
         self.assertTrue(limiter.try_acquire(now=3602.0))
 
-    @unittest.skipUnless(
-        (DEFAULT_BACKUP_ROOT / "data" / "MaiBot.db").is_file(),
-        "需要本机遗留数据",
-    )
     def test_exclusive_stickers_import_fts_and_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             store = LiteStore(tmp_path / "stk.sqlite3")
             stk_dir = tmp_path / "stickers"
-            imported = import_exclusive_stickers(store, stickers_dir=stk_dir)
+            data = tmp_path / "data"
+            data.mkdir()
+            with sqlite3.connect(data / "MaiBot.db") as db:
+                db.execute("""CREATE TABLE images(id INTEGER PRIMARY KEY, description TEXT,
+                    full_path TEXT, query_count INTEGER, image_type TEXT, is_registered INTEGER,
+                    is_banned INTEGER, no_file_flag INTEGER)""")
+                for sid, alias in ALIAS_MAP.items():
+                    image = data / f"{sid}.png"
+                    image.write_bytes(b"fixture")
+                    scene = {"肥鱼讨饭": "饿了讨饭求投喂", "肥鱼吐槽": "太离谱了"}.get(alias, alias)
+                    db.execute("INSERT INTO images VALUES (?, ?, ?, 0, 'EMOJI', 1, 0, 0)",
+                               (sid, f"大肥鱼专属 标签：{alias}；场景：{scene}", f"data/{image.name}"))
+                db.execute("INSERT INTO images VALUES (1, '大肥鱼专属', 'data/338.png', 0, 'EMOJI', 1, 1, 0)")
+            imported = import_exclusive_stickers(store, stickers_dir=stk_dir, backup_root=tmp_path)
             self.assertEqual(imported, 26)
             self.assertEqual(len(store.list_stickers(only_enabled=True)), 26)
 
