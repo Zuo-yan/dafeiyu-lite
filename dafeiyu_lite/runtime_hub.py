@@ -7,6 +7,7 @@ import base64
 import datetime
 import logging
 import os
+import re
 import secrets
 import statistics
 import time
@@ -1000,8 +1001,14 @@ class RuntimeHub:
         return True, "已放开白名单群内群友 @"
 
     def update_guardrails(self, payload: dict) -> dict:
+        decision_model = str(payload.get("decision_model") or "").strip()
+        if (decision_model and decision_model != self.config.decision_model
+                and not re.fullmatch(r"gemini-decision-[a-zA-Z0-9.-]{1,60}", decision_model)):
+            raise ValueError("请填写决策模型名称，例如 gemini-decision-1")
         if "strict_tos_mode" in payload:
             self.config.strict_tos_mode = bool(payload["strict_tos_mode"])
+            if self.config.strict_tos_mode:
+                self.life.clear_group_hurt()
         if "max_requests_per_hour" in payload:
             val = clamp_setting("max_requests_per_hour", int(payload["max_requests_per_hour"]))
             self.config.max_requests_per_hour = val
@@ -1042,10 +1049,9 @@ class RuntimeHub:
             self.config.post_review_mode = mode
         if "decision_enabled" in payload:
             self.config.decision_enabled = bool(payload["decision_enabled"])
-        if "decision_model" in payload:
-            val = str(payload.get("decision_model") or "").strip()
-            if val:
-                self.config.decision_model = val[:80]
+        if decision_model and decision_model != self.config.decision_model:
+            self.config.decision_model = decision_model
+            self.decision_breaker.record_success()
         if "decision_memory_rerank" in payload:
             self.config.decision_memory_rerank = bool(payload["decision_memory_rerank"])
         for field_name in ("decision_rewrite_threshold", "web_search_threshold"):

@@ -2425,7 +2425,7 @@ function updateReviewThresholdSummary() {
   const r = Number($('gr-rewrite-threshold')?.value || REVIEW_DEFAULTS.decision_rewrite_threshold).toFixed(2);
   const e = Number($('gr-episode-min-score')?.value || REVIEW_DEFAULTS.episode_min_score).toFixed(2);
   const d = Number($('gr-memory-dedup-threshold')?.value || REVIEW_DEFAULTS.memory_dedup_threshold).toFixed(2);
-  el.textContent = `联网 ${s} · 自修 ${r} · 情景 ${e} · 去重 ${d}`;
+  el.textContent = `联网\u00a0${s} · 自修\u00a0${r} · 情景\u00a0${e} · 去重\u00a0${d}`;
 }
 
 function resetReviewDefaults() {
@@ -2514,6 +2514,7 @@ function applyGuardrailFields(g) {
 
 function applyReviewFields(g) {
   if (!g) return;
+  $('gr-decision-model').value = g.decision_model || '';
   if ($('gr-review-mode')) $('gr-review-mode').value = g.post_review_mode || 'smart';
   if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
   if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
@@ -2975,6 +2976,7 @@ async function saveReviewConfig() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         post_review_mode: $('gr-review-mode')?.value || 'smart',
+        decision_model: $('gr-decision-model').value.trim(),
         decision_enabled: !!$('gr-decision-enabled')?.checked,
         decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
         web_search_enabled: !!$('gr-web-search-enabled')?.checked,

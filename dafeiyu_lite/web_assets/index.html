@@ -320,7 +320,7 @@
           <div class="models-hub-top">
             <div>
               <h2 class="card-title">模型分配与外部接口</h2>
-              <div class="card-desc">统一管理主对话引擎、跨池容灾路由、Decision 2 质检、主力原生联网及外部 Gemini API 凭据</div>
+              <div class="card-desc">管理主对话引擎、跨池容灾、决策质检、联网查询及 Gemini API 凭据</div>
             </div>
             <div class="models-summary-pills">
               <span class="models-summary-chip">
@@ -438,7 +438,7 @@
                   <h2 class="card-title">智能动态调度与低额度省电</h2>
                   <span id="dyn-status-badge" class="badge">固定单模型</span>
                 </div>
-                <div class="card-desc">由 Decision 2 零额外延迟判别任务复杂度（闲聊 / 常规 / 深度），支持双模型分工、同家族动态思考强度（保留热窗）与低额度自动省电降档</div>
+                <div class="card-desc">决策模型在同一次请求中判断任务复杂度、筛选记忆。可按任务切换模型或思考强度，在额度偏低时自动降档。</div>
               </div>
               <button id="btn-save-dynamic-routing" class="btn btn-primary btn-sm" type="button">保存动态调度</button>
             </div>
@@ -462,7 +462,7 @@
                 <input type="radio" name="dyn-mode" id="dyn-mode-auto" value="auto" />
                 <div class="dyn-mode-body">
                   <strong>全权决策动态调优</strong>
-                  <span>由 Decision 2 自动按任务复杂度在账号全部可用模型与思考档位中择优分配</span>
+                  <span>按任务复杂度，从账号可用的模型与思考档位中选择</span>
                 </div>
               </label>
             </div>
@@ -560,7 +560,7 @@
                   </div>
                 </div>
                 <div class="row-between" style="gap:8px; flex-wrap:wrap;">
-                  <span class="card-desc">当 Decision 2 未配置或冷却时，双模型/全自动模式会自动启用本地 0ms 复杂度启发式兜底。</span>
+                  <span class="card-desc">决策服务未配置或暂时不可用时，自动用本地规则判断任务复杂度。</span>
                   <button id="btn-dyn-reset-defaults" class="btn btn-secondary btn-sm" type="button">恢复推荐默认值</button>
                 </div>
               </div>
@@ -573,19 +573,25 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title">Decision 2 质检与主力原生联网</h2>
-                <div class="card-desc">主力模型原生调用 search_web 只读查证（无需外接联网模型），D2 毫秒级把关并按需打回原主力自修 1 次</div>
+                <h2 class="card-title">决策质检与联网</h2>
+                <div class="card-desc">决策模型判断是否需要查证，发现明显问题时让主模型重新回答一次。</div>
               </div>
               <button id="btn-save-review" class="btn btn-primary" type="button">保存决策与联网配置</button>
             </div>
 
-            <div class="guardrail-group">
-              <div style="max-width:440px;">
+            <div class="guardrail-group grid-2">
+              <div>
+                <label class="field-label" for="gr-decision-model">Gemini 决策模型</label>
+                <input class="input" id="gr-decision-model" type="text" maxlength="80" spellcheck="false"
+                       placeholder="gemini-decision-2" aria-describedby="gr-decision-hint" />
+                <p class="card-desc" id="gr-decision-hint">填写账号可用的模型名称，例如 gemini-decision-1。请勿在此处填密钥。</p>
+              </div>
+              <div>
                 <label class="field-label" for="gr-review-mode">后置质检策略</label>
                 <select id="gr-review-mode" class="select">
-                  <option value="smart">智能质检（推荐：跳过极简应声，其余经 D2 门控）</option>
-                  <option value="always">全量质检（每条非空草稿都经 D2 毫秒级把关）</option>
-                  <option value="off">关闭后置质检（仅保留置顶核心记忆与时空防线）</option>
+                  <option value="smart">智能质检（跳过简短应答）</option>
+                  <option value="always">检查每条非空回复</option>
+                  <option value="off">关闭后置质检</option>
                 </select>
               </div>
             </div>
@@ -603,7 +609,7 @@
                 <label class="feature-toggle-card">
                   <div class="ftc-head">
                     <input id="gr-decision-enabled" type="checkbox" checked />
-                    <strong>Gemini Decision 2 前/后置决策</strong>
+                    <strong>Gemini 前后置决策</strong>
                   </div>
                   <span class="ftc-desc">毫秒级并行分类，发现问题直接退回原主力模型自修 1 次</span>
                 </label>
@@ -647,7 +653,7 @@
                     <input id="gr-episode-recall-enabled" type="checkbox" checked />
                     <strong>历史情景回忆（L3 切片）</strong>
                   </div>
-                  <span class="ftc-desc">按 15 分钟断档切片旧聊天，高相似时才精准唤起过往片段</span>
+                  <span class="ftc-desc">结合历史对话与场景查找往事。向量不可用时，仍可在本地找回主人私聊里说过的细节。</span>
                 </label>
                 <label class="feature-toggle-card">
                   <div class="ftc-head">
