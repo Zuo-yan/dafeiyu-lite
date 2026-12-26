@@ -1836,7 +1836,9 @@ function renderPluginTraceBadges(trace, { showUnused = true } = {}) {
   return badges.join('');
 }
 
+let healthRevision = 0;
 function renderQQHealth(health) {
+  healthRevision++;
   if (!health) return;
   const badge = $('qq-loop-badge');
   const slow = health.lag_ms >= 500;
@@ -1853,7 +1855,7 @@ function renderQQHealth(health) {
     `卡顿 ≥ 500 ms 共 ${health.stalls} 次`,
   ];
   for (const [key, label] of Object.entries({
-    partial: '部分送达', unconfirmed: '未确认送达', expired: '过期或无标识',
+    partial: '部分送达', fallback: '兜底提示', unconfirmed: '未确认送达', expired: '过期或无标识',
     busy: '队列已满', typing_errors: '输入提示失败',
   })) {
     if (health[key]) summary.push(`${label} ${health[key]} 次`);
@@ -6276,7 +6278,9 @@ async function loadIntegrations() {
   }
 }
 
-function renderWatchTasks(data) {
+let watchRevision = 0;
+function renderWatchTasks(data, background = false) {
+  watchRevision++;
   const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
   const events = Array.isArray(data?.events) ? data.events : [];
   const unread = Number(data?.unread_count || 0);
@@ -6293,7 +6297,7 @@ function renderWatchTasks(data) {
     unreadBadge.className = unread > 0 ? 'badge badge-ok' : 'badge';
   }
   if (markBtn) markBtn.hidden = unread <= 0;
-  if (card && unread > 0 && !card.open) card.open = true;
+  if (!background && card && unread > 0 && !card.open) card.open = true;
 
   if (listEl) {
     if (!tasks.length) {
@@ -6349,8 +6353,10 @@ function renderWatchTasks(data) {
 }
 
 async function loadWatchTasks(notify = false) {
+  const request = ++watchRevision;
   try {
     const data = await api('/api/watch-tasks');
+    if (request !== watchRevision) return;
     renderWatchTasks(data);
     if (notify) showToast('已刷新盯梢任务与动态列表', 'ok');
   } catch (e) {
@@ -6377,6 +6383,8 @@ async function pollWatchTaskNow(taskId, btn) {
     const errs = Array.isArray(res.poll?.errors) ? res.poll.errors : [];
     if (errs.length) {
       showToast(`巡检提示：${errs[0]}`, 'info');
+    } else if (!res.poll?.checked) {
+      showToast(res.poll?.skipped === 'busy' ? '已有巡检正在进行，请稍后重试' : '任务已变更，本次未执行巡检', 'info');
     } else {
       showToast(n > 0 ? `刚抓到 ${n} 条新动态，将在聊天合适时顺口提一嘴` : '已完成增量检查，暂无新动态', 'ok');
     }
@@ -7008,11 +7016,13 @@ async function saveBondSettings(event) {
   }
 }
 
-function renderLifePanel(life) {
+let lifeRevision = 0;
+function renderLifePanel(life, liveOnly = false) {
+  lifeRevision++;
   if (!life || typeof life !== 'object') return;
   const v = life.vitals || {};
   const cur = life.current_slot || {};
-  renderBond(life);
+  if (!liveOnly || (!$('bond-met-input')?.dataset.observed && life.companion?.met)) renderBond(life);
   const pro = life.proactive || {};
 
   const placeName = life.bot_location || '驻地';
@@ -7054,7 +7064,7 @@ function renderLifePanel(life) {
     if (!mh.length) {
       mhEl.innerHTML = '<li class="life-mood-empty">聊几句或点上方按钮互动后，这里会记录大肥鱼每次心情波动的原因~</li>';
     } else {
-      const srcNames = { llm: '聊天语境', rule: '对话互动', interact: '控制台互动', group: '群聊影响', private: '私聊影响' };
+      const srcNames = { llm: '聊天语境', rule: '对话互动', interact: '陪伴互动', group: '群聊影响', private: '私聊影响' };
       mhEl.innerHTML = mh.slice(0, 6).map((item) => {
         const dMood = Number(item.mood_delta || 0);
         const dSat = Number(item.satiety_delta || 0);
@@ -7126,6 +7136,8 @@ function renderLifePanel(life) {
     }
   }
 
+  // 后台刷新只更新近况，保留尚未保存的主动消息设置。
+  if (liveOnly) return;
   const authorized = !!life.qq_push_authorized;
   $('life-push-options').hidden = !authorized;
   $('life-qq-limit').textContent = authorized
@@ -7549,6 +7561,38 @@ async function refreshCognitionImpression() {
   }
 }
 
+function canAutoSync(tab) {
+  if (document.hidden || tab !== state.activeTab || !$('auto-sync').checked || $('backdrop').classList.contains('open')) return false;
+  return tab !== 'integrations' || (state.intCatalogFilter === 'installed' && !state.activeIntDrawerId
+    && !$('watch-tasks-list')?.querySelector('button:disabled, button:focus'));
+}
+
+async function syncActivePanel() {
+  const tab = state.activeTab;
+  if (!canAutoSync(tab)) return;
+  if (tab === 'overview' || tab === 'models') return refreshAll({ silent: true });
+  // 网络返回时再次核对页面和版本，避免旧读请求盖过投喂、标记已读等刚完成的操作。
+  try {
+    if (tab === 'integrations') {
+      const revision = watchRevision;
+      const data = await api('/api/watch-tasks');
+      if (revision === watchRevision && canAutoSync(tab)) renderWatchTasks(data, true);
+    } else if (tab === 'guardrails') {
+      const revision = healthRevision;
+      const data = await api('/api/guardrails');
+      if (revision === healthRevision && canAutoSync(tab)) renderQQHealth(data.qq_health);
+    } else if (tab === 'cognition' && state.cognitionSnap) {
+      const revision = lifeRevision;
+      const data = await api('/api/life');
+      if (revision !== lifeRevision || !canAutoSync(tab) || !data.life) return;
+      state.cognitionSnap.life = data.life;
+      renderLifePanel(data.life, true);
+    }
+  } catch {
+    // 保留上次成功的快照，等下一轮同步。手动刷新仍会提示具体错误。
+  }
+}
+
 /* ==================== 启动引导 ==================== */
 (async function init() {
   bindEvents();
@@ -7560,10 +7604,7 @@ async function refreshCognitionImpression() {
   $('auto-sync').addEventListener('change', (e) => {
     try { localStorage.setItem('dafeiyu.autoSync', e.target.checked ? 'on' : 'off'); } catch {}
   });
-  setInterval(() => {
-    if (!document.hidden && (state.activeTab === 'overview' || state.activeTab === 'models') && $('auto-sync').checked && !$('backdrop').classList.contains('open'))
-      refreshAll({ silent: true });
-  }, 30000);
+  setInterval(syncActivePanel, 30000);
   setInterval(() => {
     if (!document.hidden && state.activeTab === 'overview') tickSpacetimeClocks();
   }, 1000);
