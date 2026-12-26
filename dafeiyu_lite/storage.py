@@ -2331,6 +2331,63 @@ class LiteStore:
                     rebuilt += 1
             return rebuilt
 
+    def get_memory_graph_stats(self, scope_key: str, *, top_entities: int = 12) -> dict:
+        """返回当前作用域海马体图谱规模、高频关联实体节点与已蒸馏实体档案卡概览。"""
+        with closing(self._connect()) as db:
+            cnt_row = db.execute(
+                """
+                SELECT COUNT(*) AS edges_cnt,
+                       COUNT(DISTINCT g.memory_id) AS mems_cnt,
+                       COUNT(DISTINCT g.entity) AS ents_cnt
+                FROM memory_graph_edges g
+                JOIN memories m ON m.id = g.memory_id
+                WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                """,
+                (scope_key, scope_key),
+            ).fetchone()
+            top_rows = db.execute(
+                """
+                SELECT g.entity, COUNT(DISTINCT g.memory_id) AS mem_cnt
+                FROM memory_graph_edges g
+                JOIN memories m ON m.id = g.memory_id
+                WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                GROUP BY g.entity
+                ORDER BY mem_cnt DESC, g.entity ASC
+                LIMIT ?
+                """,
+                (scope_key, scope_key, max(1, int(top_entities))),
+            ).fetchall()
+            dossier_rows = db.execute(
+                """
+                SELECT id, subject, content, trigger_tags, updated_at
+                FROM memories
+                WHERE scope_key = ? AND status = 'active' AND category = 'entity_dossier'
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 12
+                """,
+                (scope_key,),
+            ).fetchall()
+        return {
+            "edges_count": int(cnt_row["edges_cnt"] or 0) if cnt_row else 0,
+            "indexed_memories": int(cnt_row["mems_cnt"] or 0) if cnt_row else 0,
+            "unique_entities": int(cnt_row["ents_cnt"] or 0) if cnt_row else 0,
+            "dossiers_count": len(dossier_rows),
+            "top_entities": [
+                {"entity": str(r["entity"]), "count": int(r["mem_cnt"] or 0)}
+                for r in top_rows
+            ],
+            "dossiers": [
+                {
+                    "id": int(r["id"]),
+                    "subject": str(r["subject"] or ""),
+                    "content": str(r["content"] or ""),
+                    "trigger_tags": str(r["trigger_tags"] or ""),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in dossier_rows
+            ],
+        }
+
     def graph_expand_memories(
         self,
         scope_key: str,

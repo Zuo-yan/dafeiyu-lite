@@ -865,6 +865,22 @@ class RuntimeHub:
                 }
                 for lg in logs
             ],
+            "graph_and_dossiers": {
+                **self.store.get_memory_graph_stats(scope_key, top_entities=12),
+                "ready_groups": [
+                    {
+                        "subject": subj,
+                        "count": len(items),
+                        "chars": sum(len(m.content) for m in items),
+                    }
+                    for subj, items in self.store.list_subject_groups_for_dossier(
+                        scope_key,
+                        min_items=int(self.config.entity_dossier_min_items),
+                    )[:8]
+                ],
+                "budget_chars": int(self.config.memory_prompt_char_budget),
+                "dossier_min_items": int(self.config.entity_dossier_min_items),
+            },
         }
 
     async def trigger_scope_compaction(self, scope_key: str) -> dict:
@@ -876,6 +892,15 @@ class RuntimeHub:
         async with self.limiter.lock, self._lifecycle_lock:
             res = await self.consolidator.consolidate_scope(self, scope_key, force=True)
             return {**res, "lifecycle": self.get_memory_lifecycle_status(scope_key)}
+
+    async def trigger_scope_dossier_distill(self, scope_key: str) -> dict:
+        async with self.limiter.lock, self._lifecycle_lock:
+            res = await self.consolidator.distill_entity_dossiers(self, scope_key, force=True, max_groups=3)
+            return {**res, "lifecycle": self.get_memory_lifecycle_status(scope_key)}
+
+    def trigger_memory_graph_backfill(self, scope_key: str) -> dict:
+        rebuilt = self.store.backfill_memory_graph()
+        return {"ok": True, "rebuilt": rebuilt, "lifecycle": self.get_memory_lifecycle_status(scope_key)}
 
     async def trigger_scope_tier_classification(self, scope_key: str) -> dict:
         async with self.limiter.lock, self._lifecycle_lock:

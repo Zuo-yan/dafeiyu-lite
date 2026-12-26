@@ -141,6 +141,49 @@ class MemoryPhase3Tests(unittest.TestCase):
         self.assertIn("【过往片段】", expanded_delta)
         self.assertLess(len(compact_delta) + 400, len(expanded_delta))
 
+    def test_webui_graph_stats_backfill_and_dossier_distill_endpoints(self) -> None:
+        import asyncio
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.runtime_hub import RuntimeHub
+        from dafeiyu_lite.webui import WebUIServer
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = AppConfig(
+                    runtime_dir=root / "rt",
+                    db_path=root / "rt" / "db.sqlite3",
+                    settings_path=root / "rt" / "settings.json",
+                )
+                hub = RuntimeHub(cfg, load_persisted=False)
+                scope = "group:g_ui"
+                hub.store.add_memory(scope, "老王是做独立游戏的朋友，最近在做像素肉鸽", subject="老王", trigger_tags="独立游戏,肉鸽")
+                hub.store.add_memory(scope, "老王上周推荐了一部叫《迷宫饭》的番剧", subject="老王", trigger_tags="番剧,迷宫饭")
+
+                async with TestClient(TestServer(WebUIServer(hub).app)) as client:
+                    r_lc = await client.get(f"/api/memory/lifecycle?scope={scope}")
+                    self.assertEqual(r_lc.status, 200)
+                    lc = await r_lc.json()
+                    gd = lc["graph_and_dossiers"]
+                    self.assertGreater(gd["edges_count"], 0)
+                    self.assertEqual(gd["indexed_memories"], 2)
+                    self.assertGreater(gd["unique_entities"], 0)
+                    self.assertTrue(any(e["entity"] == "老王" for e in gd["top_entities"]))
+
+                    r_bf = await client.post("/api/memory/graph/backfill", json={"scope_key": scope})
+                    self.assertEqual(r_bf.status, 200)
+                    bf = await r_bf.json()
+                    self.assertTrue(bf["ok"])
+                    self.assertIn("lifecycle", bf)
+
+                    r_ds = await client.post("/api/memory/dossiers/distill", json={"scope_key": scope})
+                    self.assertEqual(r_ds.status, 200)
+                    ds = await r_ds.json()
+                    self.assertTrue(ds["ok"])
+                    self.assertTrue(ds["skipped"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

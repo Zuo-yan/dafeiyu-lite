@@ -1,10 +1,21 @@
 {
-  "current_version": "0.39.0",
+  "current_version": "0.40.0",
   "releases": [
+    {
+      "version": "0.40.0",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "记忆页新增海马体图谱统计与实体档案卡一键蒸馏面板，修复筛选胶囊多行溢出",
+      "highlights": [
+        "记忆页新增 M3 风格「海马体图谱与实体档案卡」可视化面板：实时展示图谱关联边、活跃实体节点、已蒸馏实体卡与待蒸馏主题组，支持点击高频实体芯片一键混合检索、手动重建图谱边与一键蒸馏实体档案卡",
+        "后端新增 POST /api/memory/dossiers/distill 与 POST /api/memory/graph/backfill 接口，并在记忆列表中为 entity_dossier 记忆展示高对比度 M3「实体卡」标签",
+        "修复记忆筛选胶囊组（.filter-pills / #mem-source-pills）使用 999px 全药丸圆角在两行换行时角落切割「全部」等标签的 UI 溢出问题，统一改为 16px 中大圆角容器"
+      ]
+    },
     {
       "version": "0.39.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "新增",
       "title": "记忆系统 Phase 3：SQLite 轻量海马体 2 跳图谱联想与两阶段 L3 情景展开",
       "highlights": [
         "新增零额外进程、零 LLM 消耗的 SQLite 海马体图谱引擎（memory_graph.py + memory_graph_edges 表）：写入/更新/合并/撤销自动维护实体边，启动幂等回填老库，以带 hub 节点度惩罚的 2 跳 PPR 扩散融入「向量 + FTS5 + 图谱」三路 RRF 融合，实现毫秒级跨记忆多跳联想",
