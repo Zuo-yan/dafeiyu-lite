@@ -1,10 +1,20 @@
 {
-  "current_version": "0.33.1",
+  "current_version": "0.33.2",
   "releases": [
+    {
+      "version": "0.33.2",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "修复右上角「工作台状态」浮层在多模型调度下的横向溢出问题",
+      "highlights": [
+        "修复 .control-pop 与 .sidebar-footer 缺少 grid-template-columns: minmax(0, 1fr) 及 min-width: 0 约束时，长引擎文案（如「全权智能调度 · Helium / Carbon / Neon」）把版本号徽章、运行引擎卡片与同步按钮撑出弹层右边界的问题",
+        "将浮层宽度略放宽至 min(330px, 92vw)，并允许运行引擎文案自然换行展示完整模型排班链"
+      ]
+    },
     {
       "version": "0.33.1",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "优化",
       "title": "上线日期默认回填与确认锁定、强化主动关怀默认开启滑动开关、生活引擎锁定常开",
       "highlights": [
         "陪伴日历「上线日期」默认自动回填当前生效上线日（不再空白显示日/月/年），新增与「初识日期」对称的独立确认并锁定接口（POST /api/life/deployed/confirm），支持直接锁定或校正后永久锁定并受备份还原保护",

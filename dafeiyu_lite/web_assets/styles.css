@@ -130,6 +130,8 @@ code {
 
 /* ==================== 应用外壳布局 ==================== */
 .runtime-pill {
+  min-width: 0;
+  max-width: 100%;
   padding: 11px 12px;
   border-radius: 14px;
   background: linear-gradient(145deg, #eefaf5, #f6fbff);
@@ -141,7 +143,9 @@ code {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
   font-size: 11px;
   color: var(--muted);
 }
@@ -152,6 +156,7 @@ code {
   gap: 6px;
   color: #147e66;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .pulse-dot {
@@ -180,9 +185,10 @@ code {
 }
 
 .runtime-pill-model span {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
+  white-space: normal;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
 }
 
 /* ==================== 顶栏与内容区 ==================== */
@@ -4864,11 +4870,15 @@ body { background: #faf8ef; }
 #console-controls[data-gateway=online] summary i { background:#39de9c; }
 #console-controls[data-gateway=error] summary i { background:#f65860; }
 .control-pop {
-  position:absolute; right:0; top:calc(100% + 14px); display:grid; gap:12px; justify-items:start;
-  width:min(295px,90vw); background:var(--paper); padding:19px; border:var(--rule); border-radius:16px; box-shadow:var(--hard-shadow);
+  position:absolute; right:0; top:calc(100% + 14px);
+  display:grid; grid-template-columns:minmax(0, 1fr); gap:12px; justify-items:start;
+  width:min(330px, 92vw); max-width:92vw; background:var(--paper); padding:19px;
+  border:var(--rule); border-radius:16px; box-shadow:var(--hard-shadow);
 }
+.control-pop > * { min-width:0; max-width:100%; }
 .control-pop > div { width:100%; }
-.sidebar-footer { display:grid; gap:10px; }
+.sidebar-footer { display:grid; grid-template-columns:minmax(0, 1fr); gap:10px; min-width:0; width:100%; }
+.sidebar-footer > * { min-width:0; max-width:100%; width:100%; }
 #phone-dock, .nav-count, .nav-group-label,.nav-item svg { display:none; }
 .nav-list { gap: clamp(2px,.35vw,8px); }
 .nav-item,.shelf-tabs button,#phone-dock button {
