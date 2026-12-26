@@ -62,6 +62,7 @@ const state = {
   historyRequestId: 0,
   intCatalog: null,
   intCatalogFilter: 'available',
+  intRawData: null,
   intHostLocation: '',
   intRegionDefs: {},
   cascaderCache: {},
@@ -2900,6 +2901,13 @@ function bindEvents() {
       controls.querySelector('summary').focus();
     }
   });
+  $('catalog-group').addEventListener('change', () => {
+    if (state.intCatalogFilter === 'installed') {
+      if (state.intRawData) renderIntegrations(state.intRawData);
+    } else {
+      renderIntegrationCatalog(state.intCatalog);
+    }
+  });
   $('catalog-region').addEventListener('change', () => renderIntegrationCatalog(state.intCatalog));
   // 电脑横向导航与手机底部常用入口
   document.querySelectorAll('.nav-item').forEach((btn) => {
@@ -3168,12 +3176,16 @@ function bindEvents() {
     if (!pill) return;
     state.intCatalogFilter = pill.dataset.intFilter;
     $('catalog-search').value = '';
+    $('catalog-group').value = '';
     $('catalog-region').value = '';
     document.querySelectorAll('#int-catalog-filters button').forEach((el) => {
       el.classList.toggle('active', el === pill);
       el.setAttribute('aria-pressed', String(el === pill));
     });
     renderIntegrationCatalog(state.intCatalog);
+    if (state.intCatalogFilter === 'installed' && state.intRawData) {
+      renderIntegrations(state.intRawData);
+    }
   });
   $('int-np-allow-group')?.addEventListener('change', (e) => saveNowPlayingPrivacy(e.target.checked));
   $('integrations-list')?.addEventListener('click', (e) => {
@@ -3388,6 +3400,53 @@ const INT_CAT_LABEL = {
   social: '跨平台社交',
 };
 
+const INT_GROUPS = [
+  {
+    key: 'utility',
+    title: '实用与知识库',
+    desc: '天气、百科等免绑外部账号的日常信息与知识查询能力',
+  },
+  {
+    key: 'third_party',
+    title: '第三方应用',
+    desc: '连接 B站、Steam、Spotify、Discord 等外部平台与个人账号',
+  },
+];
+
+function getIntegrationGroupKey(item) {
+  const cat = String(item?.category || '').toLowerCase();
+  if (cat === 'media' || cat === 'social') return 'third_party';
+  if (cat === 'companion' || cat === 'knowledge' || cat === 'productivity') return 'utility';
+  const auth = String(item?.auth_mode || 'none').toLowerCase();
+  return auth === 'none' ? 'utility' : 'third_party';
+}
+
+function renderGroupedIntegrationSections(items, groupFilter, cardsClass, renderCard) {
+  const activeGroups = groupFilter
+    ? INT_GROUPS.filter((g) => g.key === groupFilter)
+    : INT_GROUPS;
+  const sections = [];
+  for (const g of activeGroups) {
+    const bucket = items.filter((it) => getIntegrationGroupKey(it) === g.key);
+    if (!bucket.length) continue;
+    sections.push(`
+      <section class="int-group-section" data-int-group="${esc(g.key)}">
+        <header class="int-group-head">
+          <div class="int-group-title-row">
+            <h3 class="int-group-title">${esc(g.title)}</h3>
+            <span class="int-group-count tabular">${bucket.length}</span>
+          </div>
+          <p class="int-group-desc">${esc(g.desc)}</p>
+        </header>
+        <div class="${cardsClass}">
+          ${bucket.map(renderCard).join('')}
+        </div>
+      </section>
+    `);
+  }
+  return sections.join('');
+}
+
 function normalizeRegionOption(item) {
   if (item && typeof item === 'object') {
     return { value: String(item.value ?? ''), label: String(item.label ?? item.value ?? '') };
@@ -3534,6 +3593,7 @@ function formatIntegrationSummary(it) {
 }
 
 function renderIntegrations(data) {
+  state.intRawData = data || null;
   const items = Array.isArray(data?.items) ? data.items : [];
   state.intItems = items;
   const installedCount = data?.installed_count ?? items.length;
@@ -3547,10 +3607,11 @@ function renderIntegrations(data) {
   }
   const listEl = $('integrations-list');
   if (listEl) {
+    const groupFilter = $('catalog-group')?.value || '';
     if (!items.length) {
       listEl.innerHTML = '<div class="empty-state">还没有安装拓展，前往「发现拓展」挑选。</div>';
     } else {
-      listEl.innerHTML = items.map((it) => {
+      const renderInstalledCard = (it) => {
         const sid = esc(it.service_id);
         const ver = esc(it.plugin_version || '1.0.0');
         const regionTag = it.region === 'cn' ? '国内可用' : '海外直连';
@@ -3598,7 +3659,9 @@ function renderIntegrations(data) {
             </div>
           </article>
         `;
-      }).join('');
+      };
+      const groupedHtml = renderGroupedIntegrationSections(items, groupFilter, 'int-installed-cards', renderInstalledCard);
+      listEl.innerHTML = groupedHtml || '<div class="empty-state">当前分类下还没有已安装的拓展，切换「全部分类」或前往「发现拓展」安装。</div>';
     }
   }
 
@@ -4238,24 +4301,28 @@ function renderIntegrationCatalog(cat) {
   $('integrations-list').hidden = !installed;
   $('integration-tools').hidden = !tools;
   $('btn-int-refresh').hidden = !installed;
+  $('catalog-group').hidden = tools;
   $('catalog-region').hidden = installed || tools;
   $('catalog-search').parentElement.hidden = installed || tools;
   if (installed || tools) return;
   const query = $('catalog-search').value.trim().toLowerCase();
+  const groupFilter = $('catalog-group').value;
   const region = $('catalog-region').value;
   const items = (cat?.plugins || []).filter(p =>
-    p.status === filter && (!region || region === p.region) &&
+    p.status === filter &&
+    (!groupFilter || getIntegrationGroupKey(p) === groupFilter) &&
+    (!region || region === p.region) &&
     [p.plugin_id, p.display_name, p.summary, pluginNotes[p.plugin_id]].join(' ').toLowerCase().includes(query)
   );
   items.sort((a, b) => Number(b.plugin_id === 'spotify') - Number(a.plugin_id === 'spotify'));
   if (!items.length) {
-    grid.innerHTML = '<div class="empty-state">没有匹配的拓展，换个关键词或地区试试。</div>';
+    grid.innerHTML = '<div class="empty-state">没有匹配的拓展，换个分类、关键词或地区试试。</div>';
     return;
   }
-  grid.innerHTML = items.map(p => {
+  const renderCatalogCard = (p) => {
     const pid = esc(p.plugin_id);
-    const installed = p.installed && !p.update_available;
-    const action = p.status !== 'available' ? '<span>敬请期待</span>' : installed
+    const isInstalled = p.installed && !p.update_available;
+    const action = p.status !== 'available' ? '<span>敬请期待</span>' : isInstalled
       ? `<button type="button" class="btn btn-secondary" data-cat-open="${pid}">设置 ↗</button>`
       : `<button type="button" class="btn btn-primary" data-cat-install="${pid}">${p.update_available ? '更新 ↑' : '＋ 安装'}</button>`;
     return `<article data-plugin="${pid}" class="catalog-card">
@@ -4266,10 +4333,11 @@ function renderIntegrationCatalog(cat) {
       </div>
       <p>${esc(pluginNotes[p.plugin_id] || p.summary)}</p>
       <div class="catalog-card-foot">
-        <span>${installed ? '✓ 已安装' : esc(INT_AUTH_LABEL[p.auth_mode] || '标准')} · v${esc(p.version)}</span>${action}
+        <span>${isInstalled ? '✓ 已安装' : esc(INT_AUTH_LABEL[p.auth_mode] || '标准')} · v${esc(p.version)}</span>${action}
       </div>
     </article>`;
-  }).join('');
+  };
+  grid.innerHTML = renderGroupedIntegrationSections(items, groupFilter, 'int-catalog-cards', renderCatalogCard);
 }
 
 async function loadIntegrations() {
