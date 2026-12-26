@@ -100,6 +100,41 @@ class BackupSafety(unittest.TestCase):
             restore_memory_bundle(dst, data, mode="replace", restore_turns=True)
         self.assertEqual(dst.lookup_ref(sk, "a").content, "第一句")
 
+    def test_single_qq_ref_preserves_image_only_and_blank_body(self):
+        sk = "private:self"
+        dst = LiteStore(self.root / "refs.db")
+        for mid, note in (("pic", "配图"), ("blank", "")):
+            self.store.append_turn(sk, role="assistant", sender_id="bot", content="[配图]", msg_id=mid,
+                                   message_refs=((mid, "", note),))
+        restore_memory_bundle(dst, export_memory_bundle(self.store, include_turns=True), restore_turns=True)
+        for mid in ("pic", "blank"):
+            self.assertEqual(dst.lookup_ref(sk, mid), self.store.lookup_ref(sk, mid))
+
+    def test_merge_keeps_stricter_recall_rule_in_both_directions(self):
+        sk = "private:self"
+        dst = LiteStore(self.root / "merge.db")
+        text = "我点咖啡要杏仁奶"
+        for store, hidden in ((self.store, True), (dst, False)):
+            store.append_turn(sk, role="user", sender_id="self", content=text, msg_id="a", created_at=123,
+                              message_refs=(("a", text, ""), ("alias", text, "图片")), exclude_recall=hidden)
+        dst.append_turn("group:test", role="user", sender_id="self", content="群聊", msg_id="a")
+        with closing(dst._connect()) as db, db:
+            db.execute("INSERT INTO session_summaries(scope_key,summary,last_turn_id) VALUES(?,?,?)", (sk, text, 1))
+            db.execute("INSERT INTO turn_episodes(scope_key,start_turn_id,end_turn_id,started_at,ended_at,"
+                       "turn_count,content,content_hash,updated_at) VALUES(?,1,1,123,123,1,?,'xx',123)", (sk, text))
+        self.assertTrue(dst.search_turn_details(sk, "咖啡", before_id=99))
+        previous = export_memory_bundle(dst, include_turns=True)
+        for data in (export_memory_bundle(self.store, include_turns=True), previous):
+            restore_memory_bundle(dst, data, mode="merge", restore_turns=True)
+            self.assertTrue(dst.recent_turns(sk)[0].exclude_recall)
+            self.assertEqual(dst.lookup_ref(sk, "a").content, "")
+            self.assertEqual(dst.lookup_ref(sk, "alias").image_note, "")
+            self.assertEqual(dst.lookup_ref("group:test", "a").content, "群聊")
+            self.assertFalse(dst.search_turn_details(sk, "咖啡", before_id=99))
+            with closing(dst._connect()) as db:
+                for table in ("turn_episodes", "session_summaries"):
+                    self.assertIsNone(db.execute(f"SELECT 1 FROM {table} WHERE scope_key=?", (sk,)).fetchone())
+
     def test_backup_includes_dates_only_in_all_and_turn_ids_remap(self):
         private = "private:self"
         now = dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)

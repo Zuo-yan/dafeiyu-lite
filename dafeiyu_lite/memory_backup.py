@@ -96,7 +96,10 @@ def _export_turn_refs(db: sqlite3.Connection, turns: list[dict], scope: str) -> 
             hidden = t["exclude_recall"] or start < 0
             refs.append([r["msg_id"], 0 if hidden else start, 0 if hidden else len(r["content"]),
                          "" if hidden else r["image_note"][:96]])
-        if refs and (len(refs) > 1 or refs[0][0] != t["msg_id"]):
+        # 即使只有一个同名索引，图片、空白占位或正文片段也可能与整轮不同。
+        default = [t["msg_id"], 0, 0 if t["exclude_recall"] else len(t["content"]),
+                   "" if t["exclude_recall"] else t["image_note"]]
+        if refs and refs != [default]:
             # 与 media_files 一样保留 v1 格式的扁平字段，旧备份没有此字段也能还原。
             t["qq_refs"] = json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
 
@@ -134,6 +137,17 @@ def _restore_turn_refs(db: sqlite3.Connection, t: dict, turn_id: int, exclude: b
                                       "" if hidden else body, "" if hidden else note,
                                       float(t.get("created_at") or 0), turn_id),
         )
+
+
+def _restrict_merged_turn(db: sqlite3.Connection, sk: str, turn_id: int, msg_id: str) -> None:
+    """合并为禁止召回时保留可见原文，移除能绕过标记的派生索引和摘要。"""
+    db.execute("UPDATE turns SET exclude_recall=1 WHERE id=? AND scope_key=?", (turn_id, sk))
+    db.execute("DELETE FROM turn_details_fts WHERE rowid=?", (turn_id,))
+    db.execute("UPDATE ref_index SET content='', image_note='' WHERE scope_key=? AND "
+               "(turn_id=? OR (turn_id=0 AND msg_id=? AND msg_id<>''))", (sk, turn_id, msg_id))
+    db.execute("DELETE FROM turn_episodes WHERE scope_key=? AND start_turn_id<=? AND end_turn_id>=?",
+               (sk, turn_id, turn_id))
+    db.execute("DELETE FROM session_summaries WHERE scope_key=? AND last_turn_id>=?", (sk, turn_id))
 
 
 def export_memory_bundle(
@@ -708,6 +722,7 @@ def restore_memory_bundle(
                 sd_skipped += 1
 
         remapped: dict[tuple[str, int], int] = {}
+        conflicting_scopes: set[str] = set()
         if restore_turns and raw_turns:
             # 使用本地自增 ID 重建引用及摘要游标。精确时间和消息 ID 避免同秒同文的两轮被误吞。
             db.execute("CREATE INDEX IF NOT EXISTS idx_turns_restore ON turns(scope_key, created_at)")
@@ -725,6 +740,11 @@ def restore_memory_bundle(
                         "AND sender_id=? AND msg_id=? LIMIT 1", (sk, c_at, role, content, sender_id, msg_id)
                     ).fetchone()
                     if existing:
+                        if exclude != bool(existing[1]):
+                            # 双向合并都遵守更严格的一侧，不能再导入可能包含该轮的旧摘要。
+                            conflicting_scopes.add(sk)
+                            if exclude:
+                                _restrict_merged_turn(db, sk, existing[0], msg_id)
                         _restore_turn_refs(db, t, existing[0], exclude or bool(existing[1]))
                         if t.get("id"):
                             remapped[(sk, t["id"])] = existing[0]
@@ -760,7 +780,7 @@ def restore_memory_bundle(
         for sm in raw_summaries:
             sk = str(sm.get("scope_key") or "").strip()
             body = str(sm.get("summary") or "").strip()
-            if not sk or not body:
+            if not sk or not body or sk in conflicting_scopes:
                 continue
             existing_sm = db.execute("SELECT summary FROM session_summaries WHERE scope_key = ?", (sk,)).fetchone()
             if clean_mode == "merge" and existing_sm and str(existing_sm["summary"] or "").strip():
