@@ -1,10 +1,23 @@
 {
-  "current_version": "0.32.0",
+  "current_version": "0.33.0",
   "releases": [
+    {
+      "version": "0.33.0",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "新增「GitHub 仓库自动同步与部署」拓展：三路合并、模型智能解冲突与自愈热部署",
+      "highlights": [
+        "新增可选拓展 repo_auto_updater（默认绑定 Zuo-yan/dafeiyu-lite main 分支，支持改绑任意公开/私有 GitHub 仓库与可选 PAT）：在隔离工作区 runtime/updater/repo 自动建立基线并追踪上游提交，即便线上部署目录无 .git 也可无缝三路合并",
+        "新增轻量内置模型冲突融合与门禁自修流水线（dafeiyu_lite/self_updater.py）：无冲突直接干净合并；存在代码冲突时复用现有主模型通道逐文件融合本地定制与上游新功能（0 额外进程，适配 952 MiB 内存），并对 VERSION 与 changelog.json 执行确定性无损合并",
+        "上线前内置四重校验门禁（Python 字节码编译、前端 DOM ID / CSP / 历史记录守卫、Node JS 语法检查与单元测试），不通过支持模型自动自修最多 2 轮，仍未过则直接拦截绝不推坏代码上线",
+        "支持自动备份最近 2 份代码快照、硬编码绝对保护 runtime/、.venv/、.env、data/stickers/、data/persona_v2.md 与（默认保护的）web_auth.py；Linux systemd 下通过独立 transient unit 拉起看门狗重启并做 65 秒健康自检，启动异常自动回滚恢复",
+        "拓展抽屉内置实时同步控制台（版本对照、阶段进度、待合入提交预览、门禁徽标、更新历史与一键回滚），同时开放仅主人可用的私聊动作（check_updates / sync_and_deploy / rollback_last）"
+      ]
+    },
     {
       "version": "0.32.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "优化",
       "title": "统一多模式「当前运行引擎」展示、动态思考改滑动开关并隐藏冗余思考档位",
       "highlights": [
         "修复工作台状态浮层、总览页 KPI 卡片与模型摘要栏在「全权智能调度」和「双模型分工」下仍固定显示单个底层模型名的问题：全自动模式现统一展示「全权智能调度 · Helium / Carbon / Neon」，双模型模式展示「双模型：日常 ⇄ 任务」，固定单模型开启动态思考时自动隐藏静态档位后缀",

@@ -4413,7 +4413,11 @@ function bindEvents() {
     const qrStartBtn = e.target.closest('[data-int-qr-start]');
     if (qrStartBtn) { startIntegrationQrLogin(qrStartBtn.dataset.intQrStart); return; }
     const qrCancelBtn = e.target.closest('[data-int-qr-cancel]');
-    if (qrCancelBtn) { stopIntegrationQrPoll(qrCancelBtn.dataset.intQrCancel, true); }
+    if (qrCancelBtn) { stopIntegrationQrPoll(qrCancelBtn.dataset.intQrCancel, true); return; }
+    const updActionBtn = e.target.closest('[data-updater-action]');
+    if (updActionBtn) { handleSelfUpdaterAction(updActionBtn.dataset.updaterAction, updActionBtn); return; }
+    const updRollbackBtn = e.target.closest('[data-updater-rollback]');
+    if (updRollbackBtn) { handleSelfUpdaterRollback(updRollbackBtn.dataset.updaterRollback || ''); }
   });
   $('int-drawer-body')?.addEventListener('change', (e) => {
     const wcSel = e.target.closest('select[data-wc-level]');
@@ -4791,6 +4795,13 @@ function formatIntegrationSummary(it) {
   if (it.service_id === 'spotify') {
     return { text: it.configured ? '已授权 · 可查询播放状态与收听记录' : '待绑定 · 打开接入教程，连接 Spotify 账号', cls: '' };
   }
+  if (it.service_id === 'repo_auto_updater') {
+    const repo = String(it.config?.repo_url || 'Zuo-yan/dafeiyu-lite').replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
+    const br = String(it.config?.branch || 'main');
+    const modeMap = { auto: '全自动合并部署', confirm: '预合并待确认', manual: '手动触发' };
+    const mTxt = modeMap[String(it.config?.sync_mode || 'auto')] || '全自动合并部署';
+    return { text: `绑定 ${repo} (${br}) · ${mTxt}`, cls: it.enabled ? 'is-live' : '' };
+  }
   if (it.auth_mode === 'qr_cookie') {
     const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
     return {
@@ -5149,6 +5160,7 @@ function renderIntegrationDrawer(it) {
   }).join('');
   const cacheLine = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '保存并启用后将自动刷新缓存（也可点左下角「测试连通」立即查看）');
   const isSpotify = it.service_id === 'spotify' && it.auth_mode === 'oauth2';
+  const isSelfUpdater = it.service_id === 'repo_auto_updater';
   const showAuthSection = isSpotify || isQrAuth || (it.secret_fields || []).length > 0;
 
   body.innerHTML = `
@@ -5176,6 +5188,12 @@ function renderIntegrationDrawer(it) {
           </label>
         ` : ''}
       </div>
+
+      ${isSelfUpdater ? `
+        <div id="int-self-updater-panel" class="int-drawer-section updater-panel">
+          <div class="empty-state">正在读取 GitHub 自动同步引擎状态…</div>
+        </div>
+      ` : ''}
 
       ${cfgInputs ? `
         <div class="int-drawer-section">
@@ -5246,6 +5264,11 @@ function renderIntegrationDrawer(it) {
     ` : ''}
   `;
   hydrateWorldCascaders();
+  if (isSelfUpdater) {
+    loadSelfUpdaterPanel();
+  } else {
+    stopSelfUpdaterPoll();
+  }
 }
 
 function openIntegrationDrawer(serviceId, initialTab = 'config') {
@@ -5269,6 +5292,7 @@ function openIntegrationDrawer(serviceId, initialTab = 'config') {
 
 function closeIntegrationDrawer() {
   stopAllQrPolls();
+  stopSelfUpdaterPoll();
   const sid = state.activeIntDrawerId;
   state.activeIntDrawerId = null;
   const opener = state.integrationOpener;
@@ -5489,6 +5513,7 @@ function catalogIcon(id) {
     wiki_moegirl: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
     bilibili: 'M7 3l4 4m6-4-4 4M5 7h14q3 0 3 3v8q0 3-3 3H5q-3 0-3-3v-8q0-3 3-3M8 12v3m8-3v3',
     spotify: 'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4',
+    repo_auto_updater: 'M6 3v12m0 0a3 3 0 1 0 3 3 3 3 0 0 0-3-3m12-9a3 3 0 1 0-3-3 3 3 0 0 0 3 3m0 0v3a4 4 0 0 1-4 4H9',
   };
   return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[id] || 'M4 4h16v13H9l-5 4Z'}"/></svg>`;
 }
@@ -5499,7 +5524,243 @@ const pluginNotes = {
   bilibili: '分享视频链接就能看懂内容，扫码后还可查询历史、点赞和加入稍后再看。',
   weather: '同步两地的天气与空气质量，出门前提醒带伞，也能查全球城市。',
   wiki_moegirl: '从动漫角色到日常冷知识，一次查询萌娘百科和维基百科。',
+  repo_auto_updater: '绑定 GitHub 开源仓库，发现新功能自动三路合并、模型解冲突、跑通门禁测试并热部署重启。',
 };
+
+let selfUpdaterPollTimer = null;
+
+function stopSelfUpdaterPoll() {
+  if (selfUpdaterPollTimer) {
+    clearTimeout(selfUpdaterPollTimer);
+    selfUpdaterPollTimer = null;
+  }
+}
+
+function formatUpdaterTs(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '暂无';
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return '暂无';
+  return d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+function renderSelfUpdaterPanel(snap) {
+  const panel = $('int-self-updater-panel');
+  if (!panel) return;
+  if (!snap || typeof snap !== 'object') {
+    panel.innerHTML = '<div class="empty-state">暂未获取到自更新引擎状态</div>';
+    return;
+  }
+  const st = String(snap.status || 'idle');
+  const running = Boolean(snap.running || st === 'restarting');
+  const behind = Number(snap.behind_count || 0);
+  const statusMap = {
+    idle: ['待检查', ''],
+    checking: ['检查中…', 'gemini'],
+    up_to_date: ['已是最新', 'ok'],
+    update_available: [`有 ${behind} 条新提交`, 'warn'],
+    running: ['自动合并中…', 'gemini'],
+    ready_to_deploy: ['已预合并待部署', 'gemini'],
+    restarting: ['看门狗重启自检中…', 'gemini'],
+    deployed: ['已同步上线', 'ok'],
+    deployed_need_restart: ['已同步待重启', 'warn'],
+    rolled_back: ['已自动回滚', 'warn'],
+    error: ['执行异常', 'warn'],
+    restart_failed: ['重启失败', 'warn'],
+    rollback_failed: ['回滚异常', 'warn'],
+  };
+  const [stLabel, stCls] = statusMap[st] || [st, ''];
+  const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'Zuo-yan/dafeiyu-lite';
+  const branchLabel = snap.configured_branch || snap.branch || 'main';
+  const localVer = snap.local_version || '--';
+  const remoteVer = snap.remote_version || '';
+  const remoteSha = (snap.last_remote_sha || '').slice(0, 8);
+  const deployBtnLabel = snap.ready_to_deploy ? '确认并部署已验收版本' : '立即合并并部署';
+
+  const pending = Array.isArray(snap.pending_commits) ? snap.pending_commits : [];
+  const pendingHtml = pending.length ? `
+    <div class="updater-subblock">
+      <div class="updater-subhead">待合入上游提交（${behind || pending.length} 条）</div>
+      <ul class="updater-commits-list">
+        ${pending.slice(0, 6).map((c) => `
+          <li>
+            <code class="updater-sha">${esc(c.short_sha || '')}</code>
+            <span class="updater-commit-msg">${esc(c.subject || '')}</span>
+          </li>
+        `).join('')}
+      </ul>
+    </div>
+  ` : '';
+
+  const checks = Array.isArray(snap.last_verify_report?.checks) ? snap.last_verify_report.checks : [];
+  const verifyHtml = checks.length ? `
+    <div class="updater-verify-chips">
+      ${checks.map((c) => `<span class="badge ${c.ok ? 'ok' : 'warn'}" title="${esc(c.detail || '')}">${c.ok ? '✓' : '✕'} ${esc(c.name || '')}</span>`).join('')}
+    </div>
+  ` : '';
+
+  const aiFiles = Array.isArray(snap.last_ai_resolved_files) ? snap.last_ai_resolved_files : [];
+  const aiNoteHtml = aiFiles.length ? `
+    <div class="updater-ai-note">最近由模型${snap.last_ai_model ? `（${esc(snap.last_ai_model)}）` : ''}智能融合 ${aiFiles.length} 个冲突文件：${esc(aiFiles.join('、'))}</div>
+  ` : '';
+
+  const backups = Array.isArray(snap.backups) ? snap.backups : [];
+  const backupsHtml = backups.length ? `
+    <div class="updater-subblock">
+      <div class="updater-subhead">可回滚代码快照（自动保留最近 2 份，绝不触碰记忆与表情包）</div>
+      <div class="updater-backups-list">
+        ${backups.map((b) => `
+          <div class="updater-backup-row">
+            <div class="updater-backup-meta">
+              <strong class="tabular">${esc(b.name)}</strong>
+              <span class="muted tabular">${esc(String(b.size_kb))} KiB · ${esc(formatUpdaterTs(b.created_at))}</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-updater-rollback="${esc(b.name)}" ${running ? 'disabled' : ''}>回滚此版</button>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  ` : '';
+
+  const hist = Array.isArray(snap.history) ? snap.history : [];
+  const histHtml = hist.length ? `
+    <details class="advanced-fold">
+      <summary class="advanced-fold-summary">
+        <span>最近更新与合并记录</span>
+        <span class="badge tabular">${hist.length} 条</span>
+      </summary>
+      <div class="advanced-fold-body updater-history-list">
+        ${hist.slice(0, 8).map((h) => `
+          <div class="updater-history-item">
+            <div class="row-between" style="gap:6px; flex-wrap:wrap;">
+              <span class="badge ${h.ok ? 'ok' : 'warn'}">${h.ok ? '成功' : '失败'} · ${esc(h.action || 'sync')}</span>
+              <span class="muted tabular">${esc(formatUpdaterTs(h.ts))}</span>
+            </div>
+            <div class="updater-history-desc">${esc(h.summary || h.error || `${h.from_version || ''} -> ${h.to_version || ''}`)}</div>
+          </div>
+        `).join('')}
+      </div>
+    </details>
+  ` : '';
+
+  panel.innerHTML = `
+    <div class="row-between" style="gap:8px; flex-wrap:wrap;">
+      <h4 class="int-drawer-section-title">GitHub 自动同步控制台</h4>
+      <span class="badge ${stCls}">${esc(stLabel)}</span>
+    </div>
+    <div class="updater-status-grid tabular">
+      <div class="updater-kv"><span>绑定仓库</span><strong>${esc(repoLabel)} (${esc(branchLabel)})</strong></div>
+      <div class="updater-kv"><span>版本对照</span><strong>v${esc(localVer)}${remoteVer ? ` → v${esc(remoteVer)}` : ''}${remoteSha ? ` (${esc(remoteSha)})` : ''}</strong></div>
+      <div class="updater-kv"><span>上次检查</span><strong>${esc(formatUpdaterTs(snap.last_checked_at))}</strong></div>
+      <div class="updater-kv"><span>环境依赖</span><strong>${snap.git_available ? 'git 正常' : '缺少 git'} · ${snap.node_available ? 'node 正常' : '无 node'}</strong></div>
+    </div>
+    <div class="updater-stage-bar ${running ? 'is-running' : (snap.last_error ? 'is-error' : '')}">
+      <span>${esc(snap.stage_message || '已就绪，点击下方按钮立即检查或开启定时巡检')}</span>
+    </div>
+    ${snap.last_run_summary ? `<div class="updater-summary-line">最近更新摘要：${esc(snap.last_run_summary)}</div>` : ''}
+    ${aiNoteHtml}
+    ${verifyHtml}
+    ${snap.last_error ? `<div class="updater-error-box">${esc(snap.last_error)}</div>` : ''}
+    <div class="updater-actions-row">
+      <button type="button" class="btn btn-secondary btn-sm" data-updater-action="check" ${running ? 'disabled' : ''}>立即检查更新</button>
+      <button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy" ${running ? 'disabled' : ''}>${esc(deployBtnLabel)}</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-updater-action="stage" ${running ? 'disabled' : ''}>仅预合并与测试</button>
+    </div>
+    ${pendingHtml}
+    ${backupsHtml}
+    ${histHtml}
+  `;
+}
+
+async function loadSelfUpdaterPanel() {
+  stopSelfUpdaterPoll();
+  if (state.activeIntDrawerId !== 'repo_auto_updater') return;
+  try {
+    const snap = await api('/api/self-updater/status');
+    renderSelfUpdaterPanel(snap);
+    if (state.activeIntDrawerId === 'repo_auto_updater' && (snap.running || snap.status === 'restarting')) {
+      selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 2500);
+    }
+  } catch (e) {
+    const panel = $('int-self-updater-panel');
+    if (panel) {
+      panel.innerHTML = `<div class="updater-error-box">读取同步状态失败：${esc(e.message)}（若服务正在重启，请几秒后刷新）</div>`;
+    }
+    if (state.activeIntDrawerId === 'repo_auto_updater') {
+      selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 3500);
+    }
+  }
+}
+
+async function handleSelfUpdaterAction(action, btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    if (action === 'check') {
+      showToast('正在连接 GitHub 检查仓库提交…', 'info');
+      const res = await api('/api/self-updater/check', { method: 'POST' });
+      if (res.status) renderSelfUpdaterPanel(res.status);
+      if (res.has_update) {
+        showToast(`发现 ${res.behind_count} 条新提交（远端 v${res.remote_version || '?'}）`, 'ok');
+      } else {
+        showToast('当前代码已是仓库最新版本', 'ok');
+      }
+      await loadIntegrations();
+      return;
+    }
+    const applyDeploy = action === 'deploy';
+    if (applyDeploy) {
+      const ok = await askConfirm({
+        title: '立即合并最新代码并热部署？',
+        desc: '系统将在隔离暂存区执行三路合并（遇冲突自动调用模型融合），跑通全部语法与测试门禁后自动备份并重启服务；若新版本启动异常将自动回滚。',
+        okText: '确认合并并部署',
+      });
+      if (!ok) return;
+    }
+    const res = await api('/api/self-updater/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apply_deploy: applyDeploy }),
+    });
+    if (res.status) renderSelfUpdaterPanel(res.status);
+    showToast(applyDeploy ? '已启动自动合并与热部署流水线，请观察实时进度…' : '已启动暂存区预合并与测试校验…', 'info');
+    stopSelfUpdaterPoll();
+    selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 1500);
+  } catch (e) {
+    showToast(`操作失败：${e.message}`, 'err');
+    await loadSelfUpdaterPanel();
+  } finally {
+    if (btnEl && btnEl.isConnected) btnEl.disabled = false;
+  }
+}
+
+async function handleSelfUpdaterRollback(backupName) {
+  const ok = await askConfirm({
+    title: `回滚到备份快照「${backupName}」？`,
+    desc: '将还原该快照中的代码文件并按设置自动重启服务（绝不会影响记忆数据库、表情包、人设与 .env 密钥）。',
+    okText: '确认回滚',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    showToast('正在还原代码备份快照…', 'info');
+    const res = await api('/api/self-updater/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backup: backupName }),
+    });
+    if (res.status) renderSelfUpdaterPanel(res.status);
+    showToast(
+      res.restarting ? `已回滚至 v${res.to_version || ''}，正在重启服务…` : `已回滚至 v${res.to_version || ''}`,
+      'ok'
+    );
+    if (res.restarting) {
+      stopSelfUpdaterPoll();
+      selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 3000);
+    }
+  } catch (e) {
+    showToast(`回滚失败：${e.message}`, 'err');
+  }
+}
 
 function renderIntegrationCatalog(cat) {
   const filter = state.intCatalogFilter;
