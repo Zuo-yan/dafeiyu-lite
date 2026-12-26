@@ -19,6 +19,7 @@ class QQCounts:
     busy: int = 0
     delivered: int = 0
     partial: int = 0
+    fallback: int = 0
     unconfirmed: int = 0
     interactions: int = 0
     typing_errors: int = 0

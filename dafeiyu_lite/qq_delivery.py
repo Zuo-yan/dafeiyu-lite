@@ -13,6 +13,7 @@ from botpy.http import Route
 
 from .integrations import sanitize_qq_outbound_urls
 from .qq_inbox import expired
+from .qq_play import SHORT_REPLY_LIMIT
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ def _category(err: Exception) -> str:
         return "url"
     if "消息长度超限" in text or "消息过长" in text or "40054007" in text or "40054018" in text:
         return "length"
-    if "引用消息" in text or "message_reference" in text or "ref_idx" in text:
+    if any(k in text for k in ("引用消息", "message_reference", "ref_idx", "suggest_prompt")):
         return "unsupported"
     if (isinstance(err, (errors.AuthenticationFailedError, errors.NotFoundError,
                          errors.MethodNotAllowedError, errors.SequenceNumberError))
@@ -70,7 +71,7 @@ def _category(err: Exception) -> str:
             or any(k in text for k in ("内容违规", "内容无效", "无好友关系", "频控", "无效", "未授权"))):
         return "rejected"
     if (isinstance(err, errors.ForbiddenError)
-            or any(k in text for k in ("无权限", "不支持", "参数", "unsupported", "suggest_prompt", "invalid field"))):
+            or any(k in text for k in ("无权限", "不支持", "参数", "unsupported", "invalid field"))):
         return "unsupported"
     return "retry"
 
@@ -147,8 +148,8 @@ async def send_text(message: object, content: str, *, sequence: int = 1, max_att
             if cleaned != content:
                 content = cleaned
                 continue
-        if category == "length" and len(content) > 450:
-            content = content[:449].rstrip() + "…"
+        if category == "length" and len(content) > SHORT_REPLY_LIMIT:
+            content = content[:SHORT_REPLY_LIMIT - 1].rstrip() + "…"
             continue
         if category != "retry":
             logger.warning("QQ 文字未送达 (%s)", category)

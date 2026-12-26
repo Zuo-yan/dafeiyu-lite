@@ -20,6 +20,7 @@ _POKE = "戳戳大肥鱼"
 _NOW = "看看鱼在干嘛"
 _CALENDAR = "看看陪伴日历"
 DRAW_MEMORY = "捞一条回忆"
+SHORT_REPLY_LIMIT = 450
 READ_WATCH = "看看未读动态"
 PRIVATE_ACTIONS = frozenset((*_LIFE_ACTIONS, _POKE, _NOW, _CALENDAR, DRAW_MEMORY, READ_WATCH))
 
@@ -39,14 +40,21 @@ def watch_digest(events: list[dict]) -> str:
     """展示本地已收到的三条动态，去掉外链与多余换行。"""
     if not events:
         return "海面静悄悄的，暂时没有新的未读动态。"
-    def plain(value: str, limit: int) -> str:
-        return " ".join(re.sub(r"https?://\S+", "", value, flags=re.I).split())[:limit]
+    def plain(value: str) -> str:
+        return " ".join(re.sub(r"https?://\S+", "", value, flags=re.I).split())
+
+    def shorten(text: str, budget: int) -> str:
+        return text if len(text) <= budget else text[:budget - 1].rstrip() + "…"
 
     lines = ["刚捞到这些动态，按时间从早到晚排好啦。"]
-    for event in reversed(events[:3]):
-        author = plain(str(event.get("author") or ""), 32) or "关注账号"
-        summary = plain(str(event.get("summary") or ""), 180) or "分享了一条链接"
-        lines.append(f"· {author}　{summary}")
+    page = events[:3]
+    # 把换行、署名也计入上限，确保每条都有摘要，整页只需要一次确认。
+    line_budget = (SHORT_REPLY_LIMIT - len(lines[0])) // len(page) - 1
+    for event in reversed(page):
+        author = shorten(plain(str(event.get("author") or "")), 32) or "关注账号"
+        prefix = f"· {author}　"
+        summary = plain(str(event.get("summary") or "")) or "分享了一条链接"
+        lines.append(prefix + shorten(summary, min(180, line_budget - len(prefix))))
     return "\n".join(lines)
 
 

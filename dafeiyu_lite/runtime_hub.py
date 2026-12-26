@@ -2611,7 +2611,7 @@ class RuntimeHub:
             if pair and peer.mood_scope and not quoted:
                 prev = next((t.content for t in reversed(prior_turns) if t.role == "user"
                              and t.sender_id != "webui_owner" and not t.image_note and not t.reply_to_msg_id
-                             and 0 <= now.timestamp() - t.created_at < 600 and safe_detail(t.content)), "")
+                             and not t.exclude_recall and 0 <= now.timestamp() - t.created_at < 600 and safe_detail(t.content)), "")
                 self.life.observe_group_exchange(pair=pair, text=text, event=event, owner_spoke=is_owner,
                                                  previous_text=prev, now_ts=now.timestamp())
         else:
@@ -2626,7 +2626,7 @@ class RuntimeHub:
     def record_qq_delivery(self, scope_key: str, *, content: str, sticker: str,
                            refs: tuple[tuple[str, str, str], ...], exclude_recall: bool,
                            reset_window: bool, greeting: tuple | None = None,
-                           watch_events: list[dict] | None = None) -> None:
+                           watch_events: list[dict] | None = None, hurt_at: float | None = None) -> None:
         """仅将确认送达的消息写入历史。截短或降级时下一轮重建热窗口。"""
         if reset_window:
             self._prompt_scopes.pop(scope_key, None)
@@ -2638,6 +2638,8 @@ class RuntimeHub:
         )
         if sticker:
             self.store.mark_sticker_used(sticker)
+        if hurt_at is not None and content and scope_key == bound_scopes()[0]:
+            self.life.clear_group_hurt(expected_at=hurt_at)
         if watch_events and content:
             self.watch_hub.mark_mentioned_in_reply(content, watch_events)
         if greeting and content and reply_mentions_special_day_greeting(content, greeting[1]):
@@ -2674,6 +2676,8 @@ class RuntimeHub:
         # 网页可借用真实会话作预览，但不能把模拟消息写回 QQ 的历史及记忆。
         if channel == "webui_sandbox" and scope_key not in {"sandbox:group", "private:sandbox"}:
             allow_memory = persist_turns = False
+        user_recorded = False
+        late_failure = None
         try:
             async with self.limiter.lock:
                 def _record_failure(err: Exception) -> None:
@@ -2692,7 +2696,7 @@ class RuntimeHub:
                             trace=trace,
                         )
                     )
-                    if persist_turns:
+                    if persist_turns and not user_recorded:
                         image_note = f"附带{len(images)}张图" if images else ""
                         self.store.append_turn(
                             scope_key,
@@ -3043,7 +3047,7 @@ class RuntimeHub:
                     if not preview:
                         self.life.tick(now_utc=now, **self._life_context_kwargs())
                     life_view = self.life.conversation_view(group=scope_key if scope_type == "group" else "",
-                                                            sender=sender_id, preview=preview)
+                                                            sender=sender_id, preview=preview or indirect_input)
                     static_cognition_note, dynamic_life_note = self._split_cognition_and_life_notes(
                         scope_type=scope_type, is_owner=is_owner, user_text=text, now_utc=now, life_view=life_view,
                     )
@@ -3059,6 +3063,8 @@ class RuntimeHub:
                                 dim=emb_dim, now_ts=now.timestamp(),
                                 last_local_ts=recent_turns[-1].created_at if recent_turns else 0,
                             )
+                    # 生成时只借用这条情绪线索。实际发出完整答复后再消费，不能清掉等待期间的新事件。
+                    hurt_at = self.life.pending_hurt_at() if await_delivery and hurt_note else None
                     dynamic_life_note = "\n".join(p for p in (dynamic_life_note, cross_note, hurt_note) if p)
                     # 跨会话线索仅当轮可见，不允许模型把对端信息重新存进本地长期库。
                     allow_memory = bool(allow_memory and not images and image_status == "none"
@@ -3284,6 +3290,7 @@ class RuntimeHub:
                     _record_failure(err)
                     raise
 
+                late_failure = _record_failure if await_delivery else None
                 # 第三方连接受控读写动作执行（含权限校验 + 最多 1 次查询汇总 Followup 闭环）
                 integration_action_info: dict | None = None
                 integration_media_info: dict | None = None
@@ -3543,6 +3550,7 @@ class RuntimeHub:
                         message_refs=qq_refs,
                         exclude_recall=indirect_input,
                     )
+                    user_recorded = True
                     if not await_delivery:
                         self.store.append_turn(
                             scope_key,
@@ -3725,7 +3733,8 @@ class RuntimeHub:
                     life_after = self._apply_chat_mood(
                         life_view, scope_key=scope_key, sender_id=sender_id, is_owner=is_owner,
                         text=text, reply=final_reply, mood_op=parsed_mood_op, peer=peer,
-                        group=scope_type == "group", preview=preview, pair=pair, prior_turns=recent_turns,
+                        group=scope_type == "group", preview=preview or indirect_input,
+                        pair="" if hurt_at is not None else pair, prior_turns=recent_turns,
                         quoted=bool(ref_msg_id or ref_raw_text or images), hurt_note=hurt_note,
                     )
                 except Exception as err:
@@ -3768,6 +3777,7 @@ class RuntimeHub:
                 return {
                     "reply": final_reply,
                     "reply_bubbles": final_bubbles,
+                    **({"_qq_hurt_at": hurt_at} if hurt_at is not None else {}),
                     **({"_qq_watch": unread_watch_events} if await_delivery and unread_watch_events else {}),
                     **({"_qq_greeting": (greet_kv_key, today_special_days)}
                        if await_delivery and today_special_days and not greeted_today else {}),
@@ -3831,6 +3841,12 @@ class RuntimeHub:
                         else None
                     ),
                 }
+        except Exception as err:
+            # 插件、质检或记忆整理也可能在首轮推理之后失败。保留入站索引以阻止重投重复执行。
+            if late_failure is not None:
+                self._prompt_scopes.pop(scope_key, None)
+                late_failure(err)
+            raise
         finally:
             if isinstance(self.backend, AgyAcpBackend):
                 self.backend.schedule_deferred_quota_refresh(

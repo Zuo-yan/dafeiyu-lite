@@ -32,8 +32,16 @@ def extract_media_and_ref(data: dict) -> tuple[tuple[str, ...], bool, str, str]:
     ref_msg_id = scene_indexes(data).get("ref_msg_idx", "")
     quoted = data.get("message_type") in (103, "103") or bool(reference or ref_msg_id)
     reference = reference if isinstance(reference, dict) else {}
-    ref_msg_id = ref_msg_id or str(reference.get("message_id") or "").strip()
+    legacy_id = str(reference.get("message_id") or "").strip()
+    if ref_msg_id and legacy_id and legacy_id != ref_msg_id:
+        # 不让旧版结构里另一条消息的文字或附件冒充当前 REFIDX。
+        reference = {}
+    ref_msg_id = ref_msg_id or legacy_id
     ref_raw_text = str(reference.get("content") or "").strip()
+
+    # 分享卡片只采用事件层白名单字段，避免下载名片或位置预览图。
+    if str(data.get("message_type")) == "3":
+        return (), quoted, ref_msg_id[:256], ""
 
     attachments = list(data.get("attachments") or ())
     if quoted:
@@ -42,9 +50,12 @@ def extract_media_and_ref(data: dict) -> tuple[tuple[str, ...], bool, str, str]:
         matched = next((e for e in elements if ref_msg_id and e.get("msg_idx") == ref_msg_id), None)
         if not matched and len(elements) == 1 and (not ref_msg_id or not elements[0].get("msg_idx")):
             matched = elements[0]
+        if str((matched or {}).get("message_type")) in {"3", "101", "102"} or (
+                str(reference.get("message_type")) in {"3", "101", "102"}):
+            return attachment_urls(attachments), quoted, ref_msg_id[:256], ""
         if matched:
             ref_msg_id = ref_msg_id or str(matched.get("msg_idx") or "").strip()
-            ref_raw_text = ref_raw_text or str(matched.get("content") or "").strip()
+            ref_raw_text = str(matched.get("content") or "").strip() or ref_raw_text
             attachments.extend(matched.get("attachments") or ())
         attachments.extend(reference.get("attachments") or ())
 

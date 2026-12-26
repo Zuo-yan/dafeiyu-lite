@@ -519,6 +519,104 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("天气站 390，晴朗", self.model.requests[1].prompt_text)
         self.assertNotIn("白鲸港", json.dumps(self.hub.get_status_snapshot()["recent_metrics"], ensure_ascii=False))
 
+    async def test_no_lost_turn_after_review_failure_and_replay(self):
+        with patch.object(self.hub.post_reviewer, "review", side_effect=RuntimeError("synthetic failure")):
+            await self.emit("late", "我在等你的答复")
+        self.assertEqual([t.role for t in self.store.recent_turns(OWNER)], ["user", "assistant"])
+        self.assertEqual(self.hub.qq_health.counts.delivered, 0)
+        self.assertEqual(self.hub.qq_health.counts.fallback, 1)
+        self.assertEqual(self.hub.metrics[-1].trace["delivery"], "fallback")
+        self.assertFalse(self.hub.metrics[-1].ok)
+        self.assertNotIn(OWNER, self.hub._prompt_scopes)
+        self.assertEqual(self.store.lookup_ref(OWNER, "outref-1==").content, "")
+        self.client._seen_incoming.clear()
+        await self.emit("late", "我在等你的答复")
+        self.assertEqual(len(self.sent), 1)
+        await self.emit("next", "再试一下")
+        self.assertEqual(self.sent[-1][1]["content"], "我在听。")
+
+    async def test_hurt_survives_rejection_and_ignores_indirect_speech(self):
+        self.cfg.strict_tos_mode = False
+        await self.emit("voice", group=True, sender="guest", attachments=[
+            {"content_type": "voice", "asr_refer_text": "垃圾机器人"}])
+        self.assertFalse(self.hub.life._state.get("pending_group_hurt"))
+        await self.emit("hurt", "垃圾机器人", group=True, sender="guest")
+        self.assertTrue(self.hub.life._state.get("pending_group_hurt"))
+        self.responses = [{"code": 40034005, "message": "已过期"}]
+        await self.emit("fail", "你怎么了？")
+        self.assertIn("刚发生的事", self.model.requests[-1].prompt_text)
+        self.assertTrue(self.hub.life._state.get("pending_group_hurt"))
+        self.model.bubbles = ("刚才在群里有点委屈。",)
+        await self.emit("again", "你怎么了？")
+        self.assertIn("刚发生的事", self.model.requests[-1].prompt_text)
+        self.assertFalse(self.hub.life._state.get("pending_group_hurt"))
+
+    async def test_naked_quote_and_conflicting_reference(self):
+        self.model.op = {"action": "add", "content": "错误的第三方信息"}
+        self.model.integration_op = {"service": "spotify", "action": "pause"}
+        self.hub.integrations.execute_op = AsyncMock(return_value=None)
+        await self.emit("ref-only", message_type=103,
+                        message_scene={"ext": ["ref_msg_idx=correct"]},
+                        message_reference={"message_id": "wrong", "content": "不相关的转发"},
+                        msg_elements=[{"msg_idx": "correct", "content": "引用的原话"}])
+        self.assertIn("引用的原话", self.model.requests[-1].prompt_text)
+        self.assertNotIn("不相关的转发", self.model.requests[-1].prompt_text)
+        self.hub.integrations.execute_op.assert_not_called()
+        self.assertFalse(self.store.list_memories(OWNER))
+
+    async def test_card_previews_and_unstructured_payload_stay_private(self):
+        pic = {"content_type": "image/jpeg", "url": "https://example.invalid/private.jpg"}
+        with patch("dafeiyu_lite.bot.download_images", new=AsyncMock(return_value=[])) as download:
+            await self.emit("unknown", "不可转交的卡片原文", message_type=3, attachments=[pic])
+            self.assertNotIn("不可转交", self.model.requests[-1].prompt_text)
+            self.assertEqual(download.await_args.args[1], ())
+        urls, _, _, text = extract_media_and_ref({"message_type": 103, "msg_elements": [
+            {"message_type": 3, "content": "定位", "attachments": [pic]}]})
+        self.assertEqual((urls, text), ((), ""))
+
+    async def test_notice_unsupported_does_not_lose_body(self):
+        self.responses = [{"code": 40034011, "message": "suggest_prompt 参数无效"}]
+        await self.emit("n", message_type=104)
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotIn("suggest_prompt", self.sent[-1][1])
+        self.assertEqual(self.sent[0][1]["msg_seq"], self.sent[-1][1]["msg_seq"])
+        self.assertEqual(self.hub.qq_health.counts.delivered, 1)
+
+    async def test_long_reply_truncated_by_gateway_is_partial_but_split_is_complete(self):
+        self.model.bubbles = ("海" * 600,)
+        self.responses = [{"code": 40054007}, {"id": "cut"}]
+        await self.emit("long", "讲个故事")
+        counts = self.hub.qq_health.counts
+        self.assertEqual((counts.partial, counts.delivered), (1, 0))
+        self.assertEqual(self.hub.metrics[-1].trace["delivery"], "partial")
+        self.assertEqual(self.store.recent_turns(OWNER)[-1].content, "海" * 449 + "…")
+        self.assertEqual(self.store.lookup_ref(OWNER, "cut").content, self.sent[-1][1]["content"])
+        self.model.bubbles = ("风" * 1050,)
+        with patch("dafeiyu_lite.bot.human_bubble_delay_sec", return_value=0):
+            await self.emit("split", "再讲一个")
+        self.assertEqual(len(self.sent), 4)
+        self.assertEqual((counts.partial, counts.delivered), (1, 1))
+        self.assertEqual(self.hub.metrics[-1].trace["delivery"], "ok")
+
+    async def test_long_watch_digest_fits_gateway_and_advances(self):
+        self.add_updates(*(c * 179 for c in "甲乙丙丁"))
+
+        async def limited(route, *, json):
+            if len(json["content"]) > 450:
+                return {"code": 40054007}
+            return await self.respond(route, json=json)
+
+        self.client.http.request.side_effect = limited
+        await self.emit("first", "看看未读动态")
+        text = self.sent[-1][1]["content"]
+        self.assertLessEqual(len(text), 450)
+        self.assertEqual(text.count("…"), 3)
+        self.assertTrue(all(c in text for c in "乙丙丁"))
+        self.assertEqual(self.hub.watch_hub.count_unread(), 1)
+        await self.emit("second", "看看未读动态")
+        self.assertIn("甲" * 179, self.sent[-1][1]["content"])
+        self.assertEqual(self.hub.watch_hub.count_unread(), 0)
+
 
 class QQProtocol(unittest.IsolatedAsyncioTestCase):
     def test_reference_scene_and_multiple_elements(self):

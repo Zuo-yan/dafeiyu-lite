@@ -537,7 +537,12 @@ class DafeiyuLifeEngine:
         )
         self._save()
 
-    def clear_group_hurt(self) -> None:
+    def pending_hurt_at(self) -> float | None:
+        return (self._state.get("pending_group_hurt") or {}).get("at")
+
+    def clear_group_hurt(self, *, expected_at: float | None = None) -> None:
+        if expected_at is not None and expected_at != self.pending_hurt_at():
+            return
         if self._state.get("pending_group_hurt"):
             self._state["pending_group_hurt"] = {}
             self._save()

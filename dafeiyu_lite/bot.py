@@ -402,7 +402,7 @@ class DafeiyuLiteClient(botpy.Client):
                 event,
                 message,
                 image_urls=urls,
-                own_urls=attachment_urls(data.get("attachments") or []) if quoted else (),
+                own_urls=attachment_urls(data.get("attachments") or []) if quoted and kind != "card" else (),
                 msg_idx=scene_indexes(data).get("msg_idx", ""),
                 kind=kind,
                 quoted=quoted,
@@ -619,7 +619,8 @@ class DafeiyuLiteClient(botpy.Client):
         if not sent:
             sent = await send_text(item.message, text, suggestions=suggestions,
                                    http=getattr(self, "http", None), sequence=2 if file_name else 1)
-        self._count_delivery(("partial" if file_name and not sticker else "ok") if sent else "unconfirmed")
+        partial = (file_name and not sticker) or (sent and not sticker and sent.content != text)
+        self._count_delivery("unconfirmed" if not sent else "partial" if partial else "ok")
         # 置顶项以后可能被取消或删除，不能在历史和引用索引留下第二份正文。
         content = (private_view or sent.content) if sent else ""
         self.hub.record_qq_delivery(
@@ -635,6 +636,8 @@ class DafeiyuLiteClient(botpy.Client):
             counts.delivered += 1
         elif state == "partial":
             counts.partial += 1
+        elif state == "fallback":
+            counts.fallback += 1
         else:
             counts.unconfirmed += 1
 
@@ -716,7 +719,8 @@ class DafeiyuLiteClient(botpy.Client):
                     sender_id=item.sender_id, sender_label=item.sender_label, is_owner=item.is_owner,
                     text=effective_text, images=tuple(images), image_status=image_status,
                     msg_id=item.msg_id, ref_msg_id=ref_msg_id, ref_raw_text=item.ref_raw_text,
-                    qq_refs=qq_refs, indirect_input=kind != "text", allow_memory=not merged_urls, turn_trace=trace,
+                    qq_refs=qq_refs, indirect_input=kind != "text" or (quoted and not merged_text),
+                    allow_memory=not merged_urls, turn_trace=trace,
                     persist_turns=True,
                 )
         except Exception as err:
@@ -735,9 +739,10 @@ class DafeiyuLiteClient(botpy.Client):
             sent = await send_text(message, "本鱼刚刚脑袋转不过弯来，稍等再试一下。", sequence=reserved + 1,
                                    max_attempts=2)
             trace["delivery"] = "fallback" if sent else "unconfirmed"
-            self._count_delivery("ok" if sent else "unconfirmed")
+            self._count_delivery(trace["delivery"])
             self.hub.record_qq_delivery(
-                scope_key, content=sent.content if sent else "", sticker="", refs=(),
+                scope_key, content=sent.content if sent else "", sticker="",
+                refs=tuple((idx, "", "") for idx in sent.indexes) if sent else (),
                 exclude_recall=True, reset_window=True,
             )
             return
@@ -786,7 +791,7 @@ class DafeiyuLiteClient(botpy.Client):
                     else "本鱼刚才没接上话，再说一次好吗？")
             fallback = await send_text(message, text, sequence=reserved + 1 + int(attempted_media), max_attempts=2)
             trace["delivery"] = "fallback" if fallback else "unconfirmed"
-            self._count_delivery("partial" if fallback else "unconfirmed")
+            self._count_delivery(trace["delivery"])
             self.hub.record_qq_delivery(
                 scope_key, content=text if fallback else "", sticker="",
                 refs=tuple((idx, "", "") for idx in fallback.indexes) if fallback else (),
@@ -799,14 +804,19 @@ class DafeiyuLiteClient(botpy.Client):
         content = "\n".join(part.content for part in sent_parts)
         if image and not content and not sticker:
             content = "[配图]"
-        complete = len(sent_parts) == len(chunks) and (not (has_media or has_sticker) or image is not None)
+        # 分段会增删边界空白。比较实际正文，同时识别分段上限与网关重试导致的截断。
+        expected = "\n".join(raw)
+        text_complete = not raw or "".join(content.split()) == "".join(expected.split())
+        complete = (len(sent_parts) == len(chunks) and text_complete
+                    and (not (has_media or has_sticker) or image is not None))
         trace["delivery"] = "unconfirmed" if not (sent_parts or image) else "ok" if complete else "partial"
         self._count_delivery(trace["delivery"])
         self.hub.record_qq_delivery(
             scope_key, content=content, sticker=sticker, refs=tuple(refs),
             exclude_recall=bool(res.get("exclude_recall")),
-            reset_window=(not (content or sticker) or content != "\n".join(raw) or sticker != res.get("sticker", "")),
+            reset_window=(not (content or sticker) or content != expected or sticker != res.get("sticker", "")),
             greeting=res.get("_qq_greeting"), watch_events=res.get("_qq_watch"),
+            hurt_at=res.get("_qq_hurt_at") if complete else None,
         )
 
     async def _reply_text_with_retry(

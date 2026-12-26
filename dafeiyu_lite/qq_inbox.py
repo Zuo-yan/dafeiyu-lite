@@ -52,7 +52,7 @@ def event_text(data: dict, *, has_images: bool) -> tuple[str, str]:
                      if isinstance(v := fields.get(k), str) and v.strip()]
             if parts:
                 return "（对方分享了一张卡片）" + " · ".join(dict.fromkeys(parts)), "card"
-        return text or "（对方分享了一张卡片，未提供内容）", "card"
+        return "（对方分享了一张卡片，未提供内容）", "card"
     if typ in ("101", "102"):
         # 不把转发的聊天记录当作主人本人下达的指令。
         return "", "unsupported"
