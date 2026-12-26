@@ -5159,6 +5159,64 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
 .life-interact-bar .btn {
   flex: 1 1 118px;
 }
+.life-mood-log-box {
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: #f9fbff;
+  border: 1.4px solid rgba(31, 31, 56, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.life-mood-log-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text);
+}
+.life-mood-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 184px;
+  overflow-y: auto;
+}
+.life-mood-log-item {
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid rgba(31, 31, 56, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.life-mood-log-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.life-mood-log-src {
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+.life-mood-log-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.life-mood-log-reason {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.life-mood-empty {
+  font-size: 12px;
+  color: var(--text-soft);
+  padding: 4px 2px;
+}
 .life-dream-box {
   padding: 12px 14px;
   border-radius: 13px;

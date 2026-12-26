@@ -64,6 +64,7 @@ def build_turn_prompt(
     integration_result_note: str = "",
     cognition_note: str = "",
     owner_name: str = "",
+    allow_mood_op: bool = False,
 ) -> PromptBundle:
     """将人设、隔离边界、记忆、短期上下文、引用和图片状态组装为高可读 Prompt。"""
     sections: list[str] = [persona_text]
@@ -291,6 +292,14 @@ def build_turn_prompt(
             "把结构清晰、完整的回答放进 1 条完整长文本（[\"完整的一整段回答...\"]），不要拆碎。"
         )
 
+    mood_rule = (
+        "\n动态心境反馈（可选）：可附带 \"mood_op\": {\"mood\": -10~12, \"energy\": -6~6, \"satiety\": -6~8, \"warmth\": -4~10, \"empathy\": \"none|caring\", \"reason\": \"简短中文原因(<=28字)\"}；"
+        "仅在聊天让你真正开心、馋了、轻微傲娇委屈或察觉对方累/难过/吐槽倒霉事需要暖心陪伴（empathy=\"caring\"）时填写，平淡闲聊可省略。"
+        "注意区分「对方吐槽外部烦心事（应填 empathy=\"caring\" 安慰而非自己委屈）」与「直接夸你/嫌弃你」。"
+        if allow_mood_op
+        else ""
+    )
+
     sections.append(
         "## 本轮用户消息与输出要求\n"
         f"{sticker_section}\n"
@@ -299,7 +308,7 @@ def build_turn_prompt(
         "QQ 出站规范：回复正文禁止直接输出 http:// 或 https:// 裸链接（会被 QQ 官方接口拦截）；分享歌曲/视频时请直接说歌名、BV 号或说明已执行的动作。\n"
         "请只输出一个合法 JSON 对象（不要加额外前后缀说明），严格匹配字段：\n"
         "{\"reply\": [\"第一条气泡（正经长答时只放1条完整长文）\"], \"sticker\": \"\", \"memory_op\": {\"action\": \"none|add|update\", \"target_id\": null, \"content\": \"\"}}\n"
-        f"记忆规则：{mem_rule}"
+        f"记忆规则：{mem_rule}{mood_rule}"
     )
 
     return PromptBundle(prompt_text="\n\n".join(sections), schema=schema)
@@ -331,6 +340,7 @@ def build_delta_turn_prompt(
     integration_actions_guide: str = "",
     integration_result_note: str = "",
     cognition_note: str = "",
+    allow_mood_op: bool = False,
 ) -> PromptBundle:
     """同热窗口第 2~N 轮增量瘦身提示词：只发动态变化量，避免人设与历史对话叠罗汉。"""
     lines: list[str] = []
@@ -432,12 +442,17 @@ def build_delta_turn_prompt(
         if allow_memory_write
         else "本轮禁写记忆，action 必须为 \"none\""
     )
+    mood_delta_hint = (
+        "；情绪明显波动或对方难过/疲惫需安慰时可附可选 mood_op({mood,energy,satiety,warmth,empathy:\"none|caring\",reason})，平淡时省略"
+        if allow_mood_op
+        else ""
+    )
     lines.append(f"【当前消息（{sender_label}）】{current_text}")
     lines.append(
         "沿用人设与前文约定（回复正文禁止输出 http:// 或 https:// 裸链接），仅输出合法 JSON："
         "{\"reply\": [\"气泡（闲聊自然分1~3条或单条饱满，正经问答仅1条完整长文）\"], "
         "\"sticker\": \"\", \"memory_op\": {\"action\": \"none|add|update\", \"target_id\": null, \"content\": \"\"}}"
-        f"（记忆：{mem_hint}）。"
+        f"（记忆：{mem_hint}{mood_delta_hint}）。"
     )
     return PromptBundle(prompt_text="\n".join(lines), schema=schema)
 
@@ -605,6 +620,47 @@ def extract_integration_op(raw_text: str) -> dict | None:
         "service": service,
         "action": action,
         "params": params if isinstance(params, dict) else {},
+    }
+
+
+def extract_mood_op(raw_text: str) -> dict | None:
+    """从模型原始 JSON 响应中安全提取可选的语义 mood_op（服务端硬钳位防崩坏，无则返回 None）。"""
+    try:
+        data = _extract_json_object(raw_text)
+    except Exception:
+        return None
+    raw_op = data.get("mood_op")
+    if not isinstance(raw_op, dict):
+        return None
+
+    def _int_clamp(key: str, lo: int, hi: int) -> int:
+        val = raw_op.get(key)
+        if isinstance(val, bool) or val is None:
+            return 0
+        try:
+            num = int(round(float(val)))
+        except (TypeError, ValueError):
+            return 0
+        return max(lo, min(hi, num))
+
+    d_mood = _int_clamp("mood", -12, 15)
+    d_energy = _int_clamp("energy", -8, 8)
+    d_satiety = _int_clamp("satiety", -8, 10)
+    d_warmth = _int_clamp("warmth", -6, 12)
+    empathy = str(raw_op.get("empathy") or "none").strip().lower()
+    if empathy not in ("none", "caring"):
+        empathy = "none"
+    reason = str(raw_op.get("reason") or "").strip()[:60]
+
+    if d_mood == 0 and d_energy == 0 and d_satiety == 0 and d_warmth == 0 and empathy == "none" and not reason:
+        return None
+    return {
+        "mood": d_mood,
+        "energy": d_energy,
+        "satiety": d_satiety,
+        "warmth": d_warmth,
+        "empathy": empathy,
+        "reason": reason,
     }
 
 

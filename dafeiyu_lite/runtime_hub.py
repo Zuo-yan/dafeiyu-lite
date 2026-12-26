@@ -29,7 +29,7 @@ from .embedding_client import GeminiEmbeddingClient, content_sha1
 from .guardrails import QuotaSnapshot, RateLimiter
 from .integrations import IntegrationContext, IntegrationHost, IntegrationManager
 from .memory_lifecycle import ContextCompactor, MemoryConsolidator
-from .persona import _extract_json_object, build_delta_turn_prompt, build_turn_prompt, load_persona_text, load_reply_schema
+from .persona import _extract_json_object, build_delta_turn_prompt, build_turn_prompt, extract_mood_op, load_persona_text, load_reply_schema
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .qq_media import image_extension
 from .spacetime import build_spacetime_note, get_spacetime_snapshot, validate_timezone
@@ -2213,6 +2213,7 @@ class RuntimeHub:
                             integration_actions_guide=int_actions_guide,
                             cognition_note=cognition_note,
                             owner_name=self.get_owner_display_name(),
+                            allow_mood_op=self.life.is_enabled(),
                         )
                         is_warm = bool(
                             self.config.incremental_window_enabled
@@ -2250,6 +2251,7 @@ class RuntimeHub:
                                 integration_context=int_ctx_text,
                                 integration_actions_guide=int_actions_guide,
                                 cognition_note=cognition_note,
+                                allow_mood_op=self.life.is_enabled(),
                             )
                             send_prompt = delta_bundle.prompt_text
                             fallback_prompt = full_bundle.prompt_text
@@ -2382,6 +2384,7 @@ class RuntimeHub:
                                     integration_result_note=act_res.summary,
                                     cognition_note=cognition_note,
                                     owner_name=self.get_owner_display_name(),
+                                    allow_mood_op=self.life.is_enabled(),
                                 )
                                 fu_res = await self.backend.generate(
                                     ReplyRequest(
@@ -2479,6 +2482,7 @@ class RuntimeHub:
                             rewrite_feedback=review_res.rewrite_feedback,
                             cognition_note=cognition_note,
                             owner_name=self.get_owner_display_name(),
+                            allow_mood_op=self.life.is_enabled(),
                         )
                         rw_res = await self.backend.generate(
                             ReplyRequest(
@@ -2617,11 +2621,13 @@ class RuntimeHub:
                     memory_saved = False
 
                 life_after: dict = {}
+                parsed_mood_op = extract_mood_op(res.raw_text) if self.life.is_enabled() else None
                 try:
                     life_after = self.life.on_chat_interaction(
                         user_text=text,
                         assistant_reply=final_reply,
                         is_owner=is_owner,
+                        mood_op=parsed_mood_op,
                         **self._life_context_kwargs(),
                     )
                 except Exception as err:
@@ -2663,6 +2669,17 @@ class RuntimeHub:
                     "decision": preflight_dec.to_dict(),
                     "integration_action": integration_action_info,
                     "integration_media": integration_media_info,
+                    "life_mood": (
+                        {
+                            "mood_key": life_after.get("mood_key", ""),
+                            "mood_label": life_after.get("mood_label", ""),
+                            "mood": (life_after.get("vitals") or {}).get("mood"),
+                            "source": "llm" if parsed_mood_op is not None else "rule",
+                            "reason": (parsed_mood_op or {}).get("reason", ""),
+                        }
+                        if life_after
+                        else None
+                    ),
                     "integrations_trace": list(int_trace),
                     "life_mood": {
                         "mood_key": life_after.get("mood_key", ""),

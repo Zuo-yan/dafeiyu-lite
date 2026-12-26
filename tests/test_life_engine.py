@@ -12,6 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from dafeiyu_lite.config import AppConfig
 from dafeiyu_lite.life_engine import DafeiyuLifeEngine
+from dafeiyu_lite.persona import extract_mood_op
 from dafeiyu_lite.runtime_hub import RuntimeHub
 from dafeiyu_lite.webui import WebUIServer
 
@@ -264,6 +265,67 @@ class LifeEngineTests(unittest.TestCase):
                 self.assertIn("新加坡", all_text_sg)
 
         asyncio.run(_run())
+
+    def test_semantic_mood_op_empathy_clamping_and_history(self) -> None:
+        """验证主模型语义 mood_op 解析钳位、暖心陪伴共情切换、防误判吐槽与心情变动手账。"""
+        # 1) extract_mood_op 安全钳位极端值与过滤空对象
+        self.assertIsNone(extract_mood_op('{"reply":["hi"],"sticker":"","memory_op":{"action":"none","target_id":null,"content":""}}'))
+        clamped = extract_mood_op(
+            '{"reply":["抱抱你"],"sticker":"","memory_op":{"action":"none","target_id":null,"content":""},'
+            '"mood_op":{"mood":-99,"energy":99,"satiety":-99,"warmth":99,"empathy":"caring","reason":"主人加班好累，悄悄陪着你"}}'
+        )
+        self.assertIsNotNone(clamped)
+        assert clamped is not None
+        self.assertEqual(clamped["mood"], -12)
+        self.assertEqual(clamped["energy"], 8)
+        self.assertEqual(clamped["satiety"], -8)
+        self.assertEqual(clamped["warmth"], 12)
+        self.assertEqual(clamped["empathy"], "caring")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DafeiyuLifeEngine(Path(tmp) / "life_mood.json")
+            t0 = dt.datetime(2026, 12, 26, 6, 0, tzinfo=dt.timezone.utc)  # 14:00 Asia/Shanghai
+
+            # 2) 主模型语义判定 empathy="caring" -> 切换为「暖心陪伴」且写入 AI 语境手账
+            snap_care = eng.on_chat_interaction(
+                user_text="今天电脑一直蓝屏烦死了，加班好累",
+                assistant_reply="先歇口气别硬扛啦，本鱼陪你一块排查~",
+                is_owner=True,
+                mood_op={"mood": 0, "warmth": 8, "empathy": "caring", "reason": "主人电脑蓝屏加班很累，切到暖心陪伴"},
+                now_utc=t0,
+            )
+            self.assertEqual(snap_care["mood_key"], "caring")
+            self.assertEqual(snap_care["mood_label"], "暖心陪伴")
+            self.assertTrue(len(snap_care["mood_history"]) >= 1)
+            self.assertEqual(snap_care["mood_history"][0]["source"], "llm")
+            self.assertEqual(snap_care["mood_history"][0]["empathy"], "caring")
+            self.assertIn("暖心陪伴", snap_care["mood_history"][0]["reason"])
+
+            # 3) 随后聊到开心事（mood +10）-> 自然退出暖心陪伴并转为开心冒泡
+            t1 = t0 + dt.timedelta(minutes=5)
+            snap_happy = eng.on_chat_interaction(
+                user_text="搞定啦，多亏你思路太清晰了！",
+                assistant_reply="好耶！我就说肯定能搞定嘛~",
+                is_owner=True,
+                mood_op={"mood": 12, "warmth": 6, "empathy": "none", "reason": "帮主人修好电脑被夸开心冒泡"},
+                now_utc=t1,
+            )
+            self.assertEqual(snap_happy["mood_key"], "bubbly")
+            self.assertEqual(snap_happy["mood_label"], "开心冒泡")
+            self.assertEqual(snap_happy["mood_history"][0]["mood_delta"], 12)
+
+            # 4) 无 mood_op 时兜底规则也能区分「吐槽烦死了」-> 暖心陪伴，而不是扣大肥鱼心情变成委屈
+            t2 = t1 + dt.timedelta(minutes=5)
+            mood_before = snap_happy["vitals"]["mood"]
+            snap_rule = eng.on_chat_interaction(
+                user_text="气死我了这破网络又断了烦死了",
+                assistant_reply="别气别气，歇会儿喝口水~",
+                is_owner=True,
+                mood_op=None,
+                now_utc=t2,
+            )
+            self.assertEqual(snap_rule["mood_key"], "caring")
+            self.assertGreaterEqual(snap_rule["vitals"]["mood"], mood_before - 1)
 
 
 if __name__ == "__main__":

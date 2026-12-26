@@ -2851,6 +2851,10 @@ async function sendSandbox() {
     const winNote = win ? (win.mode === 'delta' ? ` · 增量窗#${win.turns_in_window || 2}` : ' · 新窗首轮') : '';
     const intAct = res.integration_action;
     const intNote = intAct ? ` · 连接:${intAct.service}.${intAct.action}${intAct.ok ? '' : '(拦截)'}` : '';
+    const lm = res.life_mood;
+    const moodNote = (lm && lm.mood_label)
+      ? ` · 心境:${lm.mood_label}${lm.reason ? `(${lm.reason})` : ''}`
+      : '';
     const traceList = Array.isArray(res.integrations_trace) ? res.integrations_trace : [];
     const hasActivePlugin = traceList.some((t) => t && (t.kind === 'action' || t.kind === 'enriched'));
     const hasWebSearch = !!(res.web_search && res.web_search.ok);
@@ -2866,7 +2870,7 @@ async function sendSandbox() {
       capParts.push('<span class="badge" title="本轮未调用拓展插件与原生联网">纯模型推理</span>');
     }
     const capStripHtml = `<div class="sb-cap-strip">${capParts.join('')}</div>`;
-    const metaHtml = `${capStripHtml}<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    const metaHtml = `${capStripHtml}<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(moodNote)}${esc(revNote)}${esc(memNote)}</div>`;
     if (bubbles.length > 1) {
       thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
       bubbles.slice(1).forEach((textItem, idx) => {
@@ -4819,6 +4823,51 @@ function renderLifePanel(life) {
     const val = Math.max(0, Math.min(100, Number(v[key] ?? 70)));
     if ($(`life-val-${key}`)) $(`life-val-${key}`).textContent = String(val);
     if ($(`life-bar-${key}`)) $(`life-bar-${key}`).style.width = `${val}%`;
+  }
+
+  const mhEl = $('life-mood-history-list');
+  if (mhEl) {
+    const mh = Array.isArray(life.mood_history) ? life.mood_history : [];
+    if (!mh.length) {
+      mhEl.innerHTML = '<li class="life-mood-empty">聊几句或点上方按钮互动后，这里会记录大肥鱼每次心情波动的原因~</li>';
+    } else {
+      const srcNames = { llm: 'AI 语境', rule: '关键词', interact: '控制台互动' };
+      mhEl.innerHTML = mh.slice(0, 6).map((item) => {
+        const dMood = Number(item.mood_delta || 0);
+        const dSat = Number(item.satiety_delta || 0);
+        const dEng = Number(item.energy_delta || 0);
+        let deltaTag = item.empathy === 'caring' ? '暖心陪伴' : (item.mood_label || '心境更新');
+        let deltaCls = item.empathy === 'caring' ? 'claude' : 'gemini';
+        if (dMood > 0) {
+          deltaTag = `心情 +${dMood}`;
+          deltaCls = 'ok';
+        } else if (dMood < 0) {
+          deltaTag = `心情 ${dMood}`;
+          deltaCls = 'warn';
+        } else if (dSat > 0) {
+          deltaTag = `饱食 +${dSat}`;
+          deltaCls = 'ok';
+        } else if (dSat < 0) {
+          deltaTag = `嘴馋 ${dSat}`;
+          deltaCls = 'warn';
+        } else if (dEng > 0) {
+          deltaTag = `精力 +${dEng}`;
+          deltaCls = 'ok';
+        }
+        const hm = item.at ? formatEpoch(item.at).slice(-8, -3) : '--:--';
+        const srcLabel = srcNames[item.source] || '对话';
+        return `
+          <li class="life-mood-log-item">
+            <div class="life-mood-log-top">
+              <span class="badge ${deltaCls}">${esc(deltaTag)}</span>
+              <span class="life-mood-log-src">${esc(srcLabel)} · ${esc(item.mood_label || '')}</span>
+              <span class="life-mood-log-time tabular">${esc(hm)}</span>
+            </div>
+            <div class="life-mood-log-reason">${esc(item.reason || '状态自然波动')}</div>
+          </li>
+        `;
+      }).join('');
+    }
   }
 
   if ($('life-dream-note')) $('life-dream-note').textContent = life.dream_note || '昨晚睡得很香，没记住梦到了什么~';
