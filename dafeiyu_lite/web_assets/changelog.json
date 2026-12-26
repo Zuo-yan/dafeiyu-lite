@@ -1,10 +1,21 @@
 {
-  "current_version": "0.29.0",
+  "current_version": "0.29.1",
   "releases": [
+    {
+      "version": "0.29.1",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "修正 Antigravity 官方模型等级从高到低排序与移动端保存条桌宠遮挡",
+      "highlights": [
+        "严格对齐 Antigravity 官方模型定位（Gemini 池从高到低：Neon 旗舰推理 > Carbon 前沿重型 > Helium 高能效主力 > Hydrogen 轻量极速；Claude 池：Opus 5.5 旗舰推理 > Sonnet 5.5 均衡主力），修正全自动三档策略排班（均衡陪伴：闲聊 Hydrogen Low / 常规 Helium Medium / 深度 Neon High；省额续航：Hydrogen / Hydrogen / Helium；品质旗舰：Helium / Carbon / Neon）与低额度省电借道选型",
+        "统一模型选择器弹窗同步按模型等级从高到低排列，并在各模型家族旁标注清晰的能力定位标签（旗舰推理 / 前沿重型 / 高能效主力 / 轻量极速）",
+        "修复移动端出现未保存「一键应用并保存」浮条时，出游中的桌宠与气泡遮挡底部按钮的问题"
+      ]
+    },
     {
       "version": "0.29.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "功能",
       "title": "全权智能调度彻底去锚定（三档策略倾向）与全模式通用动态思考（默认 Medium 中枢）",
       "highlights": [
         "「全权智能调度」彻底移除手动模型锚定与覆盖入口，新增三档轻量策略倾向（均衡陪伴 / 省额续航 / 品质旗舰，配置字段 auto_strategy 持久化至 settings.json），直接按账号实时目录全自动排班闲聊、常规与深度三档模型，彻底厘清与「固定单模型」「双模型分工」的边界",

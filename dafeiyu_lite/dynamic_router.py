@@ -142,21 +142,24 @@ def _abundant_other_pool(quota_snap: QuotaSnapshot | None, cur_pool: str, cur_pc
     return best
 
 
+# 官方 Antigravity 模型真实能力等级（从高到低）：
+# - Gemini 池：Gemini 4 Neon（顶配旗舰推理） > Gemini 4 Carbon（前沿重型） > Gemini Helium（高能效快速主力） > Gemini 4 Hydrogen（轻量极速执行）
+# - Claude 池：Claude Opus 5.5（旗舰推理） > Claude Sonnet 5.5（均衡主力）
 _AUTO_STRATEGY_PREFIXES: dict[str, dict[str, tuple[str, ...]]] = {
     "balanced": {
-        "casual": ("gemini-neon", "gemini-carbon", "claude-sonnet"),
-        "standard": ("gemini-carbon", "gemini-hydrogen", "gemini-helium", "claude-sonnet"),
-        "deep": ("gemini-helium", "gemini-hydrogen", "claude-opus", "claude-sonnet"),
+        "casual": ("gemini-hydrogen", "gemini-helium", "claude-sonnet"),
+        "standard": ("gemini-helium", "gemini-carbon", "gemini-hydrogen", "claude-sonnet"),
+        "deep": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium", "claude-sonnet"),
     },
     "economy": {
-        "casual": ("gemini-neon", "gemini-carbon", "claude-sonnet"),
-        "standard": ("gemini-neon", "gemini-carbon", "claude-sonnet"),
-        "deep": ("gemini-hydrogen", "gemini-carbon", "gemini-helium", "claude-sonnet"),
+        "casual": ("gemini-hydrogen", "gemini-helium", "claude-sonnet"),
+        "standard": ("gemini-hydrogen", "gemini-helium", "claude-sonnet"),
+        "deep": ("gemini-helium", "gemini-carbon", "gemini-neon", "claude-sonnet"),
     },
     "quality": {
-        "casual": ("gemini-hydrogen", "gemini-helium", "gemini-carbon", "claude-sonnet"),
-        "standard": ("gemini-helium", "gemini-hydrogen", "claude-opus", "claude-sonnet"),
-        "deep": ("gemini-helium", "claude-opus", "gemini-hydrogen", "claude-sonnet"),
+        "casual": ("gemini-helium", "gemini-carbon", "gemini-neon", "claude-sonnet"),
+        "standard": ("gemini-carbon", "gemini-neon", "claude-opus", "gemini-helium", "claude-sonnet"),
+        "deep": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium", "claude-sonnet"),
     },
 }
 

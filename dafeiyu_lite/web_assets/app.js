@@ -390,35 +390,56 @@ const DISPATCH_MODE_LABELS = {
   auto: '全权智能调度',
 };
 
+// 官方 Antigravity 模型真实能力等级（从高到低）：
+// Gemini 池：Neon（旗舰推理） > Carbon（前沿重型） > Helium（高能效主力） > Hydrogen（轻量极速）
+// Claude 池：Opus 5.5（旗舰推理） > Sonnet 5.5（均衡主力）
+const MODEL_FAMILY_RANK = [
+  { prefix: 'gemini-neon', rank: 10, badge: '旗舰推理' },
+  { prefix: 'gemini-carbon', rank: 20, badge: '前沿重型' },
+  { prefix: 'gemini-argon', rank: 25, badge: '企业旗舰' },
+  { prefix: 'gemini-helium', rank: 30, badge: '高能效主力' },
+  { prefix: 'gemini-hydrogen', rank: 40, badge: '轻量极速' },
+  { prefix: 'claude-opus', rank: 10, badge: '旗舰推理' },
+  { prefix: 'claude-sonnet', rank: 20, badge: '均衡主力' },
+];
+
+function getModelRankMeta(modelId) {
+  const norm = String(modelId || '').toLowerCase().replace(/^gemini-\d+(?:\.\d+)?-/, 'gemini-');
+  for (const item of MODEL_FAMILY_RANK) {
+    if (norm.startsWith(item.prefix)) return item;
+  }
+  return { prefix: '', rank: 99, badge: '' };
+}
+
 const AUTO_STRATEGY_META = {
   balanced: {
     label: '均衡陪伴',
     tag: '推荐',
-    desc: '轻闲聊用轻量快回，常规用均衡主力，深度重活升旗舰',
+    desc: '闲聊用 Hydrogen 轻量快回，常规用 Helium 均衡，深度升 Neon 旗舰',
     prefixes: {
-      casual: ['gemini-neon', 'gemini-carbon', 'claude-sonnet'],
-      standard: ['gemini-carbon', 'gemini-hydrogen', 'gemini-helium', 'claude-sonnet'],
-      deep: ['gemini-helium', 'gemini-hydrogen', 'claude-opus', 'claude-sonnet'],
+      casual: ['gemini-hydrogen', 'gemini-helium', 'claude-sonnet'],
+      standard: ['gemini-helium', 'gemini-carbon', 'gemini-hydrogen', 'claude-sonnet'],
+      deep: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium', 'claude-sonnet'],
     },
   },
   economy: {
     label: '省额续航',
     tag: '省额度',
-    desc: '日常与常规优先走轻量低耗模型，仅深度难题升阶推理',
+    desc: '日常与常规优先走 Hydrogen 轻量省额，仅深度难题升 Helium 高能效',
     prefixes: {
-      casual: ['gemini-neon', 'gemini-carbon', 'claude-sonnet'],
-      standard: ['gemini-neon', 'gemini-carbon', 'claude-sonnet'],
-      deep: ['gemini-hydrogen', 'gemini-carbon', 'gemini-helium', 'claude-sonnet'],
+      casual: ['gemini-hydrogen', 'gemini-helium', 'claude-sonnet'],
+      standard: ['gemini-hydrogen', 'gemini-helium', 'claude-sonnet'],
+      deep: ['gemini-helium', 'gemini-carbon', 'gemini-neon', 'claude-sonnet'],
     },
   },
   quality: {
     label: '品质旗舰',
     tag: '高质感',
-    desc: '常规与深度优先调度旗舰家族，追求最细腻语气与最强推理',
+    desc: '闲聊用 Helium，常规走 Carbon 前沿，深度拉满 Neon 顶配旗舰',
     prefixes: {
-      casual: ['gemini-hydrogen', 'gemini-helium', 'gemini-carbon', 'claude-sonnet'],
-      standard: ['gemini-helium', 'gemini-hydrogen', 'claude-opus', 'claude-sonnet'],
-      deep: ['gemini-helium', 'claude-opus', 'gemini-hydrogen', 'claude-sonnet'],
+      casual: ['gemini-helium', 'gemini-carbon', 'gemini-neon', 'claude-sonnet'],
+      standard: ['gemini-carbon', 'gemini-neon', 'claude-opus', 'gemini-helium', 'claude-sonnet'],
+      deep: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium', 'claude-sonnet'],
     },
   },
 };
@@ -1209,9 +1230,13 @@ function openModelPicker(slotKey, triggerEl = null) {
         if (!byFamily.has(item.family)) byFamily.set(item.family, []);
         byFamily.get(item.family).push(item);
       });
-      const rowsHtml = Array.from(byFamily.entries()).map(([familyName, variants]) => {
+      const sortedFamilies = Array.from(byFamily.entries()).sort(([, varsA], [, varsB]) => {
+        return getModelRankMeta(varsA[0]?.id).rank - getModelRankMeta(varsB[0]?.id).rank;
+      });
+      const rowsHtml = sortedFamilies.map(([familyName, variants]) => {
         const hasSel = variants.some((v) => v.id === currentVal);
         const famBrand = getModelBrand(variants[0]?.id, 'agy_acp');
+        const tierBadge = getModelRankMeta(variants[0]?.id).badge;
         const chipsHtml = variants.map((v) => {
           const isSel = v.id === currentVal;
           const isLive = state.status.backend === 'agy_acp' && v.id === livePrimary;
@@ -1227,7 +1252,7 @@ function openModelPicker(slotKey, triggerEl = null) {
         return `
           <div class="family-row ${sec.key === 'claude' ? 'claude-family' : ''} ${hasSel ? 'active-family' : ''}">
             <div class="family-info">
-              <span class="family-name">${brandIconHtml(famBrand, 'sm')}<span>${esc(familyName)}</span></span>
+              <span class="family-name">${brandIconHtml(famBrand, 'sm')}<span>${esc(familyName)}</span>${tierBadge ? `<span class="family-tier-pill">${esc(tierBadge)}</span>` : ''}</span>
             </div>
             <div class="tier-group">${chipsHtml}</div>
           </div>

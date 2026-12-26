@@ -1359,6 +1359,16 @@ code {
   font-size: 13px;
   font-weight: 650;
   color: var(--text);
+  flex-wrap: wrap;
+}
+
+.family-tier-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(31, 31, 56, 0.08);
+  color: var(--text-soft);
 }
 
 .tier-group {
@@ -6241,8 +6251,8 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
   overflow-wrap: anywhere;
 }
 @media (max-width: 900px) {
-  body:has(#tab-cognition.active #life-bond[open], #model-picker-modal.open, .tab-panel.active :is(input,textarea,select):focus)
-    :is(#dock-stool,#pet-actor.size-dock) {
+  body:has(#tab-cognition.active #life-bond[open], #model-picker-modal.open, #models-sub-dispatch.active #dispatch-save-bar.has-changes, .tab-panel.active :is(input,textarea,select):focus)
+    :is(#dock-stool,#pet-actor,#pet-bubble) {
     visibility: hidden;
     pointer-events: none;
   }

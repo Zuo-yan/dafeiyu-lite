@@ -36,6 +36,9 @@ _SAMPLE_CATALOG = {
     "gemini-helium-medium": "Gemini Helium (Medium)",
     "gemini-helium-high": "Gemini Helium (High)",
     "gemini-helium-xhigh": "Gemini Helium (XHigh)",
+    "gemini-4-hydrogen-low": "Gemini Hydrogen (Low)",
+    "gemini-4-hydrogen-medium": "Gemini Hydrogen (Medium)",
+    "gemini-4-hydrogen-high": "Gemini Hydrogen (High)",
     "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
     "claude-sonnet-5-5-medium": "Claude Sonnet 5.5 (Medium)",
     "claude-sonnet-5-5-high": "Claude Sonnet 5.5 (High)",
@@ -192,7 +195,7 @@ class DynamicRouterTests(unittest.TestCase):
         self.assertEqual(p_img.task_level, "standard")
         self.assertEqual(p_img.selected_model, "gemini-helium-medium")
 
-        # 4) auto 全权模式彻底去锚定：不受 base_model / deep_model 锚定限制，严格按策略倾向从目录选型
+        # 4) auto 全权模式彻底去锚定：官方等级 Neon > Carbon > Helium > Hydrogen，不受旧 base_model / deep_model 干扰
         p_auto_c = decide_dynamic_model(
             mode="auto",
             auto_strategy="balanced",
@@ -205,7 +208,7 @@ class DynamicRouterTests(unittest.TestCase):
             d2_complexity="casual",
             d2_confidence=0.90,
         )
-        self.assertEqual(p_auto_c.selected_model, "gemini-4-neon-low")
+        self.assertEqual(p_auto_c.selected_model, "gemini-4-hydrogen-low")
 
         p_auto_std = decide_dynamic_model(
             mode="auto",
@@ -218,12 +221,12 @@ class DynamicRouterTests(unittest.TestCase):
             d2_complexity="standard",
             d2_confidence=0.85,
         )
-        self.assertEqual(p_auto_std.selected_model, "gemini-4-carbon-medium")
+        self.assertEqual(p_auto_std.selected_model, "gemini-helium-medium")
 
         p_auto_d = decide_dynamic_model(
             mode="auto",
             auto_strategy="balanced",
-            base_model="gemini-4-carbon-medium",
+            base_model="gemini-4-hydrogen-low",
             catalog=_SAMPLE_CATALOG,
             quota_snap=q_ok,
             user_text="写一个高性能 SQLite 索引方案",
@@ -231,13 +234,13 @@ class DynamicRouterTests(unittest.TestCase):
         )
         self.assertEqual(p_auto_d.source, "heuristic")
         self.assertEqual(p_auto_d.task_level, "deep")
-        self.assertEqual(p_auto_d.selected_model, "gemini-helium-high")
+        self.assertEqual(p_auto_d.selected_model, "gemini-4-neon-high")
 
         # 5) auto 策略倾向对比（economy 省额 vs quality 旗舰）以及关闭动态思考时统一默认 Medium
         p_auto_eco_std = decide_dynamic_model(
             mode="auto",
             auto_strategy="economy",
-            base_model="gemini-helium-high",
+            base_model="gemini-4-neon-high",
             catalog=_SAMPLE_CATALOG,
             quota_snap=q_ok,
             user_text="推荐一款机械键盘",
@@ -245,12 +248,12 @@ class DynamicRouterTests(unittest.TestCase):
             d2_complexity="standard",
             d2_confidence=0.80,
         )
-        self.assertEqual(p_auto_eco_std.selected_model, "gemini-4-neon-medium")
+        self.assertEqual(p_auto_eco_std.selected_model, "gemini-4-hydrogen-medium")
 
         p_auto_qual_std = decide_dynamic_model(
             mode="auto",
             auto_strategy="quality",
-            base_model="gemini-4-neon-low",
+            base_model="gemini-4-hydrogen-low",
             catalog=_SAMPLE_CATALOG,
             quota_snap=q_ok,
             user_text="推荐一款机械键盘",
@@ -258,12 +261,12 @@ class DynamicRouterTests(unittest.TestCase):
             d2_complexity="standard",
             d2_confidence=0.80,
         )
-        self.assertEqual(p_auto_qual_std.selected_model, "gemini-helium-medium")
+        self.assertEqual(p_auto_qual_std.selected_model, "gemini-4-carbon-medium")
 
         p_auto_no_dyn_eff = decide_dynamic_model(
             mode="auto",
             auto_strategy="balanced",
-            base_model="gemini-4-neon-low",
+            base_model="gemini-4-hydrogen-low",
             catalog=_SAMPLE_CATALOG,
             quota_snap=q_ok,
             user_text="写一个高性能 SQLite 索引方案",
@@ -272,7 +275,7 @@ class DynamicRouterTests(unittest.TestCase):
             d2_confidence=0.92,
             dynamic_effort_enabled=False,
         )
-        self.assertEqual(p_auto_no_dyn_eff.selected_model, "gemini-helium-medium")
+        self.assertEqual(p_auto_no_dyn_eff.selected_model, "gemini-4-neon-medium")
 
     def test_quota_saver_two_stages(self) -> None:
         q_tight = _quota(12.0, 40.0, 95.0, 100.0)
@@ -329,7 +332,8 @@ class DynamicRouterTests(unittest.TestCase):
     def test_missing_catalog_and_real_cross_pool_selection(self) -> None:
         self.assertEqual(resolve_effort_variant("custom-high", "low", {}), "custom-high")
         catalog = {"gemini-5-something-high": "Default", "gemini-5-something-low": "Lite",
-                   "gemini-5-neon-low": "Neon", "gpt-invalid-low": "Orchestrator"}
+                   "gemini-5-hydrogen-low": "Hydrogen", "gemini-5-neon-high": "Neon",
+                   "gpt-invalid-low": "Orchestrator"}
         base = dict(mode="fixed", base_model="gemini-5-something-high", user_text="日常",
                     quota_snap=_quota(100, 18, 95, 93), quota_saver_enabled=True,
                     quota_saver_cross_pool=True, catalog=catalog)
@@ -341,8 +345,11 @@ class DynamicRouterTests(unittest.TestCase):
         self.assertEqual(borrowed.selected_model, "gpt-other-low")
         both_tight = decide_dynamic_model(**(base | {"quota_snap": _quota(100, 15, 19, 90)}))
         self.assertEqual(both_tight.selected_model, "gemini-5-something-low")
-        auto = decide_dynamic_model(**(base | {"mode": "auto", "quota_saver_enabled": False}))
-        self.assertEqual(auto.selected_model, "gemini-5-neon-low")
+        auto_casual = decide_dynamic_model(**(base | {"mode": "auto", "quota_saver_enabled": False}))
+        self.assertEqual(auto_casual.selected_model, "gemini-5-hydrogen-low")
+        auto_deep = decide_dynamic_model(**(base | {"mode": "auto", "quota_saver_enabled": False,
+                                                    "user_text": "帮我重构分布式系统架构"}))
+        self.assertEqual(auto_deep.selected_model, "gemini-5-neon-high")
 
     def test_effort_change_failure_retries_with_full_context(self) -> None:
         async def run(error):
