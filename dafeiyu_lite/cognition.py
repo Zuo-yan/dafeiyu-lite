@@ -23,6 +23,7 @@ VALID_MAP_PROVIDERS = ("auto", "amap", "google")
 VALID_REPLY_LENGTHS = ("default", "concise", "balanced", "detailed")
 VALID_SLEEP_POLICIES = ("default", "respect_memory", "gentle", "never")
 VALID_GROUP_LOC_VIS = ("city", "hidden")
+VALID_LIFE_INFLUENCES = ("off", "gentle", "vivid")
 
 _CLINGINESS_DESC = {
     1: "独立克制，保持清爽距离感",
@@ -194,6 +195,7 @@ def default_cognition_profile(
             "reply_length": "default",
             "sleep_reminder_policy": "default",
             "proactive_care": False,
+            "life_influence": "gentle",
             "custom_directives": "",
         },
         "impression": {
@@ -919,6 +921,9 @@ class OwnerCognitionManager:
                 tuning["sleep_reminder_policy"] = sp if sp in VALID_SLEEP_POLICIES else "default"
             if "proactive_care" in t_in:
                 tuning["proactive_care"] = bool(t_in.get("proactive_care"))
+            if "life_influence" in t_in:
+                li = str(t_in.get("life_influence") or "gentle").strip().lower()
+                tuning["life_influence"] = li if li in VALID_LIFE_INFLUENCES else "gentle"
             if "custom_directives" in t_in:
                 tuning["custom_directives"] = str(t_in.get("custom_directives") or "").strip()[:300]
 
@@ -1056,6 +1061,8 @@ class OwnerCognitionManager:
         if str(tuning.get("sleep_reminder_policy") or "default") not in ("default", "respect_memory"):
             cnt += 1
         if bool(tuning.get("proactive_care", False)):
+            cnt += 1
+        if str(tuning.get("life_influence") or "gentle") != "gentle":
             cnt += 1
         if str(tuning.get("custom_directives") or "").strip():
             cnt += 1

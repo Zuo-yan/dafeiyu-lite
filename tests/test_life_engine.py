@@ -1,0 +1,176 @@
+"""大肥鱼俄勒冈生活时间轴、动态心境、性格微调融合与主动分享单元测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import tempfile
+import unittest
+from pathlib import Path
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from dafeiyu_lite.config import AppConfig
+from dafeiyu_lite.life_engine import DafeiyuLifeEngine
+from dafeiyu_lite.runtime_hub import RuntimeHub
+from dafeiyu_lite.webui import WebUIServer
+
+
+class LifeEngineTests(unittest.TestCase):
+    def test_oregon_schedule_decay_interactions_and_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DafeiyuLifeEngine(Path(tmp) / "life.json")
+            # 2026-12-26 22:00 UTC = 2026-12-26 14:00 PST (俄勒冈下午)
+            t_afternoon = dt.datetime(2026, 12, 26, 22, 0, tzinfo=dt.timezone.utc)
+            snap1 = eng.tick(
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
+                bot_weather="小雨 7℃",
+                now_utc=t_afternoon,
+            )
+            self.assertEqual(snap1["day_key"], "2026-12-26")
+            self.assertEqual(snap1["bot_clock_hm"], "14:00")
+            self.assertEqual(snap1["current_slot"]["slot_id"], "afternoon")
+            self.assertEqual(len(snap1["timeline"]), 8)
+            self.assertTrue(any(it["phase"] == "now" for it in snap1["timeline"]))
+
+            # 控制台互动：投喂大白饭 & 夸夸摸头
+            eng._state["vitals"]["satiety"] = 28.0
+            eng._state["vitals"]["mood"] = 60.0
+            r_rice = eng.apply_interaction("feed_rice", now_utc=t_afternoon)
+            self.assertTrue(r_rice["ok"])
+            self.assertGreater(r_rice["life"]["vitals"]["satiety"], 55)
+            self.assertGreater(r_rice["life"]["vitals"]["mood"], 65)
+
+            r_praise = eng.apply_interaction("praise", now_utc=t_afternoon)
+            self.assertTrue(r_praise["ok"])
+            self.assertGreaterEqual(r_praise["life"]["vitals"]["mood"], 79)
+
+            with self.assertRaises(ValueError):
+                eng.apply_interaction("invalid_act", now_utc=t_afternoon)
+
+            # 俄勒冈深夜睡眠时段（03:00 PST = 11:00 UTC）：精力回血并衍生为犯困/睡眠态
+            t_sleep = dt.datetime(2026, 12, 27, 11, 0, tzinfo=dt.timezone.utc)
+            eng._state["vitals"]["energy"] = 25.0
+            snap_sleep = eng.tick(
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
+                bot_weather="晴朗 4℃",
+                now_utc=t_sleep,
+            )
+            self.assertEqual(snap_sleep["day_key"], "2026-12-27")
+            self.assertTrue(bool(snap_sleep["yesterday_summary"]))
+            self.assertEqual(snap_sleep["mood_key"], "sleepy")
+            self.assertGreater(snap_sleep["vitals"]["energy"], 25)
+
+    def test_fusion_with_cognition_tuning_and_story_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DafeiyuLifeEngine(Path(tmp) / "life.json")
+            t_now = dt.datetime(2026, 12, 26, 22, 30, tzinfo=dt.timezone.utc)  # 14:30 PST
+            snap = eng.tick(bot_weather="晴朗 11℃", now_utc=t_now)
+            cur_story = snap["current_slot"]["story"]
+            self.assertTrue(bool(cur_story))
+
+            # off 模式：完全不注入
+            note_off = eng.build_prompt_note(life_influence="off", now_utc=t_now)
+            self.assertEqual(note_off, "")
+
+            # gentle + 显式性格微调：明确给出融合准则与任务优先护栏
+            note_gentle = eng.build_prompt_note(
+                life_influence="gentle",
+                tuning={"clinginess": 4, "teasing": 2, "warmth": 4},
+                user_text="今天过得怎么样",
+                now_utc=t_now,
+            )
+            self.assertIn("俄勒冈", note_gentle)
+            self.assertIn("性格增量微调", note_gentle)
+            self.assertIn("绝不借口心情不好或犯困敷衍", note_gentle)
+            self.assertIn(cur_story[:10], note_gentle)
+
+            # 对话里已经分享过这条趣事后，自动标记 shared 防止反复复读同一条
+            eng.on_chat_interaction(
+                user_text="谢谢大肥鱼，你真可爱",
+                assistant_reply=f"嘿嘿，{cur_story}",
+                is_owner=True,
+                now_utc=t_now,
+            )
+            snap_after = eng.get_snapshot(now_utc=t_now)
+            cur_item = next(it for it in snap_after["timeline"] if it["slot_id"] == snap["current_slot"]["slot_id"])
+            self.assertTrue(cur_item["shared"])
+
+    def test_proactive_gating_quiet_hours_and_webui_endpoints(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(
+                    runtime_dir=rt,
+                    db_path=rt / "life.sqlite3",
+                    settings_path=rt / "settings.json",
+                )
+                hub = RuntimeHub(cfg, load_persisted=False)
+
+                # 默认关闭主动搭话
+                t_ok = dt.datetime(2026, 12, 26, 16, 0, tzinfo=dt.timezone.utc)  # 北京 00:00（不在 09~17 免打扰）, 俄勒冈 08:00 (morning_wake)
+                self.assertIsNone(hub.life.check_proactive_candidate(now_utc=t_ok))
+
+                # 开启主动搭话，免打扰 09~17（北京时间）
+                hub.life.update_settings({
+                    "proactive": {"enabled": True, "max_per_day": 1, "quiet_start_hour": 9, "quiet_end_hour": 17, "min_idle_hours": 4}
+                })
+                # 北京时间 12:00（04:00 UTC）处于免打扰时段 -> 拦截
+                t_quiet = dt.datetime(2026, 12, 26, 4, 0, tzinfo=dt.timezone.utc)
+                self.assertIsNone(hub.life.check_proactive_candidate(now_utc=t_quiet))
+
+                # 北京时间 00:00（16:00 UTC）= 俄勒冈 08:00 (morning_wake) 且静默足够 -> 放行
+                cand = hub.life.check_proactive_candidate(latest_owner_turn_ts=0.0, now_utc=t_ok)
+                self.assertIsNotNone(cand)
+                assert cand is not None
+                self.assertEqual(cand["slot_id"], "morning_wake")
+
+                # 记录发送成功后受每日上限 1 次拦截
+                hub.life.record_proactive_result(
+                    today_user=cand["today_user"],
+                    slot_id=cand["slot_id"],
+                    ok=True,
+                    text="早安呀主人~",
+                    now_utc=t_ok,
+                )
+                t_later = t_ok + dt.timedelta(hours=5)
+                self.assertIsNone(hub.life.check_proactive_candidate(now_utc=t_later))
+
+                # 测试 WebUI /api/life/* 与 /api/cognition 融合返回
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    r1 = await client.get("/api/life")
+                    self.assertEqual(r1.status, 200)
+                    d1 = await r1.json()
+                    self.assertTrue(d1["ok"])
+                    self.assertIn("timeline", d1["life"])
+
+                    r2 = await client.post("/api/life/interact", json={"action": "feed_snack"})
+                    self.assertEqual(r2.status, 200)
+                    d2 = await r2.json()
+                    self.assertTrue(d2["ok"])
+                    self.assertIn("cognition", d2)
+
+                    r3 = await client.post("/api/life/reroll", json={"use_llm": False})
+                    self.assertEqual(r3.status, 200)
+                    self.assertTrue((await r3.json())["ok"])
+
+                    r4 = await client.post("/api/life/settings", json={"enabled": True, "proactive": {"enabled": False}})
+                    self.assertEqual(r4.status, 200)
+                    self.assertFalse((await r4.json())["life"]["proactive"]["enabled"])
+
+                    # 更新性格微调中的 life_influence=vivid 并确认 /api/cognition 预览包含融合提示
+                    r5 = await client.post("/api/cognition/profile", json={"tuning": {"life_influence": "vivid", "warmth": 4}})
+                    self.assertEqual(r5.status, 200)
+                    d5 = await r5.json()
+                    self.assertEqual(d5["snapshot"]["profile"]["tuning"]["life_influence"], "vivid")
+                    self.assertIn("动态心境", d5["snapshot"]["prompt_preview_private"])
+                    self.assertIn("性格增量微调", d5["snapshot"]["prompt_preview_private"])
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

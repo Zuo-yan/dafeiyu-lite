@@ -178,6 +178,10 @@ class WebUIServer:
         app.router.add_post("/api/cognition/geocode", self._handle_geocode_owner_address)
         app.router.add_post("/api/cognition/nearby-test", self._handle_test_cognition_nearby)
         app.router.add_post("/api/cognition/impression/refresh", self._handle_refresh_cognition_impression)
+        app.router.add_get("/api/life", self._handle_get_life)
+        app.router.add_post("/api/life/interact", self._handle_life_interact)
+        app.router.add_post("/api/life/reroll", self._handle_life_reroll)
+        app.router.add_post("/api/life/settings", self._handle_life_settings)
         app.router.add_post("/api/sandbox/chat", self._handle_sandbox_chat)
         return app
 
@@ -1106,6 +1110,35 @@ class WebUIServer:
             return web.json_response({**res, "status": self.hub.get_status_snapshot()})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_get_life(self, _request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "life": self.hub.get_life_snapshot()})
+
+    async def _handle_life_interact(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        action = str((body or {}).get("action") or "").strip()
+        try:
+            res = self.hub.interact_with_life(action)
+            return web.json_response(res)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_life_reroll(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        use_llm = bool((body or {}).get("use_llm", False))
+        try:
+            res = await self.hub.reroll_life_schedule(use_llm=use_llm)
+            return web.json_response(res)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_life_settings(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            res = self.hub.update_life_settings(body if isinstance(body, dict) else {})
+            return web.json_response(res)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
 
     async def _handle_sandbox_chat(self, request: web.Request) -> web.Response:
         content_type = request.headers.get("Content-Type", "")

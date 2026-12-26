@@ -225,6 +225,7 @@ class AppConfig:
     integrations_secrets_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "integration_secrets.json")
     owner_profile_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "owner_profile.json")
     cognition_secrets_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "cognition_secrets.json")
+    life_state_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "life_state.json")
     plugins_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "plugins")
     extensions_local_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "extensions")
     extensions_catalog_url: str = field(
@@ -331,6 +332,7 @@ class AppConfig:
         default_int_secrets = default_runtime / "integration_secrets.json"
         default_owner_profile = default_runtime / "owner_profile.json"
         default_cog_secrets = default_runtime / "cognition_secrets.json"
+        default_life_state = default_runtime / "life_state.json"
         default_plugins_dir = default_runtime / "plugins"
         default_turn_media = default_runtime / "turn_media"
         if self.runtime_dir != default_runtime and self.api_secrets_path == default_secrets:
@@ -343,6 +345,8 @@ class AppConfig:
             self.owner_profile_path = self.runtime_dir / "owner_profile.json"
         if self.runtime_dir != default_runtime and self.cognition_secrets_path == default_cog_secrets:
             self.cognition_secrets_path = self.runtime_dir / "cognition_secrets.json"
+        if self.runtime_dir != default_runtime and self.life_state_path == default_life_state:
+            self.life_state_path = self.runtime_dir / "life_state.json"
         if self.runtime_dir != default_runtime and self.plugins_dir == default_plugins_dir:
             self.plugins_dir = self.runtime_dir / "plugins"
         if self.runtime_dir != default_runtime and self.turn_media_dir == default_turn_media:
