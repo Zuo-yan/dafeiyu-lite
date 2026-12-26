@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
-MAX_IMAGES = 3
+MAX_IMAGES = 10  # 单轮最多处理并送入模型的图片数量（当前消息、引用消息与合并图片统一限额）
 AUTH_CDN = "multimedia.nt.qq.com.cn"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
@@ -147,13 +147,22 @@ async def download_image(
 
 
 async def download_images(token: object, urls: tuple[str, ...], directory: Path) -> list[Path]:
-    """并发下载一组候选图片。"""
-    if not urls:
+    """并发下载一组候选图片（去重并按 MAX_IMAGES 截断；单张异常不影响其余图片）。"""
+    unique_urls = tuple(dict.fromkeys(urls))[:MAX_IMAGES]
+    if not unique_urls:
         return []
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
         results = await asyncio.gather(
-            *(download_image(session, token, url, directory, index) for index, url in enumerate(urls[:MAX_IMAGES])),
+            *(download_image(session, token, url, directory, index) for index, url in enumerate(unique_urls)),
             return_exceptions=True,
         )
-    # 某个附件令牌刷新失败时，保留同一条消息的文字和其它正常图片。
-    return [path for path in results if isinstance(path, Path)]
+    paths: list[Path] = []
+    for item in results:
+        if isinstance(item, asyncio.CancelledError):
+            raise item
+        if isinstance(item, BaseException):
+            print(f"Image download unexpected error: err={type(item).__name__}", flush=True)
+            continue
+        if isinstance(item, Path):
+            paths.append(item)
+    return paths

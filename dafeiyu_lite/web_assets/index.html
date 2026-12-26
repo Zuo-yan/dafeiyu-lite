@@ -11,29 +11,63 @@
 <body>
 <svg width="0" height="0" class="scene-defs" aria-hidden="true" focusable="false">
   <defs>
-    <linearGradient id="lagoon" x2="0" y2="1">
-      <stop stop-color="#9dfff3"/><stop offset="1" stop-color="#1ca5c7"/>
+    <linearGradient id="htb-glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7fcff" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#dceeff" stop-opacity="0.62"/>
     </linearGradient>
-    <linearGradient id="shore" x2="0" y2="1">
-      <stop stop-color="#fff7cf"/><stop offset="1" stop-color="#ffcc87"/>
+    <linearGradient id="htb-water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9ad7fa" stop-opacity="0.50"/>
+      <stop offset="100%" stop-color="#5caee9" stop-opacity="0.66"/>
     </linearGradient>
+    <linearGradient id="htb-sand" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f3dfc0"/>
+      <stop offset="52%" stop-color="#f8e8ce"/>
+      <stop offset="100%" stop-color="#edd3ae"/>
+    </linearGradient>
+    <linearGradient id="htb-wood" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#dfa774"/>
+      <stop offset="100%" stop-color="#b97d4d"/>
+    </linearGradient>
+    <linearGradient id="htf-front-water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9ad8ff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#4e9fe2" stop-opacity="0.34"/>
+    </linearGradient>
+    <clipPath id="htb-clip"><rect x="22" y="22" width="166" height="102" rx="16"/></clipPath>
     <symbol id="pet-islet" viewBox="0 0 210 142">
-      <ellipse cx="105" cy="122" rx="100" ry="18" fill="#09658f" opacity=".32"/>
-      <path fill="url(#lagoon)" stroke="#c1ffff" stroke-width="1.8" d="M9 118Q4 110 32 108Q46 94 97 99T176 103Q198 104 195 113C226 125 174 132 151 131Q128 145 65 135Q14 135 17 125Z"/>
-      <path fill="#d88956" d="M28 115Q40 93 109 97T182 115L167 124Q130 130 92 127T28 115"/>
-      <path fill="url(#shore)" stroke="#fff3ce" stroke-width="2" d="M25 113Q43 94 91 96Q125 93 164 101Q179 102 186 115Q185 122 151 123Q99 131 61 121Q35 123 25 113Z"/>
-      <ellipse cx="106" cy="114" rx="49" ry="8" fill="#a7654e" opacity=".28"/>
-      <g fill="#119377" stroke-linejoin="round">
-        <path d="M47 109Q27 107 22 93Q39 92 47 109M47 109Q29 87 38 73Q53 84 47 109"/>
-        <path fill="#55cf96" d="M43 108Q44 80 61 81Q60 99 43 108M43 108Q26 95 17 104Q28 112 43 108"/>
-        <path d="M165 108Q163 91 179 84Q180 97 165 108M166 108Q175 94 192 100Q187 110 166 108"/>
+      <ellipse cx="105" cy="134" rx="76" ry="6" fill="rgba(46,111,179,0.16)"/>
+      <rect x="28" y="122" width="154" height="11" rx="5.5" fill="url(#htb-wood)" stroke="#955f35" stroke-width="1.6"/>
+      <rect x="36" y="124.5" width="138" height="3" rx="1.5" fill="#f5cca2" opacity="0.65"/>
+      <rect x="20" y="20" width="170" height="104" rx="18" fill="url(#htb-glass)" stroke="#8ec2ea" stroke-width="2"/>
+      <g clip-path="url(#htb-clip)">
+        <path d="M20 68 Q62 63 105 68 T190 67 L190 126 L20 126 Z" fill="url(#htb-water)"/>
+        <path d="M52 24 L76 24 L62 118 L34 118 Z" fill="rgba(255,255,255,0.22)"/>
+        <path d="M138 24 L154 24 L142 118 L124 118 Z" fill="rgba(255,255,255,0.14)"/>
+        <path d="M40 116 C35 102 45 92 40 78 C46 86 48 100 45 116 Z" fill="#52b89a" opacity="0.86"/>
+        <path d="M48 117 C51 104 44 96 50 86 C54 94 55 105 52 117 Z" fill="#6fd0b3" opacity="0.85"/>
+        <path d="M164 116 C160 104 166 95 162 84 C169 89 170 102 169 116 Z" fill="#f08ea4" opacity="0.86"/>
+        <path d="M167 104 C174 99 178 94 176 87 C173 92 170 97 167 104 Z" fill="#f6a7b9" opacity="0.85"/>
+        <path d="M20 111 Q68 105 112 112 T190 110 L190 126 L20 126 Z" fill="url(#htb-sand)"/>
+        <path d="M22 115 Q70 110 116 116 T188 114" stroke="#e4c599" stroke-width="1.2" opacity="0.6"/>
+        <ellipse cx="56" cy="116" rx="7" ry="4" fill="#9fb8cd"/>
+        <ellipse cx="66" cy="118" rx="4.5" ry="2.8" fill="#c7d8e6"/>
+        <ellipse cx="151" cy="116" rx="6" ry="3.6" fill="#d8b998"/>
+        <circle cx="141" cy="118" r="2.8" fill="#9eb9ce"/>
       </g>
-      <path d="M158 106l2-23m0 13q-10-3-9-10m9 5q10-3 10-12" fill="none" stroke="#ff8678" stroke-width="5" stroke-linecap="round"/>
-      <path d="m49 108 4 7 10 1-7 5 1 8-8-5-8 3 2-8-7-6 9 1Z" fill="#ff7962" stroke="#ffefd0" stroke-width="1.4"/>
-      <path d="M151 120q-11-7-6-11 3-3 6-1 2-5 6-3 4-1 6 3 8 3-2 13Z" fill="#fff3ef" stroke="#ef9989" stroke-width="1.3"/>
-      <path d="M151 109l3 9m3-12v12m6-9-4 9" fill="none" stroke="#ffb5ae" stroke-width="1.5"/>
-      <path d="M8 116q3 5 13 5m44 9q14 4 38 3m64-5q24-3 27-8" stroke="white" fill="none" stroke-linecap="round" stroke-width="2.3"/>
-      <g fill="#fff"><circle cx="22" cy="127" r="1.8"/><circle cx="128" cy="131" r="1.5"/><circle cx="196" cy="110" r="2.4"/></g>
+    </symbol>
+    <symbol id="pet-tank-front" viewBox="0 0 210 142">
+      <g clip-path="url(#htb-clip)">
+        <g class="tank-water-wave">
+          <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68 L202 128 L10 128 Z" fill="url(#htf-front-water)"/>
+          <path d="M10 68 Q34 62 58 68 T106 68 T154 68 T202 68" stroke="rgba(255,255,255,0.88)" stroke-width="2" fill="none"/>
+        </g>
+        <circle class="tank-bubble tb-1" cx="44" cy="102" r="2.6" fill="rgba(255,255,255,0.82)" stroke="#bfe4ff" stroke-width="0.9"/>
+        <circle class="tank-bubble tb-2" cx="158" cy="96" r="2.1" fill="rgba(255,255,255,0.8)" stroke="#bfe4ff" stroke-width="0.8"/>
+        <circle class="tank-bubble tb-3" cx="62" cy="108" r="1.7" fill="rgba(255,255,255,0.74)"/>
+        <path d="M29 30 L29 112" stroke="rgba(255,255,255,0.58)" stroke-width="3.2" stroke-linecap="round"/>
+        <path d="M174 28 L161 52" stroke="rgba(255,255,255,0.34)" stroke-width="3" stroke-linecap="round"/>
+      </g>
+      <rect x="20" y="20" width="170" height="104" rx="18" fill="none" stroke="#7cb6e6" stroke-width="2.4"/>
+      <rect x="17" y="17.5" width="176" height="6" rx="3" fill="#e6f4ff" stroke="#7eb7e7" stroke-width="1.5"/>
     </symbol>
   </defs>
 </svg>
@@ -146,10 +180,11 @@
                 <div class="islet-shell hero-islet-shell">
                   <svg class="islet-art" viewBox="0 0 210 142" aria-hidden="true"><use href="#pet-islet"/></svg>
                   <div id="hero-stool-sitter" class="stool-sitter">
-                    <img class="hero-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="小岛上的大肥鱼" draggable="false" />
+                    <img class="hero-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="鱼缸里的大肥鱼" draggable="false" />
                   </div>
+                  <svg class="tank-front-inline-svg" viewBox="0 0 210 142" aria-hidden="true"><use href="#pet-tank-front"/></svg>
                 </div>
-                <span id="hero-stool-empty-tag" class="stool-empty-tag">出游中 · 点岛召回</span>
+                <span id="hero-stool-empty-tag" class="stool-empty-tag">肥鱼爬出鱼缸啦 · 点缸叫回</span>
               </div>
             </div>
       </section>
@@ -2260,10 +2295,11 @@
     <div class="islet-shell dock-islet-shell">
       <svg class="islet-art" viewBox="0 0 210 142" aria-hidden="true"><use href="#pet-islet"/></svg>
       <div id="dock-stool-sitter" class="stool-sitter">
-        <img class="dock-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="小岛上的大肥鱼" draggable="false" />
+        <img class="dock-mascot" src="/assets/mascot_front.png?v=__ASSET_VERSION__" alt="鱼缸里的大肥鱼" draggable="false" />
       </div>
+      <svg class="tank-front-inline-svg" viewBox="0 0 210 142" aria-hidden="true"><use href="#pet-tank-front"/></svg>
     </div>
-    <span id="dock-stool-empty-tag" class="stool-empty-tag">出游中 · 点岛召回</span>
+    <span id="dock-stool-empty-tag" class="stool-empty-tag">肥鱼爬出鱼缸啦 · 点缸叫回</span>
   </div>
 </div>
 
@@ -2280,6 +2316,11 @@
     </div>
   </div>
   <div id="pet-shadow" class="pet-shadow"></div>
+</div>
+
+<!-- 鱼缸前玻璃覆盖层：大肥鱼在鱼缸里时包裹下半身水波与玻璃高光，出游/拖拽时自动隐藏 -->
+<div id="tank-front-overlay" class="tank-front-overlay" aria-hidden="true">
+  <svg class="tank-front-overlay-svg" viewBox="0 0 210 142" aria-hidden="true"><use href="#pet-tank-front"/></svg>
 </div>
 
 <!-- 大肥鱼右键 / 快捷动作菜单 -->

@@ -18,6 +18,7 @@ from botpy.message import C2CMessage, GroupMessage
 from .config import AppConfig
 from .companionship import bound_scopes, group_pair, incoming_date, owner_in_scope, qq_push_authorized, record_meeting
 from .memory_cues import safe_detail
+from .persona import sanitize_qq_plain_text
 from .qq_delivery import Receipt, TypingNotice, receipt, send_text
 from .qq_inbox import MAX_TEXT, Batch, Incoming, QQInbox, event_text, expired
 from .qq_media import attachment_urls, download_images, extract_media_and_ref, scene_indexes
@@ -103,7 +104,7 @@ def prepare_qq_bubbles(
         return []
 
     expanded: list[str] = []
-    originals = [text for raw in bubbles if (text := (raw or "").strip())]
+    originals = [text for raw in bubbles if (text := sanitize_qq_plain_text(raw or ""))]
     for text in originals:
         if len(text) > max_chunk_chars:
             expanded.extend(split_qq_reply(text, max_chunk_chars=max_chunk_chars, max_chunks=max_text_msgs))

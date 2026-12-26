@@ -83,18 +83,12 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         resp = await self.client.get("/_login", headers=self._pub_headers())
         self.assertEqual(resp.status, 200)
         body = await resp.text()
-        self.assertIn("/_login/assets/login.css", body)
-        self.assertIn("/_login/assets/login.js", body)
-        self.assertIn(
-            f'<link rel="preload" as="image" href="/_login/assets/login_bg_courtyard.webp?v={__version__}">',
-            body,
-        )
-        self.assertIn(f'data-asset-version="{__version__}"', body)
+        # 恢复旧版海滩动态登录页（/_cover/ 视频 + 时段场景）
         self.assertIn('action="/_login"', body)
-        self.assertIn('id="login-stage"', body)
-        self.assertIn('id="changelog-open-btn"', body)
-        self.assertIn('id="changelog-modal"', body)
-        self.assertNotIn("__ASSET_VERSION__", body)
+        self.assertIn('src="/_cover/login_', body)
+        self.assertIn("bg-video", body)
+        self.assertNotIn("__COVER_TAG__", body)
+        self.assertNotIn("__SCENE_LABEL__", body)
         self.assertNotIn("__FEEDBACK__", body)
         self.assertIsNone(re.search(r"\son[a-z]+\s*=", body, re.IGNORECASE))
 

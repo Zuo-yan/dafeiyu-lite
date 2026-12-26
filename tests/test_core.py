@@ -2864,13 +2864,21 @@ class CoreTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             store = LiteStore(Path(tmp) / "media_acc.sqlite3", media_window_sec=30)
-            # 2) 连续纯发图累积不覆盖（上限 3 张）
+            # 2) 连续纯发图累积不覆盖（上限 10 张）
             m1, _, _ = store.link_pending_media("private:u1", "u1", text="", image_urls=("https://a.qpic.cn/a.jpg",), now=10.0)
             m2, _, _ = store.link_pending_media("private:u1", "u1", text="", image_urls=("https://a.qpic.cn/b.jpg",), now=11.0)
             m3, _, _ = store.link_pending_media("private:u1", "u1", text="", image_urls=("https://a.qpic.cn/c.jpg", "https://a.qpic.cn/d.jpg"), now=12.0)
             self.assertEqual((m1, m2, m3), ("defer_image", "defer_image", "defer_image"))
             got = store.consume_pending_images("private:u1", "u1", now=14.0)
-            self.assertEqual(got, ("https://a.qpic.cn/a.jpg", "https://a.qpic.cn/b.jpg", "https://a.qpic.cn/c.jpg"))
+            self.assertEqual(
+                got,
+                (
+                    "https://a.qpic.cn/a.jpg",
+                    "https://a.qpic.cn/b.jpg",
+                    "https://a.qpic.cn/c.jpg",
+                    "https://a.qpic.cn/d.jpg",
+                ),
+            )
             self.assertEqual(store.consume_pending_images("private:u1", "u1", now=14.5), ())
 
             # 3) bot 防抖自动触发 + 补发文字取消防抖（绝不重复回复）
@@ -5078,6 +5086,107 @@ class CoreTests(unittest.TestCase):
                     self.assertIn("正在玩《黑神话：悟空》", t_ok["detail"])
 
         asyncio.run(_run())
+
+    def test_sanitize_qq_plain_text_markdown_stripping(self) -> None:
+        from dafeiyu_lite.bot import prepare_qq_bubbles
+        from dafeiyu_lite.persona import build_delta_turn_prompt, sanitize_qq_plain_text as san
+
+        self.assertEqual(san("这是**加粗文字**哦！"), "这是加粗文字哦！")
+        self.assertEqual(san("这是*斜体*哦"), "这是斜体哦")
+        self.assertEqual(san("**Hello World**，*nice*."), "Hello World，nice.")
+        self.assertEqual(san("__粗体__ 和 ~~删除~~"), "粗体 和 删除")
+        self.assertEqual(san("**第一段\n\n第二段**"), "第一段\n\n第二段")
+        self.assertEqual(san("* 苹果\n* 香蕉"), "苹果\n香蕉")
+        self.assertEqual(san("## 小标题\n正文"), "小标题\n正文")
+        self.assertEqual(san("用 `ls -la` 看看"), "用 ls -la 看看")
+        self.assertEqual(san("```python\nprint(1)\n```"), "print(1)")
+        self.assertEqual(san("这是**被截断的加粗"), "这是被截断的加粗")
+        self.assertEqual(san("2*3*4=24"), "2*3*4=24")
+        self.assertEqual(san("5 * 3 * 2 = 30"), "5 * 3 * 2 = 30")
+        self.assertEqual(san("好开心(*^▽^*)！！"), "好开心(*^▽^*)！！")
+        self.assertEqual(san("*^_^* 好的 *^_^*"), "*^_^* 好的 *^_^*")
+        self.assertEqual(san("#1 名场面！"), "#1 名场面！")
+        self.assertEqual(san("太棒了！真的！"), "太棒了！真的！")
+
+        raw = json.dumps(
+            {"reply": ["**重点**：", "* 第一\n* 第二 `code`", "```\n```"], "sticker": "", "memory_op": {}},
+            ensure_ascii=False,
+        )
+        reply, _, _ = parse_model_output(raw, valid_stickers=(), allow_memory=False)
+        self.assertEqual(reply, "重点：\n第一\n第二 code")
+        chunks = prepare_qq_bubbles(["**哈哈**真的假的", "* 一条\n* 两条"], scope_type="private")
+        self.assertEqual(chunks, ["哈哈真的假的", "一条\n两条"])
+
+        cfg = AppConfig()
+        bundle = build_turn_prompt(
+            persona_text=load_persona_text(cfg.persona_path),
+            schema=load_reply_schema(cfg.schema_path),
+            scope_type="group",
+            scope_name="测试群",
+            sender_label="测试用户",
+            is_owner=True,
+            current_text="你好",
+            recent_turns=[],
+            recalled_memories=[],
+            quoted_ref=None,
+            quoted_raw_text="",
+            image_status="none",
+            available_stickers=(),
+            allow_memory_write=False,
+        )
+        self.assertIn("不支持任何 Markdown 渲染", bundle.prompt_text)
+        delta = build_delta_turn_prompt(
+            schema=load_reply_schema(cfg.schema_path),
+            scope_type="group",
+            sender_label="测试用户",
+            is_owner=True,
+            current_text="你好",
+        )
+        self.assertIn("不支持 Markdown", delta.prompt_text)
+
+    def test_image_limit_ten_and_partial_download_failure(self) -> None:
+        from unittest.mock import patch
+        from dafeiyu_lite import qq_media
+
+        self.assertEqual(qq_media.MAX_IMAGES, 10)
+        direct = [{"url": f"https://gchat.qpic.cn/img_{i}.png", "content_type": "image/png"} for i in range(13)]
+        direct.append({"url": "https://gchat.qpic.cn/img_0.png", "content_type": "image/png"})
+        urls, _, _, _ = qq_media.extract_media_and_ref({"attachments": direct})
+        self.assertEqual(len(urls), 10)
+
+        attempted: list[int] = []
+
+        async def fake_download_image(session, token, url, directory, index):
+            attempted.append(index)
+            if index == 2:
+                raise RuntimeError("boom")
+            if index == 5:
+                return None
+            return directory / f"attachment-{index}.png"
+
+        async def _run_dl() -> list[Path]:
+            with tempfile.TemporaryDirectory() as tmp:
+                with patch.object(qq_media, "download_image", side_effect=fake_download_image):
+                    cand = tuple(f"https://gchat.qpic.cn/dl_{i}.png" for i in range(14))
+                    return await qq_media.download_images(None, cand, Path(tmp))
+
+        paths = asyncio.run(_run_dl())
+        self.assertEqual(attempted, list(range(10)))
+        self.assertEqual([p.name for p in paths], [f"attachment-{i}.png" for i in range(10) if i not in (2, 5)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LiteStore(Path(tmp) / "media_limit.sqlite3")
+            batch1 = tuple(f"https://gchat.qpic.cn/b1_{i}.png" for i in range(6))
+            batch2 = (batch1[0],) + tuple(f"https://gchat.qpic.cn/b2_{i}.png" for i in range(8))
+            mode1, _, _ = store.link_pending_media("group:g1", "u1", text="", image_urls=batch1, now=1.0)
+            self.assertEqual(mode1, "defer_image")
+            mode2, _, _ = store.link_pending_media("group:g1", "u1", text="", image_urls=batch2[:2], now=2.0)
+            self.assertEqual(mode2, "defer_image")
+            mode3, merged, txt = store.link_pending_media("group:g1", "u1", text="帮我看下", image_urls=batch2[2:], now=3.0)
+            self.assertEqual(mode3, "ready")
+            self.assertEqual(txt, "帮我看下")
+            self.assertEqual(len(merged), 10)
+            self.assertEqual(len(set(merged)), 10)
 
 
 if __name__ == "__main__":

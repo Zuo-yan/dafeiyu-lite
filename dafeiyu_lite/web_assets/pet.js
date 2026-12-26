@@ -647,7 +647,33 @@
         setActorSizeClass('roam');
       }
     }
+    syncTankFrontOverlay(activeKey, seated && videoHosted && !backdropOpen);
     syncDutyIndicators();
+  }
+
+  function syncTankFrontOverlay(activeKey, show) {
+    const overlay = $('tank-front-overlay');
+    if (!overlay) return;
+    if (!show || (activeKey !== 'hero' && activeKey !== 'dock')) {
+      overlay.classList.remove('visible');
+      return;
+    }
+    const anchor = getAnchorEl(activeKey);
+    const shell = anchor?.querySelector('.islet-shell');
+    if (!shell) {
+      overlay.classList.remove('visible');
+      return;
+    }
+    const rect = shell.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) {
+      overlay.classList.remove('visible');
+      return;
+    }
+    overlay.style.left = `${rect.left}px`;
+    overlay.style.top = `${rect.top}px`;
+    overlay.style.width = `${rect.width}px`;
+    overlay.style.height = `${rect.height}px`;
+    overlay.classList.add('visible');
   }
 
   function triggerStoolBounce(which) {

@@ -13,6 +13,8 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import legacy_login as _legacy
+
 from . import __version__
 
 
@@ -206,19 +208,8 @@ class ConsoleAuth:
         )
 
     @staticmethod
-    def login_page(feedback: str = "", *, status: int = 200) -> web.Response:
-        if feedback:
-            message = f'<p class="feedback" id="login-feedback" role="alert">{html.escape(feedback)}</p>'
-        else:
-            message = '<p class="feedback" id="login-feedback" role="alert" hidden></p>'
-        page_html = LOGIN_PAGE.replace("__FEEDBACK__", message).replace("__ASSET_VERSION__", __version__)
-        result = web.Response(
-            text=page_html,
-            content_type="text/html", charset="utf-8", status=status,
-        )
-        if status == 429:
-            result.headers["Retry-After"] = str(WINDOW_SECONDS)
-        return result
+    def login_page(feedback: str = "", *, status: int = 200, scene_override: str = "") -> web.Response:
+        return _legacy.ConsoleAuth.login_page(feedback, status=status, scene_override=scene_override)
 
     def _login_error(self, request: web.Request, message: str, *, status: int) -> web.Response:
         if self._wants_json(request):
@@ -284,7 +275,8 @@ class ConsoleAuth:
                 return web.json_response({"ok": True, "redirect": "/"})
             return web.HTTPSeeOther("/")
         if request.method == "GET":
-            return self.login_page()
+            scene = request.query.get("scene", "").strip().lower()
+            return self.login_page(scene_override=scene)
         if request.method != "POST":
             raise web.HTTPMethodNotAllowed(request.method, ("GET", "POST"))
         if request.content_type != "application/x-www-form-urlencoded":
@@ -332,6 +324,8 @@ class ConsoleAuth:
                 return await handler(request)
             if not self.credential:
                 raise web.HTTPServiceUnavailable(text="控制台认证尚未配置。")
+            if request.path.startswith(_legacy.COVER_PREFIX):
+                return _legacy.ConsoleAuth.serve_cover(request)
             if request.path == LOGIN:
                 return await self.login(request)
             if request.path.startswith(LOGIN_ASSETS_PREFIX) or request.raw_path.startswith(LOGIN_ASSETS_PREFIX):

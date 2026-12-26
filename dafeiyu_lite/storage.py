@@ -17,6 +17,7 @@ from .context_budget import MAX_INPUT_CHARS, excerpt
 from .embedding_client import content_sha1, cosine_dot, pack_vector, unpack_vector
 from .memory_cues import clean_tags, has_new_detail, meaningful_terms, memory_document, safe_detail, scene_terms, strong_match
 from .memory_graph import expand_graph_ppr, extract_entity_nodes, extract_query_entities
+from .qq_media import MAX_IMAGES
 from .special_days import SpecialDayRecord, extract_special_days_from_text
 
 
@@ -1164,9 +1165,9 @@ class LiteStore:
                 del self._pending_media[key]
                 return "ready", image_urls, pending.text
             merged = (
-                tuple(dict.fromkeys((*pending.urls, *image_urls)))[:3]
+                tuple(dict.fromkeys((*pending.urls, *image_urls)))[:MAX_IMAGES]
                 if (pending and pending.kind == "images")
-                else tuple(dict.fromkeys(image_urls))[:3]
+                else tuple(dict.fromkeys(image_urls))[:MAX_IMAGES]
             )
             self._pending_media[key] = PendingMediaEntry(
                 kind="images", urls=merged, text="", created_at=ts
@@ -1182,9 +1183,9 @@ class LiteStore:
         if image_urls and clean_text:
             self._pending_media.pop(key, None)
             merged = (
-                tuple(dict.fromkeys((*pending.urls, *image_urls)))[:3]
+                tuple(dict.fromkeys((*pending.urls, *image_urls)))[:MAX_IMAGES]
                 if (pending and pending.kind == "images")
-                else tuple(dict.fromkeys(image_urls))[:3]
+                else tuple(dict.fromkeys(image_urls))[:MAX_IMAGES]
             )
             return "ready", merged, clean_text
 

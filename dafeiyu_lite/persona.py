@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -12,6 +13,53 @@ from zoneinfo import ZoneInfo
 from .context_budget import head_tail
 from .memory_cues import clean_tags, safe_detail, summarize_episode_cue
 from .storage import EpisodeRecord, MemoryRecord, RefEntry, StickerRecord, TurnRecord
+
+
+PLAIN_TEXT_RULE = (
+    "文本格式规范：QQ 聊天气泡不支持任何 Markdown 渲染，reply 中严禁使用双星号加粗、单星号斜体、星号或短横线列表、"
+    "反引号/代码块、井号标题等语法，一律用自然的纯文本口语表达（需要分点时用「首先/其次」或换行直接叙述）；"
+    "正常标点与单个感叹号语气照常使用。"
+)
+PLAIN_TEXT_RULE_SHORT = "纯文本输出：QQ 不支持 Markdown，禁用双星号加粗、星号/短横线列表、反引号与井号标题，感叹号照常。"
+
+_CODE_FENCE_RE = re.compile(r"^[ \t]*`{3,}[^\n`]*$", re.MULTILINE)
+_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+", re.MULTILINE)
+_STAR_BULLET_RE = re.compile(r"^[ \t]*\*[ \t]+(?=\S)", re.MULTILINE)
+_BOLD_STAR_RE = re.compile(r"\*{2,}(?=\S)(.+?)(?<=\S)\*{2,}", re.DOTALL)
+_BOLD_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9_])__(?=\S)(.+?)(?<=\S)__(?![A-Za-z0-9_])", re.DOTALL)
+_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~", re.DOTALL)
+_ITALIC_STAR_RE = re.compile(r"(?<![*A-Za-z0-9])\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*(?![*A-Za-z0-9])")
+_WORDISH_RE = re.compile(r"[A-Za-z0-9\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _italic_star_sub(match: re.Match[str]) -> str:
+    inner = match.group(1)
+    # 内部没有任何文字/数字时多半是颜文字（如 *^_^* / (*´▽`*)），原样保留
+    if not _WORDISH_RE.search(inner):
+        return match.group(0)
+    return inner
+
+
+def sanitize_qq_plain_text(text: str) -> str:
+    """QQ 气泡为纯文本环境：确定性剥离 Markdown 加粗/斜体/列表/标题/代码标记，保留内部文字与正常标点。
+
+    幂等；不会误伤数学乘号（2*3*4、5 * 3）、颜文字中的单个星号与感叹号。
+    """
+    if not text:
+        return text
+    out = text.replace("\r\n", "\n")
+    out = _CODE_FENCE_RE.sub("", out)
+    out = out.replace("`", "")
+    out = _HEADING_RE.sub("", out)
+    out = _STAR_BULLET_RE.sub("", out)
+    out = _BOLD_STAR_RE.sub(r"\1", out)
+    out = _BOLD_UNDERSCORE_RE.sub(r"\1", out)
+    out = _STRIKE_RE.sub(r"\1", out)
+    out = _ITALIC_STAR_RE.sub(_italic_star_sub, out)
+    # 兜底：配对失败残留的连续星号（如被截断的 **加粗）
+    out = re.sub(r"\*{2,}", "", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
 
 
 def load_persona_text(path: Path) -> str:
@@ -125,6 +173,7 @@ def build_turn_prompt(
         f"{tool_rule}\n"
         f"{bubble_rule}\n"
         "QQ 出站规范：回复正文禁止输出 http:// 或 https:// 裸链接；分享歌曲/视频请直接说歌名或 BV 号。\n"
+        f"{PLAIN_TEXT_RULE}\n"
         "输出格式：只输出一个合法 JSON 对象（无前后缀说明）：\n"
         "{\"reply\": [\"气泡内容\"], \"sticker\": \"\", \"memory_op\": {\"action\": \"none|add|update|archive\", \"target_id\": null, \"content\": \"\"}}\n"
         f"{mem_rule}{mood_rule}"
@@ -467,6 +516,7 @@ def build_delta_turn_prompt(
         flags.append("情绪波动可附可选 mood_op")
     flag_tail = f"（{'；'.join(flags)}）" if flags else ""
     lines.append(f"【消息（{sender_label}）】{current_text}")
+    lines.append(PLAIN_TEXT_RULE_SHORT)
     lines.append(f"沿用首轮人设与 JSON 协议仅输出合法 JSON{flag_tail}。")
     return PromptBundle(prompt_text="\n".join(lines), schema=schema)
 
@@ -547,13 +597,13 @@ def parse_model_output_bubbles(
     items: list[str] = []
     if isinstance(raw_reply, list):
         for elem in raw_reply:
-            s = str(elem if elem is not None else "").strip()
+            s = sanitize_qq_plain_text(str(elem if elem is not None else ""))
             if s:
                 items.append(s)
         if len(items) > max_bubbles:
             items = items[: max_bubbles - 1] + ["\n".join(items[max_bubbles - 1 :])]
     elif raw_reply is not None:
-        s = str(raw_reply).strip()
+        s = sanitize_qq_plain_text(str(raw_reply))
         if s:
             items.append(s)
 
