@@ -426,14 +426,16 @@ def render_memory_markdown(payload: dict[str, Any], *, tz_name: str = "Asia/Shan
 
 def create_sqlite_hot_backup(db_path: Path, dest_path: Path, *, timeout: float = 30.0) -> int:
     """在线备份到同目录临时文件。即使源库繁忙或中途失败也保留已有备份。"""
+    if timeout <= 0:
+        raise TimeoutError("数据库备份超时，请稍后重试")
+    deadline = time.monotonic() + timeout
     src, dst = Path(db_path), Path(dest_path)
     if not src.is_file() or dst.resolve() == src.resolve() or dst.is_symlink():
         raise ValueError("备份源或目标路径无效")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
 
-    def check_deadline(_status: int, _remaining: int, _total: int) -> None:
-        if time.monotonic() > deadline:
+    def check_deadline(*_progress: int) -> None:
+        if time.monotonic() >= deadline:
             raise TimeoutError("数据库备份超时，请稍后重试")
 
     with NamedTemporaryFile(dir=dst.parent, delete=False) as handle:
@@ -441,6 +443,8 @@ def create_sqlite_hot_backup(db_path: Path, dest_path: Path, *, timeout: float =
     try:
         with closing(sqlite3.connect(src, timeout=0.5)) as source, closing(sqlite3.connect(temp)) as out:
             source.backup(out, pages=256, progress=check_deadline, sleep=0.05)
+        # 最后一次进度回调之后，关闭连接也可能耗尽剩余时间。
+        check_deadline()
         temp.replace(dst)
         return dst.stat().st_size
     finally:

@@ -66,13 +66,47 @@ class BackupSafety(unittest.TestCase):
         with self.assertRaises(ValueError):
             mgr.read_snapshot_payload(path.name)
         self.assertFalse(mgr.list_snapshots())
-        dst = self.root / "already.db"
-        dst.write_bytes(b"original")
-        with self.assertRaises(TimeoutError):
-            create_sqlite_hot_backup(self.root / "src.db", dst, timeout=0)
-        self.assertEqual(dst.read_bytes(), b"original")
         with self.assertRaises(ValueError):
             create_sqlite_hot_backup(self.root / "src.db", self.root / "src.db")
+
+    def test_hot_backup_nonpositive_timeout_never_starts(self):
+        dst = self.root / "already.db"
+        dst.write_bytes(b"original")
+        for timeout in (0, -1):
+            with self.subTest(timeout=timeout), patch("dafeiyu_lite.memory_backup.time") as clock, \
+                    patch("dafeiyu_lite.memory_backup.NamedTemporaryFile", wraps=tempfile.NamedTemporaryFile) as temp:
+                # 模拟同一系统时钟刻度内开始和结束的快速复制。
+                clock.monotonic.return_value = 100.0
+                with self.assertRaises(TimeoutError):
+                    create_sqlite_hot_backup(self.root / "src.db", dst, timeout=timeout)
+                temp.assert_not_called()
+                self.assertEqual(dst.read_bytes(), b"original")
+
+    def test_hot_backup_deadline_during_copy_and_after_close(self):
+        dst = self.root / "already.db"
+        dst.write_bytes(b"original")
+        before = set(self.root.iterdir())
+        for stage in ("progress", "closed"):
+            with self.subTest(stage=stage), patch("dafeiyu_lite.memory_backup.time") as clock:
+                # 无论 SQLite 分多少批复制，第二种场景都在源和目标连接关闭后才到期。
+                closed = 0
+
+                class TimedClosing(closing):
+                    def __exit__(self, *args):
+                        nonlocal closed
+                        super().__exit__(*args)
+                        closed += 1
+                        if closed == 2:
+                            clock.monotonic.return_value = 101.0
+
+                clock.monotonic.return_value = 100.0
+                if stage == "progress":
+                    clock.monotonic.side_effect = [100.0, 101.0]
+                with patch("dafeiyu_lite.memory_backup.closing", TimedClosing), self.assertRaises(TimeoutError):
+                    create_sqlite_hot_backup(self.root / "src.db", dst, timeout=1)
+                self.assertEqual(closed, 2)
+                self.assertEqual(dst.read_bytes(), b"original")
+                self.assertEqual(set(self.root.iterdir()), before)
 
     def test_qq_indices_round_trip_only_with_history_and_never_unhide_private_content(self):
         sk = "private:self"
