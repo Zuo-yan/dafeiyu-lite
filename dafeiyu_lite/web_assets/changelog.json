@@ -1,10 +1,21 @@
 {
-  "current_version": "0.35.1",
+  "current_version": "0.35.2",
   "releases": [
+    {
+      "version": "0.35.2",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "全量清除深色模式硬编码字体色并统一 M3 高对比度成对语义令牌",
+      "highlights": [
+        "修复模型调度三档卡片「动态 Low⇄Medium⇄High」徽章（.slot-pill.effort / .slot-pill.changed）、记忆分级标签（Mythos / Opus / Sonnet）、拓展向导链接及生活梦境标题等 45 处深色模式下硬编码暗色文字导致低对比度甚至不可见的问题",
+        "将挂在主色与强调底色上的硬编码白色文字（.tier-chip、.slot-tier-tag、.chat-msg.user、.auto-live-pill、.int-guide-num 等）与残留 var(--text)+white 组合全部统一为 M3 成对语义前景色（on-primary / on-warning / on-secondary-container）",
+        "通过 Chrome CDP 自动化巡检深色模式可见徽章、按钮与标签的 WCAG 对比度"
+      ]
+    },
     {
       "version": "0.35.1",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "修复",
       "title": "修复状态弹层内引擎图标被头像样式误放大导致的排版异常",
       "highlights": [
         "将 styles.css 中 4 处 #console-controls img 选择器精确收窄为 #console-controls > summary > img，避免四色环头像的 100% 宽高样式误命中状态弹层里的 Gemini / Claude 品牌图标",
