@@ -5661,8 +5661,52 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
   border-color: rgba(98, 76, 224, 0.28);
 }
 
-.dispatch-effort-strip.is-locked .dispatch-inline-toggle {
-  cursor: default;
+.dispatch-effort-strip.is-locked .toggle-switch {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+.picker-family-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  border: var(--control-border, 1.5px solid rgba(31, 31, 56, 0.2));
+  background: var(--bg-cream);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.picker-family-card:hover {
+  border-color: var(--accent);
+}
+
+.picker-family-card.selected {
+  background: var(--tint-lilac);
+  border-color: var(--text);
+  border-left: 4px solid var(--accent);
+  box-shadow: 2px 2px 0 var(--text);
+}
+
+.picker-family-card.claude-family.selected {
+  background: var(--tint-lemon);
+  border-left-color: var(--amber);
+}
+
+.picker-family-left {
+  min-width: 0;
+}
+
+.picker-family-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
 }
 
 .dispatch-stage-grid {

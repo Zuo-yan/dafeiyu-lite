@@ -615,6 +615,80 @@ function computeDispatchDiff(draft, live, s) {
   };
 }
 
+function shortFamilyName(s, modelId, backendKey = 'agy_acp') {
+  if (!modelId) return '';
+  const lbl = getModelDisplayLabel(s, modelId, backendKey);
+  const parsed = parseModelFamily(modelId, lbl);
+  return parsed.family.replace(/^Gemini\s+/i, '').replace(/^Claude\s+/i, '');
+}
+
+function formatActiveEngineDisplay(s) {
+  const backendKey = s?.backend || 'agy_acp';
+  const backendLabel = s?.available_backends?.[backendKey]?.label || backendKey;
+  const rawModel = /orchestrator/i.test(`${s?.model} ${s?.model_display}`) ? '调度模型' : (s?.model_display || s?.model || '—');
+  const dyn = s?.routing?.dynamic || {};
+  const mode = backendKey === 'agy_acp' ? (dyn.mode || 'fixed') : 'fixed';
+  const effOn = mode === 'auto' ? true : (backendKey === 'agy_acp' && dyn.effort_enabled !== false);
+  const baseParsed = parseModelFamily(s?.model || '', rawModel);
+
+  if (mode === 'auto') {
+    const tiers = resolveAutoBalancedPreviewJs(s, dyn.standard_effort || 'medium');
+    const names = [...new Set([tiers.casual, tiers.standard, tiers.deep].filter(Boolean).map((m) => shortFamilyName(s, m)))];
+    const chainStr = names.length ? names.join(' / ') : '实时目录均衡';
+    return {
+      brand: 'gemini',
+      backendTag: `${backendKey} · 智能调度`,
+      sideText: `全权智能调度 · ${chainStr}`,
+      kpiText: '全权智能调度',
+      kpiSub: `${chainStr} · 动态思考`,
+      summaryText: `全权智能调度（${chainStr}）`,
+      tooltip: `全权智能调度（均衡自适应）：${chainStr}，动态思考常开`,
+    };
+  }
+
+  if (mode === 'dual') {
+    const chatName = effOn ? shortFamilyName(s, s?.model) : rawModel;
+    const autoTiers = resolveAutoBalancedPreviewJs(s, dyn.standard_effort || 'medium');
+    const deepId = dyn.deep_model || autoTiers.deep;
+    const deepName = deepId
+      ? (effOn ? shortFamilyName(s, deepId) : getModelDisplayLabel(s, deepId))
+      : '自动旗舰';
+    const pairText = `${chatName || '主模型'} ⇄ ${deepName}`;
+    return {
+      brand: getModelBrand(s?.model, backendKey),
+      backendTag: `${backendKey} · 双模型`,
+      sideText: `双模型：${pairText}`,
+      kpiText: `双模型 · ${pairText}`,
+      kpiSub: effOn ? `${backendLabel} · 动态思考` : `${backendLabel} · 固定思考档位`,
+      summaryText: `双模型 · ${pairText}`,
+      tooltip: `双模型分工：日常 ${chatName} ⇄ 正经任务 ${deepName}${effOn ? '（开启动态思考）' : ''}`,
+    };
+  }
+
+  // 固定单模型
+  const liveBrand = getModelBrand(s?.model, backendKey);
+  if (effOn) {
+    return {
+      brand: liveBrand,
+      backendTag: backendKey,
+      sideText: `${baseParsed.family} · 动态思考`,
+      kpiText: baseParsed.family,
+      kpiSub: `${backendLabel} · 动态思考（默认 Medium）`,
+      summaryText: `${baseParsed.family} · 动态思考`,
+      tooltip: `固定单模型家族：${baseParsed.family}（动态思考开启，默认 Medium 自动升降）`,
+    };
+  }
+  return {
+    brand: liveBrand,
+    backendTag: backendKey,
+    sideText: rawModel,
+    kpiText: rawModel,
+    kpiSub: backendLabel,
+    summaryText: rawModel,
+    tooltip: rawModel,
+  };
+}
+
 function renderSlotCardHtml({
   slotKey,
   roleTag,
@@ -626,6 +700,7 @@ function renderSlotCardHtml({
   isLive = false,
   isModified = false,
   effortTag = '',
+  hideTierTag = false,
   compact = false,
   disabled = false,
   readonly = false,
@@ -645,10 +720,15 @@ function renderSlotCardHtml({
   if (effortTag) badges.push(`<span class="slot-pill effort">${esc(effortTag)}</span>`);
   if (!modelId && autoLabel) badges.push('<span class="slot-pill auto">自动择优</span>');
 
+  const tierPill = (!hideTierTag && parsed?.tier && parsed.tier !== parsed.family)
+    ? `<span class="slot-tier-tag ${poolCls}">${esc(parsed.tier)}</span>`
+    : '';
+  const previewText = hideTierTag && parsed ? parsed.family : label;
+
   const mainTitle = modelId
-    ? `${brandIconHtml(brand, compact ? 'xs' : 'sm')}<strong class="slot-model-name">${esc(parsed.family)}</strong>${parsed.tier && parsed.tier !== parsed.family ? `<span class="slot-tier-tag ${poolCls}">${esc(parsed.tier)}</span>` : ''}`
+    ? `${brandIconHtml(brand, compact ? 'xs' : 'sm')}<strong class="slot-model-name">${esc(parsed.family)}</strong>${tierPill}`
     : (autoPreviewId
-      ? `${brandIconHtml(brand, compact ? 'xs' : 'sm')}<strong class="slot-model-name">${esc(autoLabel || '自动择优')}</strong><span class="slot-tier-tag ${poolCls}">预览：${esc(label)}</span>`
+      ? `${brandIconHtml(brand, compact ? 'xs' : 'sm')}<strong class="slot-model-name">${esc(autoLabel || '自动择优')}</strong><span class="slot-tier-tag ${poolCls}">预览：${esc(previewText)}</span>`
       : `<strong class="slot-model-name is-empty">${esc(autoLabel || '未指定')}</strong>`);
 
   const tagName = readonly ? 'div' : 'button';
@@ -770,6 +850,7 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
             isLive: !primaryChanged && live.mode === 'fixed',
             isModified: primaryChanged,
             effortTag: effOn ? `动态 ${lowEffLabel}⇄${midEffLabel}⇄${highEffLabel}` : '固定思考档位',
+            hideTierTag: effOn,
             actionLabel: effOn ? '更换模型家族' : '更换模型',
           })}
         </div>
@@ -800,6 +881,7 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
             isLive: !primaryChanged && live.mode === 'dual',
             isModified: primaryChanged,
             effortTag: effOn ? dynRangeTag : '固定思考档位',
+            hideTierTag: effOn,
             actionLabel: '更换闲聊模型',
           })}
           ${renderSlotCardHtml({
@@ -815,6 +897,7 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
             isLive: !deepChanged && live.mode === 'dual' && !!draft.deepModel,
             isModified: deepChanged,
             effortTag: effOn ? dynRangeTag : '固定思考档位',
+            hideTierTag: effOn,
             actionLabel: '更换任务模型',
           })}
         </div>
@@ -836,6 +919,7 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
             modelId: autoTiers.casual,
             backendKey: 'agy_acp',
             readonly: true,
+            hideTierTag: true,
             effortTag: dynTag,
           })}
           ${renderSlotCardHtml({
@@ -845,6 +929,7 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
             modelId: autoTiers.standard,
             backendKey: 'agy_acp',
             readonly: true,
+            hideTierTag: true,
             effortTag: dynTag,
           })}
           ${renderSlotCardHtml({
@@ -854,6 +939,7 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
             modelId: autoTiers.deep,
             backendKey: 'agy_acp',
             readonly: true,
+            hideTierTag: true,
             effortTag: dynTag,
           })}
         </div>
@@ -861,27 +947,34 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
     }
   }
 
-  // 4. 动态思考条 & 高级参数折叠区（自动模式下强制常开、不可关闭）
+  // 4. 动态思考滑动开关 & 高级参数折叠区（自动模式下强制常开、不可关闭）
   const showEffortControls = isAgy;
   const isAutoLocked = isAgy && effectiveMode === 'auto';
+  const effActive = isAutoLocked ? true : !!draft.effortEnabled;
   if ($('dispatch-effort-strip')) {
     $('dispatch-effort-strip').hidden = !showEffortControls;
     $('dispatch-effort-strip').classList.toggle('is-locked', isAutoLocked);
   }
   if ($('dispatch-advanced-fold')) $('dispatch-advanced-fold').hidden = !showEffortControls;
   if ($('dyn-effort-enabled')) {
-    $('dyn-effort-enabled').checked = isAutoLocked ? true : !!draft.effortEnabled;
+    $('dyn-effort-enabled').checked = effActive;
     $('dyn-effort-enabled').disabled = isAutoLocked;
   }
+  if ($('dispatch-effort-badge')) {
+    $('dispatch-effort-badge').textContent = isAutoLocked
+      ? '自动模式常开 · 不可关闭'
+      : (effActive ? `已开启 · 默认 ${midEffLabel}` : '已关闭 · 手动固定档位');
+    $('dispatch-effort-badge').className = `badge ${effActive ? 'ok' : ''}`;
+  }
   if ($('dispatch-effort-title')) {
-    $('dispatch-effort-title').textContent = isAutoLocked
-      ? '动态思考强度已常开（自动模式强制启用 · 默认中度 Medium）'
-      : '路由后再按任务难度动态调思考强度（默认中度 Medium）';
+    $('dispatch-effort-title').textContent = '动态思考强度';
   }
   if ($('dispatch-effort-desc')) {
     $('dispatch-effort-desc').textContent = isAutoLocked
-      ? '自动模式下不可关闭：先按实时目录选定模型等级，再按每条消息难度自动调低（Low）或调高（High / XHigh），同家族原地热切保留热窗'
-      : '先确定本次使用的模型家族，再按该条消息的具体难度自动调低（Low）或调高（High / XHigh）；同家族原地热切保留热窗，关闭则锁死原档';
+      ? '自动模式下强制常开：先按实时目录选定模型家族，再按每条消息难度自动调低（Low）或调高（High / XHigh）'
+      : (effActive
+        ? '已开启：更换模型时只需选择模型家族，系统会以中度（Medium）为基准按难度自动调低或调高；关闭后可手动固定思考档位'
+        : '已关闭：更换模型时可手动选择具体思考档位（Low / Medium / High / XHigh）并严格锁死');
   }
   if ($('dyn-effort-casual')) $('dyn-effort-casual').value = draft.casualEffort || 'low';
   if ($('dyn-effort-standard')) $('dyn-effort-standard').value = draft.standardEffort || 'medium';
@@ -1169,15 +1262,20 @@ function openModelPicker(slotKey, triggerEl = null) {
   const currentVal = getPickerSlotValue(slotKey);
   const livePrimary = state.status.available_backends?.[state.status.backend]?.current_model || state.status.model;
 
-  // 根据当前模式与动态思考开关微调说明更直观
+  // 根据当前模式与动态思考开关：开启时直接选模型家族（不显示 Low/Medium/High/XHigh），关闭时再提供思考档位切换
+  const familyOnlyMode = backendKey === 'agy_acp'
+    && (slotKey === 'primary' || slotKey === 'deep')
+    && !!state.dispatchDraft.effortEnabled;
   let titleText = meta.title;
   let descText = meta.desc;
   if (slotKey === 'primary') {
-    if (state.dispatchDraft.mode === 'dual' && backendKey === 'agy_acp') titleText = '选择日常闲聊主模型';
-    else if (state.dispatchDraft.effortEnabled && backendKey === 'agy_acp') titleText = '选择主力模型家族';
+    if (state.dispatchDraft.mode === 'dual' && backendKey === 'agy_acp') titleText = familyOnlyMode ? '选择日常闲聊模型家族' : '选择日常闲聊主模型';
+    else if (familyOnlyMode) titleText = '选择主力模型家族';
+  } else if (slotKey === 'deep' && familyOnlyMode) {
+    titleText = '选择正经任务模型家族';
   }
-  if ((slotKey === 'primary' || slotKey === 'deep') && backendKey === 'agy_acp' && state.dispatchDraft.effortEnabled) {
-    descText += '（当前已开启动态思考：将锁定所选模型家族，默认以 Medium 为中枢按任务自动调低或调高）';
+  if (familyOnlyMode) {
+    descText = '动态思考强度已开启：只需选择模型家族，思考档位将默认以 Medium 为中枢自动升降（关闭动态思考后可手动固定档位）。';
   }
   $('model-picker-title').textContent = titleText;
   $('model-picker-desc').textContent = descText;
@@ -1213,10 +1311,35 @@ function openModelPicker(slotKey, triggerEl = null) {
         byFamily.get(item.family).push(item);
       });
       // 保持后端按版本代数与能力层级排好的从高到低顺序，新模型自动靠前
+      const [curFamilyKey] = splitModelEffortId(currentVal);
+      const [liveFamilyKey] = splitModelEffortId(livePrimary);
       const rowsHtml = Array.from(byFamily.entries()).map(([familyName, variants]) => {
+        const repId = variants[0]?.id || '';
+        const [famIdKey] = splitModelEffortId(repId);
+        const famBrand = getModelBrand(repId, 'agy_acp');
+        const tierBadge = getModelBadgeText(repId);
+
+        if (familyOnlyMode) {
+          // 动态思考开启时：只选模型家族，隐藏所有 Low/Medium/High/XHigh 思考档位按钮，点击默认落到 Medium 基准
+          const isSel = !!curFamilyKey && curFamilyKey.toLowerCase() === famIdKey.toLowerCase();
+          const isLive = state.status.backend === 'agy_acp' && !!liveFamilyKey && liveFamilyKey.toLowerCase() === famIdKey.toLowerCase();
+          const pickTarget = resolveEffortVariantJs(repId, 'medium', models) || repId;
+          return `
+            <button type="button"
+              class="picker-family-card ${sec.key === 'claude' ? 'claude-family' : ''} ${isSel ? 'selected' : ''}"
+              data-pick-model="${esc(pickTarget)}">
+              <div class="picker-family-left">
+                <span class="family-name">${brandIconHtml(famBrand, 'sm')}<span>${esc(familyName)}</span>${tierBadge ? `<span class="family-tier-pill">${esc(tierBadge)}</span>` : ''}</span>
+              </div>
+              <div class="picker-family-right">
+                ${isLive && !isSel ? '<span class="slot-pill live">当前</span>' : ''}
+                <span class="picker-check">${isSel ? '✓ 已选' : '选用 ›'}</span>
+              </div>
+            </button>
+          `;
+        }
+
         const hasSel = variants.some((v) => v.id === currentVal);
-        const famBrand = getModelBrand(variants[0]?.id, 'agy_acp');
-        const tierBadge = getModelBadgeText(variants[0]?.id);
         const chipsHtml = variants.map((v) => {
           const isSel = v.id === currentVal;
           const isLive = state.status.backend === 'agy_acp' && v.id === livePrimary;
@@ -1484,11 +1607,10 @@ async function refreshAll({ silent = false } = {}) {
     tosEl.innerHTML = `<span class="dot ${s.strict_tos_mode ? 'ok' : 'warn'}"></span>${s.strict_tos_mode ? '单人合规保护中' : '群聊已放开群友 @'}`;
     tosEl.className = `badge ${s.strict_tos_mode ? 'ok' : 'warn'}`;
 
-    const displayModel = /orchestrator/i.test(`${s.model} ${s.model_display}`) ? '调度模型' : s.model_display || s.model;
-    const liveBrand = getModelBrand(s.model, s.backend);
-    $('side-backend-tag').textContent = s.backend;
-    $('side-model-name').innerHTML = `${brandIconHtml(liveBrand, 'xs')}<span>${esc(displayModel)}</span>`;
-    $('side-model-name').title = displayModel;
+    const eng = formatActiveEngineDisplay(s);
+    $('side-backend-tag').textContent = eng.backendTag;
+    $('side-model-name').innerHTML = `${brandIconHtml(eng.brand, 'xs')}<span>${esc(eng.sideText)}</span>`;
+    $('side-model-name').title = eng.tooltip;
     $('nav-stk-cnt').textContent = `${s.stickers_enabled}/${s.stickers_total}`;
     if ($('nav-integrations-cnt') && typeof s.integrations_enabled === 'number') {
       if (typeof s.integrations_installed === 'number') {
@@ -1502,9 +1624,9 @@ async function refreshAll({ silent = false } = {}) {
     }
 
     // KPI 卡片
-    $('kpi-model').innerHTML = `${brandIconHtml(liveBrand, 'sm')}<span class="kpi-model-text">${esc(displayModel)}</span>`;
-    $('kpi-model').title = displayModel;
-    $('kpi-backend').textContent = s.available_backends?.[s.backend]?.label || s.backend;
+    $('kpi-model').innerHTML = `${brandIconHtml(eng.brand, 'sm')}<span class="kpi-model-text">${esc(eng.kpiText)}</span>`;
+    $('kpi-model').title = eng.tooltip;
+    $('kpi-backend').textContent = eng.kpiSub;
     $('kpi-p50').textContent = s.p50_latency_ms > 0 ? `${s.p50_latency_ms ?? '—'} ms` : '—';
     $('kpi-hour').textContent = s.guardrails.current_hour_requests;
     $('kpi-hour-sub').textContent = `每小时上限 ${s.guardrails.max_requests_per_hour} 次`;
@@ -3077,16 +3199,7 @@ function renderModelsSummary() {
 
   const primaryEl = $('models-summary-primary');
   if (primaryEl && s) {
-    const raw = /orchestrator/i.test(`${s.model} ${s.model_display}`) ? '调度模型' : (s.model_display || s.model || '—');
-    const dyn = s.routing?.dynamic || {};
-    const mode = dyn.mode || 'fixed';
-    if (mode === 'auto') {
-      primaryEl.textContent = '全权智能调度 · 均衡自适应';
-    } else if (mode === 'dual') {
-      primaryEl.textContent = `双模型 · ${raw}`;
-    } else {
-      primaryEl.textContent = dyn.effort_enabled ? `${raw} · 动态思考` : raw;
-    }
+    primaryEl.textContent = formatActiveEngineDisplay(s).summaryText;
   }
 
   const reviewEl = $('models-summary-review');
