@@ -895,6 +895,65 @@
             </div>
           </div>
 
+          <details id="life-bond" class="life-bond">
+            <summary class="life-bond-head">
+              <span class="bond-count">
+                <span class="bond-kicker">我们相识</span>
+                <strong id="bond-together" class="tabular">等待初次见面</strong>
+                <span id="bond-met" class="bond-caption">从主人第一次聊天算起</span>
+              </span>
+              <span class="bond-count">
+                <span class="bond-kicker">大肥鱼的鱼龄</span>
+                <strong id="bond-age" class="tabular">计算中</strong>
+                <span id="bond-deployed" class="bond-caption">从部署当天算起</span>
+              </span>
+              <span class="bond-edit">
+                <span id="bond-bridge-badge" class="badge">仅私聊</span>
+                <span class="bond-edit-text" id="bond-settings-label">日期与会话设置</span>
+              </span>
+            </summary>
+            <form id="bond-form">
+              <div class="bond-settings">
+                <fieldset>
+                  <legend>陪伴日历</legend>
+                  <div class="bond-confirm">
+                    <label class="field-label" for="bond-met-input">初识日期</label>
+                    <div class="bond-confirm-row">
+                      <input class="input tabular" id="bond-met-input" type="date" aria-describedby="bond-met-info" disabled />
+                      <button class="btn btn-secondary btn-sm" id="btn-confirm-meeting" type="button" disabled>确认并锁定</button>
+                    </div>
+                    <p class="bond-caption" id="bond-met-info" aria-live="polite">主人首次发来 QQ 消息后，自动记下初识日期。</p>
+                  </div>
+                  <div class="bond-dates">
+                    <label class="field-label">上线日期
+                      <input class="input tabular" id="bond-deployed-input" name="deployed_override" type="date" />
+                    </label>
+                  </div>
+                  <p class="bond-caption">按主人时区计算，初识当天算第 1 天。上线日期留空时使用自动记录，旧库按最早的 QQ 对话估算。</p>
+                </fieldset>
+                <fieldset id="bond-sharing">
+                  <legend>会话之间可以分享什么</legend>
+                  <div class="bond-route">
+                    <strong>群聊 → 私聊</strong>
+                    <label><input id="bond-group-memory" name="group_memory_to_private" type="checkbox" checked /> 记忆</label>
+                    <label><input id="bond-group-mood" name="group_mood_to_private" type="checkbox" checked /> 心情</label>
+                  </div>
+                  <div class="bond-route">
+                    <strong>私聊 → 群聊</strong>
+                    <label><input id="bond-private-memory" name="private_memory_to_group" type="checkbox" /> 记忆</label>
+                    <label><input id="bond-private-mood" name="private_mood_to_group" type="checkbox" /> 心情</label>
+                  </div>
+                  <p id="bond-bound-info" class="bond-caption"></p>
+                  <p id="bond-reverse-info" class="bond-warning" hidden>允许带入私聊记忆后，主人在绑定群里提问时，回答可能包含私聊细节，群内所有人都能看到。</p>
+                </fieldset>
+              </div>
+              <div class="bond-footer">
+                <span id="bond-hint" class="bond-caption" aria-live="polite"></span>
+                <button id="btn-bond-save" class="btn btn-primary btn-sm" type="submit" disabled>保存陪伴设置</button>
+              </div>
+            </form>
+          </details>
+
           <div class="life-grid">
             <!-- 左侧：此刻活动、四维心境、一键互动、梦境与主动私聊设置 -->
             <div class="life-status-col">
@@ -951,14 +1010,21 @@
 
               <details class="advanced-fold">
                 <summary class="advanced-fold-summary">
-                  <span>主动私聊分享生活趣事</span>
+                  <span>QQ 私聊搭话</span>
                   <span id="life-proactive-badge" class="badge">默认关闭</span>
                 </summary>
                 <div class="advanced-fold-body cognition-form-stack">
+                  <p id="life-qq-limit" class="bond-caption">QQ 通用机器人不支持主动推送。大肥鱼可以在回复主人私聊时自然聊起近况。</p>
+                  <div id="life-push-options" class="cognition-form-stack" hidden>
                   <label class="mem-pin-check">
                     <input id="life-proactive-enabled" type="checkbox" />
-                    <span>允许大肥鱼在当地日常节点主动发 1 句 QQ 私聊分享趣事</span>
+                    <span>在合适的时段私聊分享生活趣事</span>
                   </label>
+                  <label class="mem-pin-check">
+                    <input id="life-proactive-hurt" type="checkbox" />
+                    <span>在群里受委屈后，私聊找主人说说</span>
+                  </label>
+                  <p id="life-hurt-info" class="bond-caption">仅群友明确针对大肥鱼时触发。两种搭话共用次数与免打扰设置。</p>
                   <div class="spacetime-form-grid">
                     <div>
                       <label class="field-label" for="life-proactive-max">每日最多主动次数</label>
@@ -987,8 +1053,9 @@
                     </div>
                   </div>
                   <div class="row-between" style="gap:8px; flex-wrap:wrap;">
-                    <span id="life-proactive-status" class="card-desc">默认关闭；按主人所在时区自动避开免打扰时段，无主动权限时自动降级。</span>
-                    <button id="btn-life-save-settings" class="btn btn-primary btn-sm" type="button">保存生活设置</button>
+                    <span id="life-proactive-status" class="card-desc">两项默认关闭，按主人时区避开免打扰。</span>
+                    <button id="btn-life-save-settings" class="btn btn-primary btn-sm" type="button">保存搭话设置</button>
+                  </div>
                   </div>
                 </div>
               </details>
@@ -1326,7 +1393,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">作用域隔离与记忆检索</h2>
-              <div class="card-desc">群聊与私聊物理隔离，修改记忆时自动保留历史纠错链</div>
+              <div class="card-desc">私聊和群聊分开保存。可在「认知与印象」设置允许分享的方向。</div>
             </div>
             <button id="btn-clear-turns" class="btn btn-danger btn-sm" type="button">清空当前作用域短期对话</button>
           </div>
@@ -1664,12 +1731,12 @@
                 <label class="feature-toggle-card">
                   <div class="ftc-head">
                     <input id="gr-proactive-festival-enabled" type="checkbox" checked />
-                    <strong>特殊节日/生日优先尝试 QQ 主动发祝福</strong>
+                    <strong>节日或生日主动送祝福</strong>
                   </div>
-                  <span class="ftc-desc">具备主动消息权限时当天自动发一次祝福；无权限或被用户关闭时静默降级，在当天开头几轮被动聊天自然补送</span>
+                  <span id="gr-festival-desc" class="ftc-desc">QQ 通用机器人会在当天聊天时自然送上祝福。</span>
                 </label>
                 <div class="feature-toggle-card" style="cursor:default;">
-                  <label class="field-label" for="gr-proactive-festival-hour" style="margin-bottom:4px;">最早主动发祝福时间（北京时间 0 ~ 23 点）</label>
+                  <label class="field-label" for="gr-proactive-festival-hour" style="margin-bottom:4px;">最早发祝福时间（主人时区，0 ~ 23 点）</label>
                   <input id="gr-proactive-festival-hour" class="input tabular" type="number" min="0" max="23" value="9" />
                 </div>
               </div>
@@ -1715,7 +1782,7 @@
             </select>
             <label class="row" style="gap:6px; cursor:pointer; font-size:13px; color:var(--text-soft);">
               <input type="checkbox" id="sb-persist" checked />
-              <span>保留沙箱多轮上下文</span>
+              <span id="sb-persist-label">保留沙箱多轮上下文</span>
             </label>
           </div>
 
