@@ -2220,7 +2220,7 @@ class RuntimeHub:
                                 fallback_text = act_res.summary
                                 res.reply = fallback_text
                                 res.reply_bubbles = (fallback_text,)
-                        elif not act_res.ok and (not res.reply or act_res.error == "owner_only"):
+                        elif op_svc == "spotify" or (not act_res.ok and (not res.reply or act_res.error == "owner_only")):
                             res.reply = act_res.summary
                             res.reply_bubbles = (act_res.summary,)
 

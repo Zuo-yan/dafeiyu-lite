@@ -203,7 +203,7 @@ async function api(url, opts = {}) {
   }
   const data = await res.json();
   if (!res.ok || data.ok === false) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw new Error(data.error || data.detail || `HTTP ${res.status}`);
   }
   return data;
 }
@@ -3133,6 +3133,8 @@ function bindEvents() {
     if (copyBtn) { copyIntegrationGuideText(copyBtn.dataset.intCopy || ''); return; }
     const clearBtn = e.target.closest('[data-int-clear]');
     if (clearBtn) { clearIntegrationSecrets(clearBtn.dataset.intClear); return; }
+    const oauth = e.target.closest('[data-spotify-auth]');
+    if (oauth) { authorizeSpotify(oauth); return; }
     const qrStartBtn = e.target.closest('[data-int-qr-start]');
     if (qrStartBtn) { startIntegrationQrLogin(qrStartBtn.dataset.intQrStart); return; }
     const qrCancelBtn = e.target.closest('[data-int-qr-cancel]');
@@ -3420,6 +3422,9 @@ function formatIntegrationSummary(it) {
       return { text: '当前关注：自动跟随「时空自知」主人地点', cls: 'is-live' };
     }
     return { text: `当前关注：${raw.replace(/^CN\|/, '').replace(/\|/g, '·')}`, cls: '' };
+  }
+  if (it.service_id === 'spotify') {
+    return { text: it.configured ? '已授权 · 可查询播放状态与收听记录' : '待绑定 · 打开接入教程，连接 Spotify 账号', cls: '' };
   }
   if (it.auth_mode === 'qr_cookie') {
     const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
@@ -3773,7 +3778,8 @@ function renderIntegrationDrawer(it) {
     return `<span class="badge ${pCls}" title="${esc(a.description)}">${esc(a.name)} · ${pLabel}</span>`;
   }).join('');
   const cacheLine = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '保存并启用后将自动刷新缓存（也可点左下角「测试连通」立即查看）');
-  const showAuthSection = isQrAuth || (it.secret_fields || []).length > 0;
+  const isSpotify = it.service_id === 'spotify' && it.auth_mode === 'oauth2';
+  const showAuthSection = isSpotify || isQrAuth || (it.secret_fields || []).length > 0;
 
   body.innerHTML = `
     ${hasGuide ? `
@@ -3796,7 +3802,7 @@ function renderIntegrationDrawer(it) {
         ${it.is_personal_ambient ? `
           <label class="mem-pin-check" style="align-self:flex-start;">
             <input id="int-group-${sid}" type="checkbox" ${it.allow_in_group ? 'checked' : ''} />
-            <span>允许群聊感知状态（关闭时仅主人私聊可见）</span>
+            <span>${isSpotify ? '允许群聊查看播放状态、收听历史和常听歌曲' : '允许群聊感知状态（关闭时仅主人私聊可见）'}</span>
           </label>
         ` : ''}
       </div>
@@ -3819,6 +3825,17 @@ function renderIntegrationDrawer(it) {
               <button type="button" class="btn btn-secondary btn-sm" data-int-switch-tab="guide">查看完整接入教程 →</button>
             </div>
           ` : ''}
+          ${isSpotify ? `
+            <div class="spotify-connect">
+              <p>先保存 Client ID，再生成授权链接。无需输入 Spotify 密码或 Client Secret。</p>
+              <button type="button" class="btn btn-secondary" data-spotify-auth="start">生成 Spotify 授权链接</button>
+              <div id="spotify-auth-panel" hidden>
+                <a id="spotify-authorize" class="btn btn-primary" target="_blank" rel="noopener noreferrer">前往 Spotify 授权 ↗</a>
+                <label for="spotify-callback">同意后，本机回调页可能显示无法连接。请在 5 分钟内复制地址栏完整网址并粘贴到这里，勿分享给他人。</label>
+                <input class="input" id="spotify-callback" autocomplete="off" spellcheck="false" type="password" placeholder="http://127.0.0.1:43819/callback?…" />
+                <button type="button" class="btn btn-primary" data-spotify-auth="finish">完成绑定</button>
+              </div>
+            </div>` : ''}
           ${isQrAuth ? `<div id="int-qr-box-${sid}" class="int-qr-box" hidden></div>` : ''}
           ${secInputs ? (isQrAuth ? `
             <details class="advanced-fold">
@@ -4320,8 +4337,48 @@ async function testIntegrationCard(serviceId) {
     if (outEl) {
       outEl.hidden = false;
       outEl.className = 'cred-test-result err';
-      outEl.textContent = `测试请求异常：${e.message}`;
+      outEl.textContent = `连通失败：${e.message}`;
     }
+  }
+}
+
+async function authorizeSpotify(button) {
+  const finish = button.dataset.spotifyAuth === 'finish';
+  const callback = $('spotify-callback');
+  const panel = $('spotify-auth-panel');
+  const link = $('spotify-authorize');
+  if (!finish) {
+    const client = $('int-drawer-body').querySelector('[data-int-cfg-key="client_id"]');
+    const saved = state.intItems.find(it => it.service_id === 'spotify')?.config?.client_id;
+    if (!saved || client.value.trim() !== saved) {
+      showToast('请先填写 Client ID 并保存配置', 'err');
+      client.focus();
+      return;
+    }
+    panel.hidden = true;
+  }
+  button.disabled = true;
+  try {
+    const payload = finish ? {callback: callback.value.trim()} : {};
+    callback.value = '';
+    const res = await api('/api/integrations/spotify/oauth', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    });
+    if (finish) {
+      renderIntegrations(res.summary);
+      if (button.isConnected && state.activeIntDrawerId === 'spotify') renderIntegrationDrawer(res.item);
+      showToast('Spotify 已绑定，可测试连通性', 'ok');
+    } else {
+      const url = new URL(res.url);
+      if (url.origin !== 'https://accounts.spotify.com' || url.pathname !== '/authorize') throw new Error('无效的授权地址');
+      link.href = url.href;
+      panel.hidden = false;
+      if (button.isConnected && state.activeIntDrawerId === 'spotify') link.focus();
+    }
+  } catch (err) {
+    showToast(err.message, 'err');
+  } finally {
+    button.disabled = false;
   }
 }
 
