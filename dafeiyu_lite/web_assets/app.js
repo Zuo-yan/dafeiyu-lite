@@ -322,10 +322,10 @@ function formatResetTime(isoStr) {
   const hours = Math.floor((diffSec % 86400) / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
   const parts = [];
-  if (days > 0) parts.push(`${days} 天`);
-  if (hours > 0) parts.push(`${hours} 小时`);
-  if (days === 0 && mins > 0) parts.push(`${mins} 分钟`);
-  return `${parts.join(' ') || '1 分钟内'}后重置`;
+  if (days > 0) parts.push(`${days}天`);
+  if (hours > 0) parts.push(`${hours}小时`);
+  if (days === 0 && mins > 0) parts.push(`${mins}分钟`);
+  return `${parts.join('') || '1分钟内'}后重置`;
 }
 
 function getPoolKeyForModel(modelId) {
@@ -333,37 +333,26 @@ function getPoolKeyForModel(modelId) {
   return (low.startsWith('claude-') || low.startsWith('gpt-')) ? 'claude' : 'gemini';
 }
 
-function getBarColorClass(pct, threshold, defaultTheme) {
-  if (pct < threshold) return 'danger';
-  if (pct < Math.max(threshold + 15, 35)) return 'warn';
-  return defaultTheme;
-}
-
 function quotaPercent(value) {
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.max(0, Math.min(100, value)) : null;
 }
 
-function quotaRing(radius, percent, threshold, style) {
-  const track = `<circle cx="64" cy="64" r="${radius}" class="dial-track"/>`;
-  if (percent === null) return track;
-  const arc = percent > 0 ? `<circle cx="64" cy="64" r="${radius}" class="${style}" pathLength="100" stroke-dasharray="${percent} 100"/>` : '';
-  return `${track}${arc}`;
-}
-
-function quotaWindow(label, percent, reset, theme) {
-  const color = getBarColorClass(percent ?? 100, 0, theme);
-  return `<div class="pool-metric">
-    <div class="pool-metric-row"><span>${label}</span><strong>${percent === null ? '—' : percent + '%'}</strong></div>
-    <div class="progress-track"><div class="progress-fill ${color}" style="width:${percent ?? 0}%"></div></div>
-    <div class="pool-reset">${reset ? esc(formatResetTime(reset)) : percent === null ? '等待配额数据' : '暂无重置时间'}</div>
+function quotaWindow(label, percent, reset) {
+  const available = percent !== null;
+  const value = percent > 0 && percent < 0.1 ? '&lt;0.1' : percent?.toFixed(1).replace(/\.0$/, '');
+  const tone = !available ? 'pending' : percent === 0 ? 'empty' : percent < 35 ? 'low' : '';
+  const resetText = !available ? '等待配额数据' : reset ? formatResetTime(reset) : '暂无重置时间';
+  return `<div class="pool-metric ${tone}">
+    <div class="pool-metric-label">${label}</div>
+    <strong class="tabular">${available ? value + '<small>%</small>' : '—'}</strong>
+    <div class="progress-track" aria-hidden="true"><div class="progress-fill" style="width:${percent ?? 0}%"></div></div>
+    <div class="pool-reset">${esc(resetText)}</div>
   </div>`;
 }
 
 function renderQuota(quota) {
   const s = state.status;
-  $('ov-threshold-tip').textContent = '双池配额实时观测（已移除 10% 强制熔断，0% 耗尽优先跨池容灾）';
-
   const liveKey = s?.backend === 'codex_app_server' ? 'claude' : quota?.active_pool || getPoolKeyForModel(s?.model);
   const previewKey = state.selectedModel && (state.selectedBackend === 'codex_app_server' ? 'claude' : getPoolKeyForModel(state.selectedModel));
   const pools = quota?.pools?.length ? quota.pools : quota ? [{ ...quota, key: liveKey }] : [];
@@ -378,13 +367,14 @@ function renderQuota(quota) {
     const name = key === 'gemini' ? 'Gemini' : 'Claude &amp; GPT';
     const poolLogo = key === 'gemini' ? brandIconHtml('gemini') : brandPairHtml(['claude', 'gpt']);
     return `<article class="pool-card ${key} ${preview ? 'preview-pool' : ''}">
-      <div class="pool-head"><h3 class="pool-title-line">${poolLogo}<span>${name}</span> <small>模型池</small></h3><span class="pool-state"><i></i>${status}</span></div>
-      <div class="pool-body"><div class="dial">
-        <svg viewBox="0 0 128 128" aria-hidden="true"><circle class="dial-ticks" cx="64" cy="64" r="60" pathLength="120" stroke-dasharray=".5 1.5"/>
-        <g transform="rotate(-90 64 64)">${quotaRing(52, five, 0, 'dial-five')}${quotaRing(44, week, 0, 'dial-week')}</g></svg>
-        <div class="dial-readout"><b>${five ?? '—'}${five === null ? '' : '<small>%</small>'}</b><span>5h 剩余</span></div>
-      </div><div class="pool-windows">${quotaWindow('5 小时剩余', five, data?.five_hour_reset_at, key)}
-        ${quotaWindow('本周剩余', week, data?.weekly_reset_at, key)}</div></div>
+      <div class="pool-head">
+        <h3 class="pool-title-line">${poolLogo}<span>${name}</span></h3>
+        <span class="pool-state ${live && data && !preview ? 'live' : ''}">${status}</span>
+      </div>
+      <div class="pool-windows">
+        ${quotaWindow('5 小时剩余', five, data?.five_hour_reset_at)}
+        ${quotaWindow('本周剩余', week, data?.weekly_reset_at)}
+      </div>
     </article>`;
   }).join('');
 }
