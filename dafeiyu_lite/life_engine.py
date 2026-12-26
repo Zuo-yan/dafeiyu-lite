@@ -1332,6 +1332,7 @@ class DafeiyuLifeEngine:
         ok: bool,
         text: str = "",
         reason: str = "",
+        event_at: float | None = None,
         now_utc: dt.datetime | None = None,
     ) -> None:
         utc = now_utc or dt.datetime.now(dt.timezone.utc)
@@ -1343,7 +1344,7 @@ class DafeiyuLifeEngine:
         pro["last_sent_at"] = utc.timestamp()
         if slot_id and slot_id not in pro["sent_slots"]:
             pro["sent_slots"].append(slot_id)
-        if slot_id == "group_hurt" and self._state.get("pending_group_hurt"):
+        if slot_id == "group_hurt" and event_at is not None and self.pending_hurt_at() == event_at:
             if ok:
                 self._state["pending_group_hurt"] = {}
             else:

@@ -302,6 +302,7 @@ class DafeiyuLiteClient(botpy.Client):
                 self.hub.life.record_proactive_result(
                     today_user=cand["today_user"],
                     slot_id=cand["slot_id"],
+                    event_at=cand.get("event_at"),
                     ok=True,
                     text=text,
                     now_utc=now_utc,
@@ -322,6 +323,7 @@ class DafeiyuLiteClient(botpy.Client):
             self.hub.life.record_proactive_result(
                 today_user=cand["today_user"],
                 slot_id=cand["slot_id"],
+                event_at=cand.get("event_at"),
                 ok=False,
                 reason=reason,
                 now_utc=now_utc,
@@ -332,6 +334,7 @@ class DafeiyuLiteClient(botpy.Client):
             self.hub.life.record_proactive_result(
                 today_user=cand["today_user"],
                 slot_id=cand["slot_id"],
+                event_at=cand.get("event_at"),
                 ok=False,
                 reason=reason,
                 now_utc=now_utc,
