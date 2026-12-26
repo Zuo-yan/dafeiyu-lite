@@ -1,4 +1,4 @@
-"""大肥鱼俄勒冈生活时间轴、动态心境、性格微调融合与主动分享单元测试。"""
+"""大肥鱼驻地生活时间轴、动态心境、性格微调融合、主动分享及动态主人/机房配置单元测试。"""
 
 from __future__ import annotations
 
@@ -37,12 +37,22 @@ class LifeEngineTests(unittest.TestCase):
             # 控制台互动：投喂大白饭 & 夸夸摸头
             eng._state["vitals"]["satiety"] = 28.0
             eng._state["vitals"]["mood"] = 60.0
-            r_rice = eng.apply_interaction("feed_rice", now_utc=t_afternoon)
+            r_rice = eng.apply_interaction(
+                "feed_rice",
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
+                now_utc=t_afternoon,
+            )
             self.assertTrue(r_rice["ok"])
             self.assertGreater(r_rice["life"]["vitals"]["satiety"], 55)
             self.assertGreater(r_rice["life"]["vitals"]["mood"], 65)
 
-            r_praise = eng.apply_interaction("praise", now_utc=t_afternoon)
+            r_praise = eng.apply_interaction(
+                "praise",
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
+                now_utc=t_afternoon,
+            )
             self.assertTrue(r_praise["ok"])
             self.assertGreaterEqual(r_praise["life"]["vitals"]["mood"], 79)
 
@@ -67,12 +77,22 @@ class LifeEngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eng = DafeiyuLifeEngine(Path(tmp) / "life.json")
             t_now = dt.datetime(2026, 12, 26, 22, 30, tzinfo=dt.timezone.utc)  # 14:30 PST
-            snap = eng.tick(bot_weather="晴朗 11℃", now_utc=t_now)
+            snap = eng.tick(
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
+                bot_weather="晴朗 11℃",
+                now_utc=t_now,
+            )
             cur_story = snap["current_slot"]["story"]
             self.assertTrue(bool(cur_story))
 
             # off 模式：完全不注入
-            note_off = eng.build_prompt_note(life_influence="off", now_utc=t_now)
+            note_off = eng.build_prompt_note(
+                life_influence="off",
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
+                now_utc=t_now,
+            )
             self.assertEqual(note_off, "")
 
             # gentle + 显式性格微调：明确给出融合准则与任务优先护栏
@@ -80,6 +100,8 @@ class LifeEngineTests(unittest.TestCase):
                 life_influence="gentle",
                 tuning={"clinginess": 4, "teasing": 2, "warmth": 4},
                 user_text="今天过得怎么样",
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
                 now_utc=t_now,
             )
             self.assertIn("俄勒冈", note_gentle)
@@ -92,9 +114,15 @@ class LifeEngineTests(unittest.TestCase):
                 user_text="谢谢大肥鱼，你真可爱",
                 assistant_reply=f"嘿嘿，{cur_story}",
                 is_owner=True,
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
                 now_utc=t_now,
             )
-            snap_after = eng.get_snapshot(now_utc=t_now)
+            snap_after = eng.get_snapshot(
+                bot_tz="America/Los_Angeles",
+                bot_location="美国俄勒冈州 The Dalles",
+                now_utc=t_now,
+            )
             cur_item = next(it for it in snap_after["timeline"] if it["slot_id"] == snap["current_slot"]["slot_id"])
             self.assertTrue(cur_item["shared"])
 
@@ -122,7 +150,12 @@ class LifeEngineTests(unittest.TestCase):
                 self.assertIsNone(hub.life.check_proactive_candidate(now_utc=t_quiet))
 
                 # 北京时间 00:00（16:00 UTC）= 俄勒冈 08:00 (morning_wake) 且静默足够 -> 放行
-                cand = hub.life.check_proactive_candidate(latest_owner_turn_ts=0.0, now_utc=t_ok)
+                cand = hub.life.check_proactive_candidate(
+                    bot_tz="America/Los_Angeles",
+                    bot_location="美国俄勒冈州 The Dalles",
+                    latest_owner_turn_ts=0.0,
+                    now_utc=t_ok,
+                )
                 self.assertIsNotNone(cand)
                 assert cand is not None
                 self.assertEqual(cand["slot_id"], "morning_wake")
@@ -168,6 +201,67 @@ class LifeEngineTests(unittest.TestCase):
                     self.assertEqual(d5["snapshot"]["profile"]["tuning"]["life_influence"], "vivid")
                     self.assertIn("动态心境", d5["snapshot"]["prompt_preview_private"])
                     self.assertIn("性格增量微调", d5["snapshot"]["prompt_preview_private"])
+
+        asyncio.run(_run())
+
+    def test_dynamic_owner_name_and_bot_location_switching(self) -> None:
+        """验证主人昵称与机房驻地均不写死，支持任意切换且生活时间轴/天气坐标/提示词立即联动。"""
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(
+                    runtime_dir=rt,
+                    db_path=rt / "dyn.sqlite3",
+                    settings_path=rt / "settings.json",
+                )
+                hub = RuntimeHub(cfg, load_persisted=False)
+
+                # 1) 全新部署默认不含任何写死的个人姓名或特定机房
+                self.assertEqual(hub.get_owner_display_name(), "主人")
+                self.assertEqual(hub.get_owner_private_label(), "主人")
+                self.assertNotIn("俄勒冈", hub.cognition.get_bot_location_label())
+                self.assertNotIn("佐言", hub.get_status_snapshot()["owner_name"])
+
+                # 2) 动态切换为任意主人名 + 日本东京机房，验证生活时间轴/坐标/状态接口实时切换
+                await hub.update_cognition_profile(
+                    {
+                        "owner": {"nickname": "阿明"},
+                        "bot": {"location_label": "日本东京", "timezone": "Asia/Tokyo"},
+                    },
+                    sync_weather=False,
+                )
+                self.assertEqual(hub.get_owner_display_name(), "阿明")
+                self.assertEqual(hub.get_owner_private_label(), "阿明（主人）")
+                self.assertEqual(hub.get_status_snapshot()["owner_name"], "阿明")
+
+                bot_coords = hub.cognition.get_bot_coords_for_weather()
+                self.assertIsNotNone(bot_coords)
+                assert bot_coords is not None
+                self.assertAlmostEqual(bot_coords[0], 35.6762, places=2)
+
+                t_utc = dt.datetime(2026, 12, 26, 5, 0, tzinfo=dt.timezone.utc)  # 东京 14:00
+                snap_tokyo = hub.get_life_snapshot(now_utc=t_utc)
+                self.assertEqual(snap_tokyo["bot_location"], "日本东京")
+                self.assertEqual(snap_tokyo["bot_clock_hm"], "14:00")
+                all_text_tokyo = " ".join(
+                    f"{it['activity']} {it['story']}" for it in snap_tokyo["timeline"]
+                ) + " " + snap_tokyo["dream_note"]
+                self.assertNotIn("俄勒冈", all_text_tokyo)
+                self.assertIn("日本东京", all_text_tokyo)
+
+                # 3) 当天再次切换驻地到新加坡，时间轴立即重排且不残留东京文案
+                await hub.update_cognition_profile(
+                    {"bot": {"location_label": "新加坡", "timezone": "Asia/Singapore"}},
+                    sync_weather=False,
+                )
+                snap_sg = hub.get_life_snapshot(now_utc=t_utc)
+                self.assertEqual(snap_sg["bot_location"], "新加坡")
+                self.assertEqual(snap_sg["bot_clock_hm"], "13:00")
+                all_text_sg = " ".join(
+                    f"{it['activity']} {it['story']}" for it in snap_sg["timeline"]
+                ) + " " + snap_sg["dream_note"]
+                self.assertNotIn("日本东京", all_text_sg)
+                self.assertIn("新加坡", all_text_sg)
 
         asyncio.run(_run())
 

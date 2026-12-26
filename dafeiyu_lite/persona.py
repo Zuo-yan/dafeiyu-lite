@@ -63,12 +63,15 @@ def build_turn_prompt(
     integration_actions_guide: str = "",
     integration_result_note: str = "",
     cognition_note: str = "",
+    owner_name: str = "",
 ) -> PromptBundle:
     """将人设、隔离边界、记忆、短期上下文、引用和图片状态组装为高可读 Prompt。"""
     sections: list[str] = [persona_text]
 
     # 1. 当前会话与身份边界
-    role_desc = "已确认的唯一主人（佐言）" if is_owner else "普通群友/熟人"
+    clean_owner = (owner_name or "").strip()
+    owner_tag = f"（{clean_owner}）" if (clean_owner and clean_owner != "主人") else ""
+    role_desc = f"已确认的唯一主人{owner_tag}" if is_owner else "普通群友/熟人"
     if scope_type == "private":
         if allow_memory_write:
             scope_line = (
@@ -261,7 +264,7 @@ def build_turn_prompt(
 
     mem_rule = (
         "主动学习、三级记忆分级与纠错规则（Mythos / Opus / Sonnet）："
-        "(1) 值得记住的信息请主动填 action=\"add\"、target_id=null、content=简短自足陈述，并标注 tier（\"mythos\"|\"opus\"|\"sonnet\"）、importance（1~10）与 subject（相关人称如佐言/群友昵称）：\n"
+        "(1) 值得记住的信息请主动填 action=\"add\"、target_id=null、content=简短自足陈述，并标注 tier（\"mythos\"|\"opus\"|\"sonnet\"）、importance（1~10）与 subject（相关人称如主人昵称/群友昵称）：\n"
         "   - mythos（9~10分，极度克制，单作用域上限12条）：仅限主人或核心成员的生日/纪念日（带具体阳历或农历月日）、固定作息、核心身份称呼、雷区/过敏与重大长期约定（未满12条时自动生效；普通喜欢/夸奖勿标 mythos）；\n"
         "   - opus（4~7分，默认层）：主力设备配置、长期项目、常玩游戏、固定消费偏好、稳定群梗与长期习惯，或对方明确说「帮我记住」；\n"
         "   - sonnet（1~3分，真人感小细节）：鲜活有趣的生活小事、刚听的歌/买的小物件/吐槽的细节或近期小计划，适度捕捉让聊天像老朋友一样有温度；\n"

@@ -694,6 +694,7 @@ async function refreshAll({ silent = false } = {}) {
     renderMetrics(s.recent_metrics || []);
     const oldScope = state.selectedScope;
     renderScopes(s.scopes || []);
+    renderSandboxSelectors(s);
     if (state.activeTab === 'memories' && oldScope !== state.selectedScope) loadScopeData();
     renderModelsSummary();
 
@@ -1394,7 +1395,7 @@ const MEMORY_SOURCE_META = {
 };
 
 function renderScopes(scopes) {
-  const list = scopes.length ? scopes : [{ scope_key: 'group:guowang_fuxian', memories: 0, learned_memories: 0, turns: 0 }];
+  const list = scopes.length ? scopes : [{ scope_key: 'group:default', memories: 0, learned_memories: 0, turns: 0 }];
   if (!state.selectedScope || !list.some((s) => s.scope_key === state.selectedScope)) {
     state.selectedScope = list[0].scope_key;
   }
@@ -1410,6 +1411,33 @@ function renderScopes(scopes) {
       </button>
     `;
   }).join('');
+}
+
+function renderSandboxSelectors(status) {
+  const ownerName = String(status?.owner_name || '').trim();
+  const ownerOpt = $('sb-owner-opt');
+  if (ownerOpt) {
+    ownerOpt.textContent = (ownerName && ownerName !== '主人') ? `身份：主人（${ownerName}）` : '身份：主人';
+  }
+  const sel = $('sb-scope');
+  if (!sel) return;
+  const prevVal = sel.value || 'sandbox:group';
+  const groupName = String(status?.group_name || '').trim() || '真实群聊';
+  const realGroups = (status?.scopes || []).filter((it) => String(it?.scope_key || '').startsWith('group:'));
+  const opts = [
+    { value: 'sandbox:group', label: '独立试聊群（不污染主群记忆）' },
+  ];
+  for (const g of realGroups) {
+    const sk = String(g.scope_key);
+    const shortId = sk.slice(-8);
+    const label = realGroups.length === 1
+      ? `${groupName}（使用真实群上下文）`
+      : `群聊 · ${shortId}（真实上下文）`;
+    opts.push({ value: sk, label });
+  }
+  opts.push({ value: 'private:sandbox', label: '独立私聊试聊' });
+  sel.innerHTML = opts.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+  if (opts.some((o) => o.value === prevVal)) sel.value = prevVal;
 }
 
 async function loadScopeData() {
@@ -1720,7 +1748,7 @@ function startInlineMemoryEdit(mid) {
           <option value="sonnet" ${oldTier === 'sonnet' ? 'selected' : ''}>Sonnet 细节（1~3）</option>
         </select>
         <input class="input tabular" id="mem-edit-imp-${mid}" type="number" min="1" max="10" value="${esc(oldImp)}" title="重要度评分 1~10" aria-label="重要度评分" />
-        <input class="input" id="mem-edit-subject-${mid}" type="text" placeholder="主语（如：佐言 / 群友名 / 全体）" value="${esc(oldSubject)}" />
+        <input class="input" id="mem-edit-subject-${mid}" type="text" placeholder="主语（如：主人 / 群友名 / 全体）" value="${esc(oldSubject)}" />
       </div>
       <input class="input" id="mem-edit-tags-${mid}" type="text" placeholder="可选触发词（选填，逗号分隔，提高特定关键词召回率）" value="${esc(oldTags)}" />
       <div class="row" style="justify-content:flex-end;">
@@ -2167,7 +2195,7 @@ function applyGuardrailFields(g) {
   if ($('gr-consolidate-min-chars')) $('gr-consolidate-min-chars').value = g.consolidate_min_chars ?? 8000;
   if ($('gr-consolidation-model')) $('gr-consolidation-model').value = g.consolidation_model || '';
   $('gr-bot-loc').value = g.bot_location_label || '';
-  setTimezoneField('gr-bot-tz', g.bot_timezone || 'America/Los_Angeles');
+  setTimezoneField('gr-bot-tz', g.bot_timezone || 'Asia/Shanghai');
   $('gr-user-loc').value = g.user_location_label || '';
   setTimezoneField('gr-user-tz', g.user_timezone || 'Asia/Shanghai');
   if ($('gr-proactive-festival-enabled')) $('gr-proactive-festival-enabled').checked = g.proactive_festival_enabled !== false;
@@ -4759,9 +4787,10 @@ function renderLifePanel(life) {
   const cur = life.current_slot || {};
   const pro = life.proactive || {};
 
+  const placeName = life.bot_location || '驻地';
   if ($('life-enabled')) $('life-enabled').checked = life.enabled !== false;
   if ($('life-clock-badge')) {
-    $('life-clock-badge').textContent = `${life.bot_location || '俄勒冈'} ${life.bot_clock_hm || '--:--'}`;
+    $('life-clock-badge').textContent = `${placeName} ${life.bot_clock_hm || '--:--'}`;
   }
   if ($('life-mood-badge')) {
     $('life-mood-badge').textContent = life.mood_label || '惬意在线';
@@ -4769,13 +4798,16 @@ function renderLifePanel(life) {
   }
   if ($('life-meta-desc')) {
     const srcTag = life.day_llm_enriched ? '今日趣事已由大肥鱼亲笔润色' : '今日日程运行中（可点右上角让 AI 写今日趣事）';
-    $('life-meta-desc').textContent = `固定按 ${life.bot_location || '俄勒冈'} 当地时间推进 · ${srcTag}`;
+    $('life-meta-desc').textContent = `按 ${placeName} 当地时间推进 · ${srcTag}`;
+  }
+  if ($('life-tl-heading')) {
+    $('life-tl-heading').textContent = `今日 ${placeName} 生活时间轴`;
   }
   if ($('life-now-slot')) {
     $('life-now-slot').textContent = `${cur.time_range || '--:--'} · ${cur.title || '此刻日常'}`;
   }
   if ($('life-now-weather')) {
-    $('life-now-weather').textContent = life.bot_weather ? `当地天气：${life.bot_weather}` : '俄勒冈当地时钟同步中';
+    $('life-now-weather').textContent = life.bot_weather ? `当地天气：${life.bot_weather}` : `${placeName}当地时钟同步中`;
   }
   if ($('life-now-activity')) $('life-now-activity').textContent = cur.activity || '';
   if ($('life-now-story')) {
@@ -4870,7 +4902,7 @@ async function rerollLifeSchedule(useLlm) {
   const orig = btn ? btn.textContent : '';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = useLlm ? '大肥鱼正在构思俄勒冈趣事…' : '刷新中…';
+    btn.textContent = useLlm ? '大肥鱼正在构思今日趣事…' : '刷新中…';
   }
   try {
     const res = await api('/api/life/reroll', {
@@ -4880,7 +4912,7 @@ async function rerollLifeSchedule(useLlm) {
     });
     if (res.cognition) renderCognition(res.cognition);
     else if (res.life) renderLifePanel(res.life);
-    showToast(useLlm && res.enriched ? '大肥鱼已写好今天的俄勒冈专属趣事啦！' : '已换一份新的今日俄勒冈生活时间轴', 'ok');
+    showToast(useLlm && res.enriched ? '大肥鱼已写好今天的专属生活趣事啦！' : '已换一份新的今日生活时间轴', 'ok');
     petReact('life_reroll', { targetEl: btn });
   } catch (e) {
     showToast(`刷新日程失败：${e.message}`, 'err');
@@ -4972,11 +5004,12 @@ function renderCognition(snap) {
       || (bot.bot_weather_enabled ? '等待刷新大肥鱼所在地天气…' : '已关闭大肥鱼所在地天气感知');
   }
 
+  if ($('cog-owner-nickname')) $('cog-owner-nickname').value = owner.nickname || '';
   if ($('cog-detail-address')) $('cog-detail-address').value = owner.detail_address || '';
   if ($('cog-user-tz')) $('cog-user-tz').value = owner.timezone || 'Asia/Shanghai';
   if ($('cog-group-vis')) $('cog-group-vis').value = owner.group_location_visibility || 'city';
   if ($('cog-bot-loc')) $('cog-bot-loc').value = bot.location_label || '';
-  if ($('cog-bot-tz')) $('cog-bot-tz').value = bot.timezone || 'America/Los_Angeles';
+  if ($('cog-bot-tz')) $('cog-bot-tz').value = bot.timezone || 'Asia/Shanghai';
   if ($('cog-bot-weather-enabled')) $('cog-bot-weather-enabled').checked = bot.bot_weather_enabled !== false;
 
   const cascader = $('cog-region-cascader');
@@ -5058,6 +5091,7 @@ async function saveCognitionProfile() {
     const payload = {
       sync_weather: !!$('cog-sync-weather')?.checked,
       owner: {
+        nickname: $('cog-owner-nickname')?.value.trim() || '',
         region_value: $('cog-region-value')?.value.trim() || '',
         detail_address: $('cog-detail-address')?.value.trim() || '',
         timezone: $('cog-user-tz')?.value.trim() || 'Asia/Shanghai',
@@ -5065,7 +5099,7 @@ async function saveCognitionProfile() {
       },
       bot: {
         location_label: $('cog-bot-loc')?.value.trim() || '',
-        timezone: $('cog-bot-tz')?.value.trim() || 'America/Los_Angeles',
+        timezone: $('cog-bot-tz')?.value.trim() || 'Asia/Shanghai',
         bot_weather_enabled: !!$('cog-bot-weather-enabled')?.checked,
       },
       maps: {

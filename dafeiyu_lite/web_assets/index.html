@@ -732,16 +732,16 @@
           </div>
         </div>
 
-        <!-- 中部：大肥鱼的此刻生活（固定俄勒冈当地时间 · 今日趣事时间轴 · 动态心境 · 互动投喂） -->
+        <!-- 中部：大肥鱼的此刻生活（随驻地当地时间 · 今日趣事时间轴 · 动态心境 · 互动投喂） -->
         <div class="card life-card" id="cog-life-card">
           <div class="card-header">
             <div>
               <h2 class="card-title">
                 <span>大肥鱼的此刻生活</span>
-                <span id="life-clock-badge" class="badge gemini tabular">俄勒冈 --:--</span>
+                <span id="life-clock-badge" class="badge gemini tabular">驻地 --:--</span>
                 <span id="life-mood-badge" class="badge ok">惬意在线</span>
               </h2>
-              <div id="life-meta-desc" class="card-desc">固定按大肥鱼所在俄勒冈当地时间演化日常、趣事与温和心情，并按你的性格微调自然融入聊天。</div>
+              <div id="life-meta-desc" class="card-desc">按大肥鱼所在驻地当地时间演化日常、趣事与温和心情，并按你的性格微调自然融入聊天。</div>
             </div>
             <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
               <label class="mem-pin-check" title="关闭后仅暂停生活与心情注入，不影响基础人设">
@@ -759,9 +759,9 @@
               <div class="life-now-box">
                 <div class="row-between" style="gap:8px; flex-wrap:wrap;">
                   <span id="life-now-slot" class="badge gemini">此刻正在</span>
-                  <span id="life-now-weather" class="life-weather-tag">俄勒冈实时天气同步中</span>
+                  <span id="life-now-weather" class="life-weather-tag">驻地实时天气同步中</span>
                 </div>
-                <div id="life-now-activity" class="life-now-activity">正在读取大肥鱼此刻在俄勒冈的日常…</div>
+                <div id="life-now-activity" class="life-now-activity">正在读取大肥鱼此刻的日常…</div>
                 <div id="life-now-story" class="life-now-story"></div>
               </div>
 
@@ -799,13 +799,13 @@
 
               <details class="advanced-fold">
                 <summary class="advanced-fold-summary">
-                  <span>主动私聊分享俄勒冈趣事</span>
+                  <span>主动私聊分享生活趣事</span>
                   <span id="life-proactive-badge" class="badge">默认关闭</span>
                 </summary>
                 <div class="advanced-fold-body cognition-form-stack">
                   <label class="mem-pin-check">
                     <input id="life-proactive-enabled" type="checkbox" />
-                    <span>允许大肥鱼在俄勒冈日常节点主动发 1 句 QQ 私聊分享趣事</span>
+                    <span>允许大肥鱼在当地日常节点主动发 1 句 QQ 私聊分享趣事</span>
                   </label>
                   <div class="spacetime-form-grid">
                     <div>
@@ -842,10 +842,10 @@
               </details>
             </div>
 
-            <!-- 右侧：俄勒冈今日生活时间轴 -->
+            <!-- 右侧：驻地今日生活时间轴 -->
             <div class="life-timeline-col">
               <div class="row-between" style="gap:8px; margin-bottom:10px;">
-                <strong class="life-tl-heading">今日俄勒冈生活时间轴</strong>
+                <strong id="life-tl-heading" class="life-tl-heading">今日生活时间轴</strong>
                 <span id="life-day-tag" class="badge tabular">--</span>
               </div>
               <ol id="life-timeline-list" class="life-timeline-list">
@@ -868,6 +868,11 @@
             </div>
 
             <div class="cognition-form-stack">
+              <div>
+                <label class="field-label" for="cog-owner-nickname">主人显示名（用于聊天记录、记忆主语与试聊沙箱）</label>
+                <input id="cog-owner-nickname" class="input" type="text" maxlength="40" placeholder="留空默认显示「主人」，填入昵称后按你的称呼动态展示" />
+              </div>
+
               <div>
                 <label class="field-label">常驻地区</label>
                 <div id="cog-region-cascader" class="world-cascader" data-wc-url="/api/cognition/regions" data-wc-value="" data-wc-exclude-sync="true">
@@ -917,12 +922,12 @@
 
               <div class="cognition-form-stack">
                 <div>
-                  <label class="field-label" for="cog-bot-loc">大肥鱼所在位置</label>
-                  <input id="cog-bot-loc" class="input" type="text" maxlength="80" placeholder="美国俄勒冈州 The Dalles" />
+                  <label class="field-label" for="cog-bot-loc">大肥鱼所在位置（机房 / 驻地城市，改后生活轴自动切换）</label>
+                  <input id="cog-bot-loc" class="input" type="text" maxlength="80" placeholder="例如：日本东京 / 新加坡 / 美国俄勒冈州 / 上海" />
                 </div>
                 <div>
                   <label class="field-label" for="cog-bot-tz">大肥鱼所在时区</label>
-                  <input id="cog-bot-tz" class="input tabular" type="text" placeholder="America/Los_Angeles" />
+                  <input id="cog-bot-tz" class="input tabular" type="text" placeholder="例如：Asia/Shanghai 或 America/Los_Angeles" />
                 </div>
               </div>
               <label class="mem-pin-check">
@@ -1052,7 +1057,7 @@
                 <label class="field-label" for="cog-tune-life-influence">生活与动态心情对聊天的影响（与上方性格微调融合）</label>
                 <select id="cog-tune-life-influence" class="select">
                   <option value="gentle" selected>轻度自然融合（性格微调管底色，心情自然流露，正事优先 · 推荐）</option>
-                  <option value="vivid">生动入戏（更鲜明表达此刻心情并主动分享俄勒冈趣事）</option>
+                  <option value="vivid">生动入戏（更鲜明表达此刻心情并主动分享当地生活趣事）</option>
                   <option value="off">仅面板展示（不把生活与心情写入聊天提示词）</option>
                 </select>
               </div>
@@ -1392,12 +1397,12 @@
             <div class="spacetime-form-grid">
               <div>
                 <label class="field-label" for="gr-bot-loc">机器人所在地点</label>
-                <input id="gr-bot-loc" class="input" type="text" maxlength="80" placeholder="例如：美国俄勒冈州 The Dalles（Google Cloud us-west1 机房）" />
+                <input id="gr-bot-loc" class="input" type="text" maxlength="80" placeholder="例如：日本东京 / 新加坡 / 美国俄勒冈州 / 上海" />
               </div>
               <div>
                 <label class="field-label" for="gr-bot-tz-preset">机器人 IANA 时区</label>
                 <select id="gr-bot-tz-preset" class="select"></select>
-                <input id="gr-bot-tz" hidden class="input tabular custom-timezone" aria-label="机器人自定义 IANA 时区" type="text" placeholder="例如：America/Los_Angeles" />
+                <input id="gr-bot-tz" hidden class="input tabular custom-timezone" aria-label="机器人自定义 IANA 时区" type="text" placeholder="例如：Asia/Shanghai 或 America/Los_Angeles" />
               </div>
               <div>
                 <label class="field-label" for="gr-user-loc">群友 / 主人所在地点</label>
@@ -1481,11 +1486,10 @@
           <div class="row" style="margin-bottom:12px;">
             <select aria-label="试聊作用域" id="sb-scope" class="select" style="max-width:250px;">
               <option value="sandbox:group">独立试聊群（不污染主群记忆）</option>
-              <option value="group:guowang_fuxian">过往浮现群（使用真实群上下文）</option>
               <option value="private:sandbox">独立私聊试聊</option>
             </select>
             <select aria-label="发送身份" id="sb-owner" class="select" style="max-width:155px;">
-              <option value="true">身份：主人佐言</option>
+              <option id="sb-owner-opt" value="true">身份：主人</option>
               <option value="false">身份：普通群友</option>
             </select>
             <label class="row" style="gap:6px; cursor:pointer; font-size:13px; color:var(--text-soft);">

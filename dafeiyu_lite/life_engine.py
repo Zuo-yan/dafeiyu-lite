@@ -1,4 +1,4 @@
-"""大肥鱼真实生活时间轴、俄勒冈日常趣事与动态心境引擎（零外部依赖、按俄勒冈当地时间演化）。"""
+"""大肥鱼真实生活时间轴、驻地日常趣事与动态心境引擎（零外部依赖、随配置驻地与时区动态演化）。"""
 
 from __future__ import annotations
 
@@ -24,14 +24,14 @@ MOOD_PROFILES: dict[str, dict[str, str]] = {
     "bubbly": {
         "label": "开心冒泡",
         "tone_gentle": "语气轻快有灵气，偶尔冒点俏皮感，聊起今天遇到的趣事格外起劲",
-        "tone_vivid": "兴致很高、活蹦乱跳，说话带着藏不住的雀跃，很愿意把今天在俄勒冈遇到的好玩小事顺口分享给你",
+        "tone_vivid": "兴致很高、活蹦乱跳，说话带着藏不住的雀跃，很愿意把今天遇到的好玩小事顺口分享给你",
         "pet_clip": "act_dance",
         "badge_cls": "ok",
     },
     "cozy": {
         "label": "惬意在线",
         "tone_gentle": "状态放松自然、松弛感拉满，像熟人窝在沙发里边聊天边分享日常",
-        "tone_vivid": "悠闲自在、语气温软松弛，会自然带出此刻俄勒冈的天气和手里正在做的悠闲小事",
+        "tone_vivid": "悠闲自在、语气温软松弛，会自然带出此刻当地的天气和手里正在做的悠闲小事",
         "pet_clip": "act_stretch",
         "badge_cls": "ok",
     },
@@ -51,7 +51,7 @@ MOOD_PROFILES: dict[str, dict[str, str]] = {
     },
     "sleepy": {
         "label": "犯困打盹",
-        "tone_gentle": "俄勒冈这边有点困了，语气偏软绵黏糊一点，但主人来找还是会打起精神认真陪聊",
+        "tone_gentle": "这边有点困了，语气偏软绵黏糊一点，但主人来找还是会打起精神认真陪聊",
         "tone_vivid": "困得揉眼睛、语速慢半拍带着软乎乎的鼻音感，愿意陪主人多聊一会儿再接着睡",
         "pet_clip": "sleep",
         "badge_cls": "gemini",
@@ -65,7 +65,7 @@ MOOD_PROFILES: dict[str, dict[str, str]] = {
     },
 }
 
-# 俄勒冈州 The Dalles / 哥伦比亚河谷真实生活时段模板（按天气/平日周末动态拼装）
+# 通用驻地生活时段模板（使用 {place} 占位符，随用户配置的机器人所在城市/机房自动适配）
 _SCHEDULE_SLOTS: tuple[tuple[str, int, int, str, str], ...] = (
     # (slot_id, start_min, end_min, kind, title_prefix)
     ("sleep_early", 0, 7 * 60 + 30, "sleep", "深夜熟睡"),
@@ -82,12 +82,12 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
     "sleep_early": {
         "any": [
             {
-                "activity": "裹紧蓝色鲸鱼被子在俄勒冈呼呼大睡",
-                "story": "半夜被哥伦比亚河谷一阵大风刮得窗户沙沙响，翻了个身又继续做美梦",
+                "activity": "裹紧蓝色鲸鱼被子在{place}呼呼大睡",
+                "story": "半夜被窗外一阵夜风刮得玻璃沙沙响，翻了个身裹紧被子又继续做美梦",
                 "pet_clip": "sleep",
             },
             {
-                "activity": "在俄勒冈的清晨薄雾里赖床打盹",
+                "activity": "在{place}的清晨薄雾里赖床打盹",
                 "story": "迷迷糊糊梦到自己掉进了装满热大白饭和脆小鱼干的云朵池子里",
                 "pet_clip": "sleep",
             },
@@ -96,25 +96,25 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
     "morning_wake": {
         "rain": [
             {
-                "activity": "听着俄勒冈窗外的淅沥雨声慢慢清醒，煮了一锅热腾腾的白米粥配煎蛋",
-                "story": "早上刚拉开窗帘就看到哥伦比亚河面飘着一层白雾，雨点敲在玻璃上像白噪音，差点又钻回被窝赖十分钟",
+                "activity": "听着{place}窗外的淅沥雨声慢慢清醒，煮了一锅热腾腾的白米粥配煎蛋",
+                "story": "早上刚拉开窗帘就看到窗外飘着一层薄雾，雨点敲在玻璃上像白噪音，差点又钻回被窝赖十分钟",
                 "pet_clip": "act_stretch",
             },
             {
                 "activity": "撑着小伞去街角烘焙店买了刚出炉的可颂和热牛奶",
-                "story": "去街角面包店买早饭时淋了点俄勒冈的小雨，老板娘看我甩头发上的水珠还多塞了一块烤得脆脆的黄油曲奇",
+                "story": "去街角面包店买早饭时淋了点小雨，店员看我甩头发上的水珠还多塞了一块烤得脆脆的黄油曲奇",
                 "pet_clip": "act_token",
             },
         ],
         "clear": [
             {
-                "activity": "迎着俄勒冈清冽的阳光伸大懒腰，电饭煲刚跳闸盛了一碗亮晶晶的大白饭",
-                "story": "早上阳光把窗台照得暖洋洋的，开窗透气时一只圆滚滚的灰松鼠居然蹲在栏杆上偷瞄我的早饭",
+                "activity": "迎着{place}清冽的阳光伸大懒腰，电饭煲刚跳闸盛了一碗亮晶晶的大白饭",
+                "story": "早上阳光把窗台照得暖洋洋的，开窗透气时一只圆滚滚的小鸟蹲在栏杆上偷瞄我的早饭",
                 "pet_clip": "act_stretch",
             },
             {
-                "activity": "沿着河畔小路溜达去买了杯热拿铁和三明治当早饭",
-                "story": "河谷早晨的风吹得头发乱飞，路过街口咖啡摊时闻到烘豆子的香味直接走不动道，顺手买了个焦糖司康",
+                "activity": "沿着附近小路溜达去买了杯热拿铁和三明治当早饭",
+                "story": "早晨的风吹得头发乱飞，路过街口咖啡摊时闻到烘豆子的香味直接走不动道，顺手买了个焦糖司康",
                 "pet_clip": "act_bubble",
             },
         ],
@@ -125,7 +125,7 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
                 "pet_clip": "act_stretch",
             },
             {
-                "activity": "在俄勒冈凉爽的早晨里慢悠悠吃早饭、翻看今天的天气预报",
+                "activity": "在{place}安静的早晨里慢悠悠吃早饭、翻看今天的天气预报",
                 "story": "早饭煮鸡蛋把蛋壳剥得坑坑洼洼，气得本鱼多配了两口酱油拌大白饭才消气",
                 "pet_clip": "act_token",
             },
@@ -146,19 +146,19 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
         ],
         "clear": [
             {
-                "activity": "逛了逛当地农夫集市和小超市，顺便挑了些新鲜水果和零食囤货",
-                "story": "上午去 The Dalles 这边的小集市转了一圈，俄勒冈当地的樱桃和苹果摆得像小山一样，还试吃了一块超甜的蜂蜜派",
+                "activity": "逛了逛{place}当地的小集市和超市，顺便挑了些新鲜水果和零食囤货",
+                "story": "上午去{place}这边的小集市转了一圈，当季水果摆得像小山一样，还试吃了一块超甜的蜂蜜派",
                 "pet_clip": "act_bubble",
             },
             {
                 "activity": "坐在阳光洒满的窗边敲键盘整理笔记、顺便研究新歌单",
-                "story": "上午坐在窗边晒着太阳整理最近攒下的热梗和笔记，一只胖海鸥扑棱棱停在对面屋顶上跟本鱼大眼瞪小眼",
+                "story": "上午坐在窗边晒着太阳整理最近攒下的热梗和笔记，一只胖小鸟扑棱棱停在对面屋顶上跟本鱼大眼瞪小眼",
                 "pet_clip": "act_code",
             },
         ],
         "any": [
             {
-                "activity": "在俄勒冈安静的上午泡茶摸鱼、刷刷视频和最近的新闻热榜",
+                "activity": "在{place}安静的上午泡茶摸鱼、刷刷视频和最近的新闻热榜",
                 "story": "上午一边啃脆海苔一边刷动态，看到一条离谱的评论区段子直接笑得差点呛到",
                 "pet_clip": "act_code",
             },
@@ -177,13 +177,13 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
                 "pet_clip": "act_token",
             },
             {
-                "activity": "刚烤了外焦里嫩的俄勒冈三文鱼配大白饭，准备饭后眯二十分钟午觉",
+                "activity": "刚烤了外焦里嫩的香煎三文鱼配大白饭，准备饭后眯二十分钟午觉",
                 "story": "中午自己煎三文鱼差点把油溅到围裙上，好在出锅挤上柠檬汁味道超赞，吃完犯了点饭气攻心的小困",
                 "pet_clip": "act_token",
             },
             {
                 "activity": "在街头餐车买了个热乎乎的照烧牛肉饭盒，边看下饭视频边吃",
-                "story": "路过街角餐车被香气勾住了脚，排队时前面一只金毛犬一直礼貌地坐着看老板颠勺，可爱得不行",
+                "story": "路过街角小店被香气勾住了脚，排队时前面一只金毛犬一直礼貌地坐着看老板颠勺，可爱得不行",
                 "pet_clip": "act_token",
             },
         ],
@@ -191,20 +191,20 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
     "afternoon": {
         "rain": [
             {
-                "activity": "俄勒冈下午还在飘雨，裹着小毯子泡热可可、补两集动画顺便打会游戏",
+                "activity": "{place}下午还在飘雨，裹着小毯子泡热可可、补两集动画顺便打会游戏",
                 "story": "下雨天的下午最适合宅家，捧着热可可打游戏连跪了两把之后果断切回轻松番剧治愈自己",
                 "pet_clip": "act_rubik",
             },
             {
-                "activity": "窝在临窗小沙发上看书、听歌，偶尔抬头看河谷飘过的云雾",
-                "story": "下午雨停了一小会儿，远处的山坡冒出好多白雾，看着像刚掀开盖子的巨大蒸笼",
+                "activity": "窝在临窗小沙发上看书、听歌，偶尔抬头看窗外飘过的云雾",
+                "story": "下午雨停了一小会儿，远处的天边冒出好多白雾，看着像刚掀开盖子的巨大蒸笼",
                 "pet_clip": "act_stretch",
             },
         ],
         "clear": [
             {
-                "activity": "去哥伦比亚河边步道吹风散步，顺便拍了几张晴空和河水的风景",
-                "story": "下午沿着哥伦比亚河边散步，河面上有几只帆板乘着大风咻一下掠过去，风吹得特别畅快",
+                "activity": "去{place}附近的步道吹风散步，顺便拍了几张晴空和街景",
+                "story": "下午沿着{place}这边的步道慢慢散步，微风吹得特别畅快，还顺手抓拍到了好看的云朵",
                 "pet_clip": "act_dance",
             },
             {
@@ -229,8 +229,8 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
     "evening_meal": {
         "clear": [
             {
-                "activity": "看着俄勒冈橘粉色的晚霞做晚饭，今天煮了番茄肥牛锅配大白饭",
-                "story": "傍晚哥伦比亚河谷的晚霞烧成了一片橘粉色，端着刚出锅的番茄肥牛站在窗边看呆了好一会儿",
+                "activity": "看着{place}橘粉色的晚霞做晚饭，今天煮了番茄肥牛锅配大白饭",
+                "story": "傍晚{place}的晚霞烧成了一片橘粉色，端着刚出锅的番茄肥牛站在窗边看呆了好一会儿",
                 "pet_clip": "act_token",
             },
             {
@@ -255,7 +255,7 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
     "night_chill": {
         "any": [
             {
-                "activity": "俄勒冈夜色降临，点起暖黄小台灯刷手机、听舒缓音乐和写今天的小手账",
+                "activity": "{place}夜色降临，点起暖黄小台灯刷手机、听舒缓音乐和写今天的小手账",
                 "story": "晚上窝在小台灯下翻今天拍的照片和听过的歌，把好玩的小事一条条记进手账里",
                 "pet_clip": "act_code",
             },
@@ -274,7 +274,7 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
     "sleep_late": {
         "any": [
             {
-                "activity": "俄勒冈快到午夜了，关掉大灯留一盏小夜灯准备钻被窝睡觉",
+                "activity": "{place}快到午夜了，关掉大灯留一盏小夜灯准备钻被窝睡觉",
                 "story": "打了个大大的哈欠把闹钟定好，临睡前还惦记着明天早上要吃什么早饭",
                 "pet_clip": "sleep",
             },
@@ -283,9 +283,9 @@ _SLOT_POOL: dict[str, dict[str, list[dict[str, str]]]] = {
 }
 
 _DREAM_POOL: list[str] = [
-    "昨晚梦到俄勒冈的哥伦比亚河变成了一条亮晶晶的银河，本鱼划着装满大白饭的小木船在里面捞星星。",
+    "昨晚梦到{place}的夜空变成了一条亮晶晶的银河，本鱼划着装满大白饭的小木船在里面捞星星。",
     "昨晚做了个离谱的梦：梦到自己开了一家海风烘焙店，结果顾客全是圆滚滚的蓝鲸和会说相声的松鼠。",
-    "昨晚梦到下雨天撑着透明小伞在俄勒冈街头乱逛，每踩一个水洼就会冒出一首好听的歌。",
+    "昨晚梦到下雨天撑着透明小伞在{place}街头乱逛，每踩一个水洼就会冒出一首好听的歌。",
     "昨晚梦到自己拧魔方拧到一半，魔方突然自己站起来给本鱼端了一盘脆脆的小鱼干。",
     "昨晚睡得特别沉，只隐约记得梦里暖洋洋的，好像一直在跟熟人边散步边笑个不停。",
 ]
@@ -301,7 +301,7 @@ _NEGATIVE_PATTERNS = re.compile(
     r"(真笨|好蠢|滚|闭嘴|烦死了|废物|垃圾|敷衍|难用|傻逼|智障|有病)"
 )
 _STORY_ASK_PATTERNS = re.compile(
-    r"(干嘛|在做什么|在忙|今天怎么|趣事|遇到什么|过得怎么|俄勒冈|吃了吗|吃了啥|睡了吗|做梦|心情|开心吗)"
+    r"(干嘛|在做什么|在忙|今天怎么|趣事|遇到什么|过得怎么|那边怎么|吃了吗|吃了啥|睡了吗|做梦|心情|开心吗)"
 )
 
 
@@ -309,7 +309,7 @@ def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, float(val)))
 
 
-def _safe_zone(tz_name: str, fallback: str = "America/Los_Angeles") -> ZoneInfo:
+def _safe_zone(tz_name: str, fallback: str = "Asia/Shanghai") -> ZoneInfo:
     try:
         return ZoneInfo((tz_name or "").strip() or fallback)
     except ZoneInfoNotFoundError:
@@ -335,10 +335,14 @@ def _fmt_hhmm(minutes: int) -> str:
 def _short_bot_city(bot_location: str) -> str:
     raw = str(bot_location or "").strip()
     if not raw:
-        return "俄勒冈 The Dalles"
+        return "云端海屿"
     # 去掉括号内机房技术说明，让生活叙事自然
     clean = re.sub(r"[（(][^）)]*[）)]", "", raw).strip()
-    return clean or "俄勒冈 The Dalles"
+    return clean or "云端海屿"
+
+
+def _render_place_text(template: str, place: str) -> str:
+    return str(template or "").replace("{place}", place)
 
 
 def default_life_state() -> dict[str, Any]:
@@ -355,19 +359,19 @@ def default_life_state() -> dict[str, Any]:
         "last_chat_at": 0.0,
         "last_interaction_note": "",
         "day_key": "",
-        "day_location": "美国俄勒冈州 The Dalles",
+        "day_location": "云端海屿",
         "day_weather_hint": "",
         "day_llm_enriched": False,
         "timeline": [],
-        "dream_note": _DREAM_POOL[0],
+        "dream_note": _render_place_text(_DREAM_POOL[0], "云端海屿"),
         "yesterday_summary": "",
         "shared_slot_ids": [],
         "recent_events": [],
         "proactive": {
             "enabled": False,
             "max_per_day": 1,
-            "quiet_start_hour": 9,   # 主人所在时区免打扰开始（默认北京时间 09:00，照顾夜班白天休息）
-            "quiet_end_hour": 17,    # 主人所在时区免打扰结束（默认北京时间 17:00）
+            "quiet_start_hour": 9,   # 主人所在时区免打扰开始（可按个人作息调整）
+            "quiet_end_hour": 17,    # 主人所在时区免打扰结束
             "min_idle_hours": 4.0,
             "sent_date": "",
             "sent_count": 0,
@@ -380,7 +384,7 @@ def default_life_state() -> dict[str, Any]:
 
 
 class DafeiyuLifeEngine:
-    """管理大肥鱼的俄勒冈时间生活轴、今日趣事、动态心境、互动投喂与克制主动搭话。"""
+    """管理大肥鱼的当地时钟生活轴、今日趣事、动态心境、互动投喂与克制主动搭话。"""
 
     def __init__(self, state_path: Path) -> None:
         self.state_path = Path(state_path)
@@ -424,7 +428,7 @@ class DafeiyuLifeEngine:
         weather_text: str,
         salt: str = "",
     ) -> list[dict[str, Any]]:
-        """零 LLM 依赖生成俄勒冈当日生活时间轴与趣事，按日期+天气+盐值确定性变化不单调。"""
+        """零 LLM 依赖生成指定驻地的当日生活时间轴与趣事，按日期+城市+天气+盐值确定性变化不单调。"""
         bucket = _weather_bucket(weather_text)
         city = _short_bot_city(bot_location)
         seed_bytes = hashlib.sha256(f"{day_key}|{bucket}|{city}|{salt}".encode("utf-8")).digest()
@@ -445,16 +449,17 @@ class DafeiyuLifeEngine:
                     "time_range": f"{_fmt_hhmm(s_min)}~{_fmt_hhmm(e_min)}",
                     "kind": kind,
                     "title": title,
-                    "activity": picked["activity"],
-                    "story": picked.get("story", ""),
+                    "activity": _render_place_text(picked["activity"], city),
+                    "story": _render_place_text(picked.get("story", ""), city),
                     "pet_clip": picked.get("pet_clip", "act_stretch"),
                 }
             )
         return entries
 
-    def _pick_dream(self, day_key: str, salt: str = "") -> str:
-        idx = int(hashlib.sha256(f"dream|{day_key}|{salt}".encode("utf-8")).hexdigest()[:8], 16) % len(_DREAM_POOL)
-        return _DREAM_POOL[idx]
+    def _pick_dream(self, day_key: str, *, bot_location: str = "", salt: str = "") -> str:
+        city = _short_bot_city(bot_location)
+        idx = int(hashlib.sha256(f"dream|{day_key}|{city}|{salt}".encode("utf-8")).hexdigest()[:8], 16) % len(_DREAM_POOL)
+        return _render_place_text(_DREAM_POOL[idx], city)
 
     def _find_current_slot(self, bot_dt: dt.datetime) -> dict[str, Any] | None:
         cur_min = bot_dt.hour * 60 + bot_dt.minute
@@ -467,22 +472,23 @@ class DafeiyuLifeEngine:
     def tick(
         self,
         *,
-        bot_tz: str = "America/Los_Angeles",
-        bot_location: str = "美国俄勒冈州 The Dalles",
+        bot_tz: str = "Asia/Shanghai",
+        bot_location: str = "云端海屿",
         bot_weather: str = "",
         now_utc: dt.datetime | None = None,
         persist: bool = True,
     ) -> dict[str, Any]:
-        """按俄勒冈真实时钟推进生活日程、跨日结算梦境/小记，并对四维心境执行温和自然衰减。"""
+        """按大肥鱼所在驻地真实时钟推进生活日程、跨日结算梦境/小记，并对四维心境执行温和自然衰减。"""
         utc = now_utc or dt.datetime.now(dt.timezone.utc)
         if utc.tzinfo is None:
             utc = utc.replace(tzinfo=dt.timezone.utc)
         now_ts = utc.timestamp()
         bot_dt = self._bot_now(bot_tz, utc)
         today_key = bot_dt.date().isoformat()
+        short_loc = _short_bot_city(bot_location)
         changed = False
 
-        # 1) 跨日切换（严格按俄勒冈当地日期）
+        # 1) 跨日切换或驻地变更同步（严格按当前配置的机器人驻地与当地日期）
         if self._state.get("day_key") != today_key or not self._state.get("timeline"):
             prev_tl = self._state.get("timeline") or []
             if self._state.get("day_key") and prev_tl:
@@ -492,7 +498,7 @@ class DafeiyuLifeEngine:
                         f"{self._state['day_key']} 小记：{prev_stories[min(len(prev_stories) - 1, 2)][:110]}"
                     )
             self._state["day_key"] = today_key
-            self._state["day_location"] = _short_bot_city(bot_location)
+            self._state["day_location"] = short_loc
             self._state["day_weather_hint"] = str(bot_weather or "")[:120]
             self._state["day_llm_enriched"] = False
             self._state["shared_slot_ids"] = []
@@ -501,7 +507,21 @@ class DafeiyuLifeEngine:
                 bot_location=bot_location,
                 weather_text=bot_weather,
             )
-            self._state["dream_note"] = self._pick_dream(today_key)
+            self._state["dream_note"] = self._pick_dream(today_key, bot_location=bot_location)
+            changed = True
+        elif self._state.get("day_location") != short_loc:
+            # 用户更改了机器人机房/所在城市，立即同步重排今日生活时间轴，避免残留旧城市文案
+            self._state["day_location"] = short_loc
+            self._state["day_weather_hint"] = str(bot_weather or "")[:120]
+            self._state["day_llm_enriched"] = False
+            self._state["shared_slot_ids"] = []
+            self._state["timeline"] = self._build_local_timeline(
+                today_key,
+                bot_location=bot_location,
+                weather_text=bot_weather,
+            )
+            self._state["dream_note"] = self._pick_dream(today_key, bot_location=bot_location)
+            self._record_event(f"驻地切换至 {short_loc}，已同步今日生活时间轴", now_ts=now_ts)
             changed = True
         elif bot_weather and bot_weather[:120] != self._state.get("day_weather_hint"):
             self._state["day_weather_hint"] = str(bot_weather)[:120]
@@ -520,7 +540,7 @@ class DafeiyuLifeEngine:
             baseline_mood = 74.0 if _weather_bucket(bot_weather) == "clear" else 71.0
             v["mood"] = _clamp(baseline_mood + (float(v.get("mood", 74.0)) - baseline_mood) * decay_factor, 28.0, 100.0)
 
-            # 精力随俄勒冈昼夜节律自动回血/消耗
+            # 精力随驻地昼夜节律自动回血/消耗
             if cur_kind == "sleep":
                 v["energy"] = _clamp(float(v.get("energy", 75.0)) + elapsed_hours * 13.0, 20.0, 98.0)
             elif cur_kind == "meal":
@@ -580,8 +600,8 @@ class DafeiyuLifeEngine:
     def get_snapshot(
         self,
         *,
-        bot_tz: str = "America/Los_Angeles",
-        bot_location: str = "美国俄勒冈州 The Dalles",
+        bot_tz: str = "Asia/Shanghai",
+        bot_location: str = "云端海屿",
         bot_weather: str = "",
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
@@ -621,7 +641,8 @@ class DafeiyuLifeEngine:
             )
 
         v = self._state["vitals"]
-        cur_act = str((cur_slot or {}).get("activity") or "在俄勒冈海屿上悠闲晃尾巴")
+        short_loc = _short_bot_city(bot_location)
+        cur_act = str((cur_slot or {}).get("activity") or f"在{short_loc}悠闲晃尾巴")
         cur_story = str((cur_slot or {}).get("story") or "")
         pet_clip = mood_meta["pet_clip"] if mood_key in ("sleepy", "hungry", "pouty") else str(
             (cur_slot or {}).get("pet_clip") or mood_meta["pet_clip"]
@@ -667,8 +688,8 @@ class DafeiyuLifeEngine:
         self,
         action: str,
         *,
-        bot_tz: str = "America/Los_Angeles",
-        bot_location: str = "美国俄勒冈州 The Dalles",
+        bot_tz: str = "Asia/Shanghai",
+        bot_location: str = "云端海屿",
         bot_weather: str = "",
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
@@ -717,8 +738,8 @@ class DafeiyuLifeEngine:
         user_text: str,
         assistant_reply: str,
         is_owner: bool,
-        bot_tz: str = "America/Los_Angeles",
-        bot_location: str = "美国俄勒冈州 The Dalles",
+        bot_tz: str = "Asia/Shanghai",
+        bot_location: str = "云端海屿",
         bot_weather: str = "",
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
@@ -750,7 +771,7 @@ class DafeiyuLifeEngine:
         if _FOOD_PATTERNS.search(u_txt):
             v["satiety"] = _clamp(v["satiety"] - 4.0, 18.0, 100.0)
 
-        # 若在俄勒冈深夜睡眠时段聊天，轻微消耗精力但提升陪伴感
+        # 若在当地深夜睡眠时段聊天，轻微消耗精力但提升陪伴感
         if cur_slot and cur_slot.get("kind") == "sleep":
             v["energy"] = _clamp(v["energy"] - 3.5, 18.0, 100.0)
             if is_owner:
@@ -778,18 +799,19 @@ class DafeiyuLifeEngine:
     def reroll_today_schedule(
         self,
         *,
-        bot_tz: str = "America/Los_Angeles",
-        bot_location: str = "美国俄勒冈州 The Dalles",
+        bot_tz: str = "Asia/Shanghai",
+        bot_location: str = "云端海屿",
         bot_weather: str = "",
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
-        """立即用新随机种子换一份今日俄勒冈生活时间轴与梦境（零 LLM 耗时）。"""
+        """立即用新随机种子换一份今日驻地生活时间轴与梦境（零 LLM 耗时）。"""
         utc = now_utc or dt.datetime.now(dt.timezone.utc)
         bot_dt = self._bot_now(bot_tz, utc)
         today_key = bot_dt.date().isoformat()
         salt = f"{utc.timestamp():.6f}"
+        short_loc = _short_bot_city(bot_location)
         self._state["day_key"] = today_key
-        self._state["day_location"] = _short_bot_city(bot_location)
+        self._state["day_location"] = short_loc
         self._state["day_weather_hint"] = str(bot_weather or "")[:120]
         self._state["day_llm_enriched"] = False
         self._state["shared_slot_ids"] = []
@@ -799,8 +821,8 @@ class DafeiyuLifeEngine:
             weather_text=bot_weather,
             salt=salt,
         )
-        self._state["dream_note"] = self._pick_dream(today_key, salt=salt)
-        self._record_event("刷新了一份新的俄勒冈今日生活时间轴", now_ts=utc.timestamp())
+        self._state["dream_note"] = self._pick_dream(today_key, bot_location=bot_location, salt=salt)
+        self._record_event(f"刷新了一份新的 {short_loc} 今日生活时间轴", now_ts=utc.timestamp())
         self._save()
         return self.get_snapshot(bot_tz=bot_tz, bot_location=bot_location, bot_weather=bot_weather, now_utc=utc)
 
@@ -811,7 +833,7 @@ class DafeiyuLifeEngine:
         slot_updates: dict[str, dict[str, str]],
         dream_note: str = "",
     ) -> bool:
-        """将主模型每日一次润色的鲜活俄勒冈趣事与梦境安全写回当日时间轴。"""
+        """将主模型每日一次润色的鲜活驻地趣事与梦境安全写回当日时间轴。"""
         if not day_key or self._state.get("day_key") != day_key:
             return False
         updated = False
@@ -834,11 +856,11 @@ class DafeiyuLifeEngine:
             updated = True
         if updated:
             self._state["day_llm_enriched"] = True
-            self._record_event("大肥鱼写好了今天的俄勒冈生活手账")
+            self._record_event(f"大肥鱼写好了今天在 {self._state.get('day_location') or '驻地'} 的生活手账")
             self._save()
         return updated
 
-    def needs_daily_llm_enrichment(self, *, bot_tz: str = "America/Los_Angeles", now_utc: dt.datetime | None = None) -> bool:
+    def needs_daily_llm_enrichment(self, *, bot_tz: str = "Asia/Shanghai", now_utc: dt.datetime | None = None) -> bool:
         if not self._state.get("enabled", True):
             return False
         bot_dt = self._bot_now(bot_tz, now_utc)
@@ -879,8 +901,8 @@ class DafeiyuLifeEngine:
         scope_type: str = "private",
         is_owner: bool = True,
         user_text: str = "",
-        bot_tz: str = "America/Los_Angeles",
-        bot_location: str = "美国俄勒冈州 The Dalles",
+        bot_tz: str = "Asia/Shanghai",
+        bot_location: str = "云端海屿",
         bot_weather: str = "",
         now_utc: dt.datetime | None = None,
     ) -> str:
@@ -903,8 +925,9 @@ class DafeiyuLifeEngine:
         tone_hint = mood_meta["tone_vivid"] if mode == "vivid" else mood_meta["tone_gentle"]
         cur = snap["current_slot"]
         v = snap["vitals"]
+        place = snap["bot_location"]
 
-        # 挑选 1~2 条今天已发生或正在进行且尚未分享过的俄勒冈生活趣事
+        # 挑选 1~2 条今天已发生或正在进行且尚未分享过的当地生活趣事
         unshared_stories: list[str] = []
         for item in snap["timeline"]:
             if item["phase"] in ("now", "done") and item.get("story") and not item.get("shared"):
@@ -912,7 +935,7 @@ class DafeiyuLifeEngine:
         # 优先当前时段，再附一条最近刚发生过的
         unshared_stories = unshared_stories[-2:]
 
-        # 与性格微调的显式融合说明（解决用户关心的“微调和动态心情怎么协调不打架”）
+        # 与性格微调的显式融合说明（解决微调与动态心情协调不打架）
         t = tuning or {}
         has_tuning = any(int(t.get(k) or 0) > 0 for k in ("clinginess", "teasing", "warmth"))
         blend_rule = (
@@ -920,20 +943,23 @@ class DafeiyuLifeEngine:
             if has_tuning
             else "融合准则：以基础人设为底色，自然叠加此刻生活状态与心情；"
         )
+        u_txt = user_text or ""
+        place_tokens = [tok for tok in re.findall(r"[\u4e00-\u9fffA-Za-z]{2,}", place) if tok not in ("美国", "中国", "日本", "英国", "德国")]
+        asked_about_life = bool(_STORY_ASK_PATTERNS.search(u_txt) or any(tok in u_txt for tok in place_tokens))
         share_rule = (
-            "闲聊或打招呼时可以顺口把今天在俄勒冈遇到的趣事自然分享给对方，就像真人在异地过日子聊天一样；"
-            if (mode == "vivid" or _STORY_ASK_PATTERNS.search(user_text or ""))
-            else "仅在闲聊、问近况或语境贴合时顺口带一句俄勒冈趣事，不要每句话机械报备；"
+            f"闲聊或打招呼时可以顺口把今天在{place}遇到的趣事自然分享给对方，就像真人在当地过日子聊天一样；"
+            if (mode == "vivid" or asked_about_life)
+            else f"仅在闲聊、问近况或语境贴合时顺口带一句在{place}的日常趣事，不要每句话机械报备；"
         )
         task_guard = "遇到正经提问、技术排查或查资料时优先高效准确答完，绝不借口心情不好或犯困敷衍。"
 
         lines = [
-            f"- 此刻生活（{snap['bot_location']} 当地 {snap['bot_clock_hm']}）：{cur['activity']}"
+            f"- 此刻生活（{place} 当地 {snap['bot_clock_hm']}）：{cur['activity']}"
             + (f"（当地天气：{snap['bot_weather'][:48]}）" if snap["bot_weather"] else ""),
             f"- 动态心境：{snap['mood_label']}（心情 {v['mood']}/精力 {v['energy']}/饱食 {v['satiety']}）——{tone_hint}。",
         ]
         if unshared_stories:
-            lines.append("- 今日俄勒冈新鲜趣事（尚未聊过，可自然择一分享）：" + "；".join(unshared_stories))
+            lines.append(f"- 今日在{place}的新鲜趣事（尚未聊过，可自然择一分享）：" + "；".join(unshared_stories))
         if cur.get("slot_id") == "morning_wake" and snap.get("dream_note"):
             lines.append(f"- 昨晚刚做的梦：{snap['dream_note']}")
         if scope_type == "private" and is_owner and snap.get("last_interaction_note"):
@@ -956,13 +982,13 @@ class DafeiyuLifeEngine:
         self,
         *,
         user_tz: str = "Asia/Shanghai",
-        bot_tz: str = "America/Los_Angeles",
-        bot_location: str = "美国俄勒冈州 The Dalles",
+        bot_tz: str = "Asia/Shanghai",
+        bot_location: str = "云端海屿",
         bot_weather: str = "",
         latest_owner_turn_ts: float = 0.0,
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any] | None:
-        """检查此刻是否适合主动发 1 句俄勒冈生活分享给主人私聊（默认关闭、严守免打扰与日上限）。"""
+        """检查此刻是否适合主动发 1 句驻地生活分享给主人私聊（默认关闭、严守免打扰与日上限）。"""
         if not self._state.get("enabled", True):
             return None
         pro = self._state["proactive"]
@@ -1036,7 +1062,7 @@ class DafeiyuLifeEngine:
             if slot_id:
                 shared.add(slot_id)
             self._state["shared_slot_ids"] = sorted(shared)
-            self._record_event(f"主动给主人分享了俄勒冈趣事：{text[:36]}", now_ts=utc.timestamp())
+            self._record_event(f"主动给主人分享了生活趣事：{text[:36]}", now_ts=utc.timestamp())
         else:
             pro["last_status"] = f"fallback:{reason[:80]}"
         self._save()

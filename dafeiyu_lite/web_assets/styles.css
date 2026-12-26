@@ -5069,7 +5069,7 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
   select.select,#catalog-group,#catalog-region { appearance:auto; background-image:none; }
 }
 
-/* ==================== 大肥鱼的此刻生活（俄勒冈生活与动态心境面板） ==================== */
+/* ==================== 大肥鱼的此刻生活（驻地生活与动态心境面板） ==================== */
 .life-card .card-title {
   display: flex;
   align-items: center;

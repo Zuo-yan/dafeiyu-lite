@@ -991,7 +991,10 @@ class CoreTests(unittest.TestCase):
         asyncio.run(_run())
 
     def test_spacetime_note_bot_oregon_and_user_beijing(self) -> None:
-        cfg = AppConfig()
+        cfg = AppConfig(
+            bot_location_label="美国俄勒冈州 The Dalles（测试机房）",
+            bot_timezone="America/Los_Angeles",
+        )
         # 1) 冬令时基准用例：2026-12-12 02:40 UTC -> 俄勒冈 2026-12-11 周五 18:40 (UTC-8) / 北京 2026-12-12 周六 10:40 (UTC+8)
         now_winter = datetime.datetime(2026, 12, 12, 2, 40, tzinfo=datetime.timezone.utc)
         winter_note = build_spacetime_note(

@@ -131,7 +131,7 @@ class DafeiyuLiteClient(botpy.Client):
         self.owner_private_openid = os.environ.get("QQ_OWNER_PRIVATE_OPENID", "").strip()
         self.owner_group_openid = os.environ.get("QQ_OWNER_GROUP_OPENID", "").strip()
         self.allowed_group_openid = os.environ.get("QQ_GROUP_OPENID", "").strip()
-        self.group_name = os.environ.get("QQ_GROUP_NAME", "过往浮现").strip()
+        self.group_name = os.environ.get("QQ_GROUP_NAME", "默认群聊").strip() or "默认群聊"
         self.media_token = None
 
     async def on_ready(self) -> None:
@@ -250,7 +250,7 @@ class DafeiyuLiteClient(botpy.Client):
         return results
 
     async def _check_and_send_proactive_life(self, *, now_utc=None) -> dict | None:
-        """克制主动私聊分享俄勒冈生活趣事（默认关闭；受日上限、免打扰与静默时长保护，失败自动记录降级）。"""
+        """克制主动私聊分享驻地生活趣事（默认关闭；受日上限、免打扰与静默时长保护，失败自动记录降级）。"""
         if not self.hub.qq_ready or not self.owner_private_openid:
             return None
         scope_key = f"private:{self.owner_private_openid}"
@@ -361,7 +361,7 @@ class DafeiyuLiteClient(botpy.Client):
             scope_type="private",
             scope_name="主人私聊",
             sender_id=sender,
-            sender_label="佐言（主人）",
+            sender_label=self.hub.get_owner_private_label(),
             is_owner=True,
             msg_id=getattr(message, "id", "") or "",
             content=content,
@@ -401,7 +401,7 @@ class DafeiyuLiteClient(botpy.Client):
         if len(content) > 500:
             return
         is_owner = bool(self.owner_group_openid and sender == self.owner_group_openid)
-        sender_label = "佐言" if is_owner else f"群友({sender[-6:]})"
+        sender_label = self.hub.get_owner_display_name() if is_owner else f"群友({sender[-6:]})"
         await self._handle_message(
             message=message,
             scope_key=f"group:{group}",

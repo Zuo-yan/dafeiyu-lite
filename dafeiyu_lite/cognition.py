@@ -57,7 +57,7 @@ _SLEEP_POLICY_DESC = {
     "never": "无论几点都绝不主动催主人去睡觉，完全尊重主人自己的作息安排",
 }
 
-# 常用机器人驻地快捷坐标（默认俄勒冈 The Dalles）
+# 常用机器人驻地/主流云机房快捷坐标（覆盖北美、亚太、欧洲及国内常见城市）
 _KNOWN_BOT_COORDS: dict[str, tuple[float, float]] = {
     "oregon": (45.5946, -121.1787),
     "the dalles": (45.5946, -121.1787),
@@ -68,12 +68,61 @@ _KNOWN_BOT_COORDS: dict[str, tuple[float, float]] = {
     "西雅图": (47.6062, -122.3321),
     "san francisco": (37.7749, -122.4194),
     "旧金山": (37.7749, -122.4194),
+    "san jose": (37.3382, -121.8863),
+    "硅谷": (37.3875, -122.0575),
     "los angeles": (34.0522, -118.2437),
     "洛杉矶": (34.0522, -118.2437),
+    "iowa": (41.2619, -95.8608),
+    "爱荷华": (41.2619, -95.8608),
+    "virginia": (39.0438, -77.4874),
+    "弗吉尼亚": (39.0438, -77.4874),
+    "new york": (40.7128, -74.0060),
+    "纽约": (40.7128, -74.0060),
+    "chicago": (41.8781, -87.6298),
+    "芝加哥": (41.8781, -87.6298),
+    "dallas": (32.7767, -96.7970),
+    "达拉斯": (32.7767, -96.7970),
     "tokyo": (35.6762, 139.6503),
     "东京": (35.6762, 139.6503),
+    "osaka": (34.6937, 135.5023),
+    "大阪": (34.6937, 135.5023),
+    "seoul": (37.5665, 126.9780),
+    "首尔": (37.5665, 126.9780),
     "singapore": (1.3521, 103.8198),
     "新加坡": (1.3521, 103.8198),
+    "hong kong": (22.3193, 114.1694),
+    "香港": (22.3193, 114.1694),
+    "taipei": (25.0330, 121.5654),
+    "台北": (25.0330, 121.5654),
+    "台湾": (24.0518, 120.5161),
+    "sydney": (-33.8688, 151.2093),
+    "悉尼": (-33.8688, 151.2093),
+    "london": (51.5072, -0.1276),
+    "伦敦": (51.5072, -0.1276),
+    "frankfurt": (50.1109, 8.6821),
+    "法兰克福": (50.1109, 8.6821),
+    "amsterdam": (52.3676, 4.9041),
+    "阿姆斯特丹": (52.3676, 4.9041),
+    "paris": (48.8566, 2.3522),
+    "巴黎": (48.8566, 2.3522),
+    "shanghai": (31.2304, 121.4737),
+    "上海": (31.2304, 121.4737),
+    "beijing": (39.9042, 116.4074),
+    "北京": (39.9042, 116.4074),
+    "shenzhen": (22.5431, 114.0579),
+    "深圳": (22.5431, 114.0579),
+    "guangzhou": (23.1291, 113.2644),
+    "广州": (23.1291, 113.2644),
+    "hangzhou": (30.2741, 120.1551),
+    "杭州": (30.2741, 120.1551),
+    "chengdu": (30.5728, 104.0668),
+    "成都": (30.5728, 104.0668),
+    "nanjing": (32.0603, 118.7969),
+    "南京": (32.0603, 118.7969),
+    "wuhan": (30.5928, 114.3055),
+    "武汉": (30.5928, 114.3055),
+    "chongqing": (29.5630, 106.5516),
+    "重庆": (29.5630, 106.5516),
 }
 
 
@@ -157,8 +206,8 @@ def default_cognition_profile(
     *,
     user_location: str = "中国（北京时间）",
     user_timezone: str = "Asia/Shanghai",
-    bot_location: str = "美国俄勒冈州 The Dalles",
-    bot_timezone: str = "America/Los_Angeles",
+    bot_location: str = "云端海屿",
+    bot_timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     bot_coords = infer_bot_coords(bot_location)
     return {
@@ -178,8 +227,8 @@ def default_cognition_profile(
             "group_location_visibility": "city",
         },
         "bot": {
-            "location_label": bot_location or "美国俄勒冈州 The Dalles",
-            "timezone": bot_timezone or "America/Los_Angeles",
+            "location_label": bot_location or "云端海屿",
+            "timezone": bot_timezone or "Asia/Shanghai",
             "lat": bot_coords[0] if bot_coords else None,
             "lon": bot_coords[1] if bot_coords else None,
             "bot_weather_enabled": True,
@@ -747,8 +796,8 @@ class OwnerCognitionManager:
         *,
         default_user_location: str = "中国（北京时间）",
         default_user_timezone: str = "Asia/Shanghai",
-        default_bot_location: str = "美国俄勒冈州 The Dalles",
-        default_bot_timezone: str = "America/Los_Angeles",
+        default_bot_location: str = "云端海屿",
+        default_bot_timezone: str = "Asia/Shanghai",
     ) -> None:
         self.profile_path = Path(profile_path)
         self.secret_store = CognitionSecretStore(secrets_path)
@@ -1029,8 +1078,15 @@ class OwnerCognitionManager:
             return None
         return float(lat), float(lon), self.get_public_user_location()
 
+    def get_owner_display_name(self, fallback: str = "主人") -> str:
+        nick = str(self._profile["owner"].get("nickname") or "").strip()
+        if nick:
+            return nick
+        fb = str(fallback or "").strip()
+        return fb or "主人"
+
     def get_bot_location_label(self) -> str:
-        return str(self._profile["bot"].get("location_label") or "美国俄勒冈州 The Dalles").strip()
+        return str(self._profile["bot"].get("location_label") or "云端海屿").strip()
 
     def get_bot_coords_for_weather(self) -> tuple[float, float, str] | None:
         bot = self._profile["bot"]

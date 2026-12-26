@@ -2204,7 +2204,7 @@ class LiteStore:
             if len(base_sender) >= 2:
                 speaker_tokens.add(base_sender)
         if is_owner:
-            speaker_tokens.update({"佐言", "主人"})
+            speaker_tokens.add("主人")
 
         for mid in list(fused):
             rec = records_by_id[mid]

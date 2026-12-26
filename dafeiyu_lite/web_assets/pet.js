@@ -100,7 +100,7 @@
   const ROAM_LINES = [
     '踩着浪花出来溜达一圈，活动下鲸鱼尾巴~',
     '巡逻一下海屿手账，顺便看看配额还够不够！',
-    '俄勒冈州那边机房凉凉的，本鱼去海边散散步~',
+    '机房那边凉凉的，本鱼去海边散散步~',
     '群里刚才好像安静下来了，本鱼先逛两步！',
     '换个姿势看风景，一会儿跳回小岛守着！',
   ];
@@ -1858,7 +1858,7 @@
     life_feed_rice: { clip: 'act_token', loop: false, pose: 'pose-celebrate', fx: 'heart', count: 8, text: '热腾腾的大白饭！啊呜啊呜太香啦，幸福到冒泡~', stayMs: 4200, busy: false },
     life_feed_snack: { clip: 'act_dance', loop: false, pose: 'pose-celebrate', fx: 'sparkle', count: 8, text: '脆脆的小零食和小鱼干！开心转圈圈~', stayMs: 4000, busy: false },
     life_praise: { clip: 'click_jump', loop: false, pose: 'pose-celebrate', fx: 'heart', count: 9, text: '嘿嘿被主人摸头夸夸啦，小尾巴摇成螺旋桨~', stayMs: 4000, busy: false },
-    life_reroll: { clip: 'act_bubble', loop: false, pose: 'pose-celebrate', fx: 'sparkle', count: 6, text: '俄勒冈今天的新日程写好啦，待会聊给你听~', stayMs: 3600, busy: false },
+    life_reroll: { clip: 'act_bubble', loop: false, pose: 'pose-celebrate', fx: 'sparkle', count: 6, text: '今天的新日程写好啦，待会聊给你听~', stayMs: 3600, busy: false },
     error: { clip: 'work_sigh', loop: false, pose: 'pose-startle', fx: 'alert', count: 4, text: '呜哇好像碰上点小插曲，快瞧瞧提示~', stayMs: 3600, busy: false },
   };
 

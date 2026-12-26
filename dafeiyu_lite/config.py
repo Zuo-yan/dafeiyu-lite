@@ -51,6 +51,7 @@ PERSISTED_FIELDS = (
     "max_sticker_candidates",
     "sticker_cooldown_turns",
     "sticker_min_gap_turns",
+    "owner_name",
     "bot_location_label",
     "bot_timezone",
     "user_location_label",
@@ -309,14 +310,19 @@ class AppConfig:
     sticker_cooldown_turns: int = 3
     sticker_min_gap_turns: int = 2
 
-    # 机器人所在机房位置、时区与群友位置、时区（默认美国俄勒冈州 <-> 中国北京时间）
+    # 主人默认显示名（可由环境变量 DAFEIYU_OWNER_NAME 或 WebUI「认知与印象」覆盖）
+    owner_name: str = field(
+        default_factory=lambda: os.environ.get("DAFEIYU_OWNER_NAME", "主人").strip() or "主人"
+    )
+
+    # 机器人所在机房位置、时区与群友位置、时区（均可由环境变量或 WebUI 自由配置）
     bot_location_label: str = field(
         default_factory=lambda: os.environ.get(
             "DAFEIYU_BOT_LOCATION",
-            "美国俄勒冈州 The Dalles（Google Cloud us-west1 机房）",
+            "云端海屿",
         )
     )
-    bot_timezone: str = field(default_factory=lambda: os.environ.get("DAFEIYU_BOT_TZ", "America/Los_Angeles"))
+    bot_timezone: str = field(default_factory=lambda: os.environ.get("DAFEIYU_BOT_TZ", "Asia/Shanghai"))
     user_location_label: str = field(default_factory=lambda: os.environ.get("DAFEIYU_USER_LOCATION", "中国"))
     user_timezone: str = field(default_factory=lambda: os.environ.get("DAFEIYU_USER_TZ", "Asia/Shanghai"))
 

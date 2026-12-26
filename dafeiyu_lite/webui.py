@@ -405,7 +405,7 @@ class WebUIServer:
         source = raw_source if raw_source in valid_filters else ""
         if not scope_key:
             scopes = self.hub.store.list_scopes()
-            scope_key = scopes[0]["scope_key"] if scopes else "group:guowang_fuxian"
+            scope_key = scopes[0]["scope_key"] if scopes else "group:default"
         search_mode = "list"
         if q:
             query_vec = None
@@ -593,7 +593,7 @@ class WebUIServer:
         scope_key = request.query.get("scope", "").strip()
         if not scope_key:
             scopes = self.hub.store.list_scopes()
-            scope_key = scopes[0]["scope_key"] if scopes else "group:guowang_fuxian"
+            scope_key = scopes[0]["scope_key"] if scopes else "group:default"
         return web.json_response(self.hub.get_memory_lifecycle_status(scope_key))
 
     async def _handle_compact_memory(self, request: web.Request) -> web.Response:
@@ -1164,7 +1164,7 @@ class WebUIServer:
         scope_key = fields.get("scope_key", "sandbox:group") or "sandbox:group"
         scope_type = "private" if scope_key.startswith("private:") else "group"
         is_owner = fields.get("is_owner", "true").lower() in ("1", "true", "yes")
-        sender_label = fields.get("sender_label") or ("佐言" if is_owner else "测试群友")
+        sender_label = fields.get("sender_label") or (self.hub.get_owner_display_name() if is_owner else "测试群友")
         persist = fields.get("persist", "true").lower() in ("1", "true", "yes")
 
         try:
@@ -1181,7 +1181,7 @@ class WebUIServer:
                     channel="webui_sandbox",
                     scope_key=scope_key,
                     scope_type=scope_type,
-                    scope_name="网页试聊沙箱" if scope_key.startswith("sandbox:") else "过往浮现",
+                    scope_name="网页试聊沙箱" if scope_key.startswith("sandbox:") else self.hub.get_default_group_name(),
                     sender_id="webui_owner",
                     sender_label=sender_label,
                     is_owner=is_owner,
