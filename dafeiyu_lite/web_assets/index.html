@@ -739,15 +739,15 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title">统一住址、双地天气与地图 API</h2>
-                <div class="card-desc">单一位置数据源：填一次自动同步「时空自知」与「天气」拓展（称呼与基础性格归人设卡，生活习惯归长期记忆，绝不重复填写）</div>
+                <h2 class="card-title">住址、天气与地图</h2>
+                <div class="card-desc">住址用于时区和天气。群聊最多显示城市，不分享详细住址。</div>
               </div>
               <span id="cog-maps-ready-badge" class="badge">基础定位</span>
             </div>
 
             <div class="cognition-form-stack">
               <div>
-                <label class="field-label">常驻地区（全球国家 → 省/州 → 市 → 区/县 级联选择）</label>
+                <label class="field-label">常驻地区</label>
                 <div id="cog-region-cascader" class="world-cascader" data-wc-url="/api/cognition/regions" data-wc-value="" data-wc-exclude-sync="true">
                   <div class="world-cascader-grid">
                     <select class="select" data-wc-level="country" aria-label="主人所在国家或地区"></select>
@@ -761,8 +761,8 @@
 
               <div class="spacetime-form-grid">
                 <div>
-                  <label class="field-label" for="cog-detail-address">详细住址 / 小区 / 商圈地标（严格仅限主人私聊）</label>
-                  <input id="cog-detail-address" class="input" type="text" maxlength="160" placeholder="例如：江苏省常州市天宁区某某路某某小区" />
+                  <label class="field-label" for="cog-detail-address">详细住址（仅主人私聊）</label>
+                  <input id="cog-detail-address" class="input" type="text" maxlength="160" placeholder="小区、街道或附近地标" />
                 </div>
                 <div>
                   <label class="field-label" for="cog-user-tz">主人所在时区</label>
@@ -777,25 +777,25 @@
 
               <div class="spacetime-form-grid">
                 <div>
-                  <label class="field-label" for="cog-group-vis">群聊位置隐私防线</label>
+                  <label class="field-label" for="cog-group-vis">群聊位置可见范围</label>
                   <select id="cog-group-vis" class="select">
-                    <option value="city">群聊仅允许提及城市级，绝不泄露详细住址（推荐）</option>
-                    <option value="hidden">群聊完全隐藏所在城市与一切住址信息</option>
+                    <option value="city">仅显示城市（推荐）</option>
+                    <option value="hidden">完全隐藏位置</option>
                   </select>
                 </div>
                 <div style="display:flex; align-items:flex-end;">
                   <label class="mem-pin-check" style="margin-bottom:6px;">
                     <input id="cog-sync-weather" type="checkbox" checked />
-                    <span>保存时同步让「天气」拓展自动跟随此住址</span>
+                    <span>同步到「天气」拓展</span>
                   </label>
                 </div>
               </div>
 
               <div class="cognition-divider"></div>
 
-              <div class="spacetime-form-grid">
+              <div class="cognition-form-stack">
                 <div>
-                  <label class="field-label" for="cog-bot-loc">大肥鱼所在位置（机房/驻地）</label>
+                  <label class="field-label" for="cog-bot-loc">大肥鱼所在位置</label>
                   <input id="cog-bot-loc" class="input" type="text" maxlength="80" placeholder="美国俄勒冈州 The Dalles" />
                 </div>
                 <div>
@@ -805,12 +805,12 @@
               </div>
               <label class="mem-pin-check">
                 <input id="cog-bot-weather-enabled" type="checkbox" checked />
-                <span>同时感知大肥鱼自己所在地的实时天气（方便聊天时顺口聊她那边的天气）</span>
+                <span>聊天时也参考大肥鱼所在地的天气</span>
               </label>
 
               <details class="advanced-fold">
                 <summary class="advanced-fold-summary">
-                  <span>双渠道地图 API（高德地图 + Google Maps · 精准定位/周边美食/路线）</span>
+                  <span>地图服务（高德与 Google Maps）</span>
                   <span id="cog-maps-cred-summary" class="badge">未配置</span>
                 </summary>
                 <div class="advanced-fold-body cognition-form-stack">
@@ -818,9 +818,9 @@
                     <div>
                       <label class="field-label" for="cog-map-provider">优先地图渠道</label>
                       <select id="cog-map-provider" class="select">
-                        <option value="auto">智能自动（国内优先高德 · 海外优先 Google）</option>
-                        <option value="amap">强制优先高德地图 Web 服务</option>
-                        <option value="google">强制优先 Google Maps</option>
+                        <option value="auto">自动（国内高德，海外 Google）</option>
+                        <option value="amap">优先高德地图</option>
+                        <option value="google">优先 Google Maps</option>
                       </select>
                     </div>
                     <div style="display:flex; align-items:flex-end;">
@@ -869,12 +869,12 @@
             </div>
           </div>
 
-          <!-- 右栏：大肥鱼性格与互动增量微调面板 -->
+          <!-- 右栏：大肥鱼性格与互动面板 -->
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title">性格与互动增量微调</h2>
-                <div class="card-desc">零冗余设计：默认全部跟随「极简人设工坊」，仅对你主动偏离默认值的项目注入覆盖指令</div>
+                <h2 class="card-title">性格与互动</h2>
+                <div class="card-desc">仅将自定义偏好加入提示词。</div>
               </div>
               <span id="cog-tuning-status-badge" class="badge ok">跟随人设卡</span>
             </div>
@@ -909,19 +909,19 @@
 
               <div class="spacetime-form-grid">
                 <div>
-                  <label class="field-label" for="cog-tune-reply-len">平时回复详略微调</label>
+                  <label class="field-label" for="cog-tune-reply-len">回复详略</label>
                   <select id="cog-tune-reply-len" class="select">
-                    <option value="default" selected>跟随人设卡与默认气泡节奏（不注入）</option>
-                    <option value="concise">覆盖为：精简干脆（短句快节奏）</option>
-                    <option value="detailed">覆盖为：丰富细腻（多聊细节陪伴）</option>
+                    <option value="default" selected>跟随人设卡</option>
+                    <option value="concise">精简干脆</option>
+                    <option value="detailed">丰富细腻</option>
                   </select>
                 </div>
                 <div>
-                  <label class="field-label" for="cog-tune-sleep-policy">深夜作息提醒边界</label>
+                  <label class="field-label" for="cog-tune-sleep-policy">深夜提醒</label>
                   <select id="cog-tune-sleep-policy" class="select">
-                    <option value="default" selected>跟随长期记忆默认（不注入）</option>
-                    <option value="never">硬性覆盖：任何时候都绝不催睡</option>
-                    <option value="gentle">覆盖为：非夜班深夜时轻声关心</option>
+                    <option value="default" selected>跟随长期记忆</option>
+                    <option value="never">从不催睡</option>
+                    <option value="gentle">非夜班时轻声提醒</option>
                   </select>
                 </div>
               </div>
@@ -932,13 +932,13 @@
               </label>
 
               <div>
-                <label class="field-label" for="cog-tune-directives">临时额外调教细则（选填，留空不注入，最多 300 字）</label>
+                <label class="field-label" for="cog-tune-directives">临时互动偏好（选填，最多 300 字）</label>
                 <textarea id="cog-tune-directives" class="textarea cog-bio-textarea" maxlength="300" placeholder="仅放需要临时叠加的微调要求；长期稳定性格建议直接写在「极简人设工坊」"></textarea>
               </div>
 
               <details class="advanced-fold">
                 <summary class="advanced-fold-summary">
-                  <span>查看当前额外注入 Prompt 预览（私聊主人视角）</span>
+                  <span>预览私聊提示词</span>
                   <span id="cog-prompt-preview-badge" class="badge ok">零冗余</span>
                 </summary>
                 <div class="advanced-fold-body">

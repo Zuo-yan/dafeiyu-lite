@@ -4667,7 +4667,7 @@ function updateCognitionSliderLabels() {
       stBadge.textContent = `已增量微调 ${overrides} 项`;
     } else {
       stBadge.className = 'badge ok';
-      stBadge.textContent = '跟随人设卡 · 零冗余';
+      stBadge.textContent = '跟随人设卡';
     }
   }
 }
@@ -4681,7 +4681,7 @@ function resetCognitionTuningDefaults() {
   if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = false;
   if ($('cog-tune-directives')) $('cog-tune-directives').value = '';
   updateCognitionSliderLabels();
-  showToast('已全部恢复为「跟随人设卡默认」，点击右侧保存立即生效', 'ok');
+  showToast('已全部恢复为「跟随人设卡默认」，保存后生效', 'ok');
 }
 
 function renderCognition(snap) {
