@@ -193,6 +193,7 @@ class WebUIServer:
         app.router.add_post("/api/life/interact", self._handle_life_interact)
         app.router.add_post("/api/life/reroll", self._handle_life_reroll)
         app.router.add_post("/api/life/settings", self._handle_life_settings)
+        app.router.add_post("/api/life/meeting/confirm", self._handle_confirm_meeting)
         app.router.add_post("/api/sandbox/chat", self._handle_sandbox_chat)
         return app
 
@@ -415,7 +416,7 @@ class WebUIServer:
         valid_filters = {"learned", "manual", "legacy", "pinned", "mythos", "opus", "sonnet", "pending_mythos"}
         source = raw_source if raw_source in valid_filters else ""
         if not scope_key:
-            scopes = self.hub.store.list_scopes()
+            scopes = self.hub.console_scopes()
             scope_key = scopes[0]["scope_key"] if scopes else "group:default"
         search_mode = "list"
         if q:
@@ -782,7 +783,7 @@ class WebUIServer:
     async def _handle_get_memory_lifecycle(self, request: web.Request) -> web.Response:
         scope_key = request.query.get("scope", "").strip()
         if not scope_key:
-            scopes = self.hub.store.list_scopes()
+            scopes = self.hub.console_scopes()
             scope_key = scopes[0]["scope_key"] if scopes else "group:default"
         return web.json_response(self.hub.get_memory_lifecycle_status(scope_key))
 
@@ -1322,10 +1323,24 @@ class WebUIServer:
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
 
+    async def _handle_confirm_meeting(self, request: web.Request) -> web.Response:
+        try:
+            result = self.hub.confirm_first_meeting(await request.json())
+            return web.json_response(result)
+        except MeetingConflict as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
     async def _handle_life_settings(self, request: web.Request) -> web.Response:
         body = await request.json()
         try:
-            res = self.hub.update_life_settings(body if isinstance(body, dict) else {})
+            if isinstance(body, dict) and "sharing" in body:
+                # 保存互通偏好和进行中的回复串行，避免旧权限的结果在新设置生效后写回。
+                async with self.hub.limiter.lock:
+                    res = self.hub.update_life_settings(body)
+            else:
+                res = self.hub.update_life_settings(body)
             return web.json_response(res)
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
