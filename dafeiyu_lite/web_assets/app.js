@@ -55,7 +55,7 @@ const state = {
   intItems: [],
   activeIntDrawerId: null,
   activeIntDrawerTab: 'config',
-  qrPollTimers: {},
+  qrSessions: new Map(),
   cognitionSnap: null,
 };
 
@@ -4326,10 +4326,11 @@ async function testIntegrationCard(serviceId) {
 }
 
 function stopIntegrationQrPoll(serviceId, hideBox = false) {
-  const timer = state.qrPollTimers?.[serviceId];
-  if (timer) {
-    clearInterval(timer);
-    delete state.qrPollTimers[serviceId];
+  const session = state.qrSessions.get(serviceId);
+  if (session) {
+    state.qrSessions.delete(serviceId);
+    clearInterval(session.timer);
+    session.controller.abort();
   }
   if (hideBox) {
     const box = $(`int-qr-box-${serviceId}`);
@@ -4341,19 +4342,22 @@ function stopIntegrationQrPoll(serviceId, hideBox = false) {
 }
 
 function stopAllQrPolls() {
-  Object.keys(state.qrPollTimers || {}).forEach((sid) => stopIntegrationQrPoll(sid, false));
+  for (const sid of state.qrSessions.keys()) stopIntegrationQrPoll(sid);
 }
 
 async function startIntegrationQrLogin(serviceId) {
   stopIntegrationQrPoll(serviceId, false);
   const box = $(`int-qr-box-${serviceId}`);
-  if (box) {
-    box.hidden = false;
-    box.innerHTML = '<div class="muted" style="font-size:12.5px;">正在生成登录二维码…</div>';
-  }
+  if (!box) return;
+  const session = { controller: new AbortController(), timer: null };
+  state.qrSessions.set(serviceId, session);
+  const { signal } = session.controller;
+  box.hidden = false;
+  box.innerHTML = '<div class="muted" style="font-size:12.5px;">正在生成登录二维码…</div>';
   try {
-    const res = await api(`/api/integrations/${encodeURIComponent(serviceId)}/qr/start`, { method: 'POST' });
-    if (!box) return;
+    const res = await api(`/api/integrations/${encodeURIComponent(serviceId)}/qr/start`, { method: 'POST', signal });
+    if (signal.aborted) return;
+    if (!res.qr_key) throw new Error('二维码缺少轮询标识');
     box.hidden = false;
     box.innerHTML = `
       <img class="int-qr-img" src="${esc(res.qr_svg_data_uri || '')}" alt="扫码登录二维码" />
@@ -4367,17 +4371,17 @@ async function startIntegrationQrLogin(serviceId) {
       </div>
     `;
     const qrKey = String(res.qr_key || '');
-    if (!qrKey) return;
     let polling = false;
-    state.qrPollTimers[serviceId] = setInterval(async () => {
-      if (polling) return;
+    session.timer = setInterval(async () => {
+      if (signal.aborted || polling) return;
       polling = true;
       try {
         const pr = await api(`/api/integrations/${encodeURIComponent(serviceId)}/qr/poll`, {
-          method: 'POST',
+          method: 'POST', signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ qr_key: qrKey }),
         });
+        if (signal.aborted) return;
         const stEl = $(`int-qr-status-${serviceId}`);
         if (stEl && pr.message) stEl.textContent = pr.message;
         if (pr.status === 'confirmed') {
@@ -4389,6 +4393,7 @@ async function startIntegrationQrLogin(serviceId) {
           if (stEl) stEl.textContent = pr.message || '二维码已失效，请点击刷新二维码重试';
         }
       } catch (err) {
+        if (signal.aborted) return;
         stopIntegrationQrPoll(serviceId, false);
         const stEl = $(`int-qr-status-${serviceId}`);
         if (stEl) stEl.textContent = `轮询异常：${err.message}`;
@@ -4397,6 +4402,8 @@ async function startIntegrationQrLogin(serviceId) {
       }
     }, 2500);
   } catch (e) {
+    if (signal.aborted) return;
+    stopIntegrationQrPoll(serviceId);
     if (box) {
       box.hidden = false;
       box.innerHTML = `<div class="muted" style="font-size:12.5px;">获取二维码失败：${esc(e.message)}</div>`;
