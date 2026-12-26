@@ -1,10 +1,21 @@
 {
-  "current_version": "0.29.1",
+  "current_version": "0.30.0",
   "releases": [
+    {
+      "version": "0.30.0",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "自动路由剔除旧版 Hydrogen，升级「先选模型等级、再按难度动态调思考」两阶段解耦架构",
+      "highlights": [
+        "全面剔除已被 Helium 迭代的旧版 Gemini Hydrogen 参与自动路由，现役三档策略完全基于 Neon / Carbon / Helium（+ Claude Opus/Sonnet 跨池）构建：均衡陪伴（Helium / Carbon / Neon）、省额续航（Helium / Helium / Carbon）、品质旗舰（Carbon / Neon / Neon），模型选择器中 Hydrogen 退至底部并标注「已迭代旧版」",
+        "升级两阶段解耦调度：第 1 步先按任务类型路由到对应等级模型（默认起手中度思考 Medium），第 2 步由 Decision 2 并行评估独立问题 thinking_effort（或 0ms 难度启发式）再根据本轮具体难度将所选模型的思考强度从 Medium 动态调低（Low）或调高（High / XHigh），不再把思考档位与模型级别死绑",
+        "优化移动端「已是当前配置」状态下的保存条为静态贴底布局（有未保存改动时才上浮吸底并隐藏桌宠），彻底解决无改动时桌宠压在灰色按钮上的视觉重叠"
+      ]
+    },
     {
       "version": "0.29.1",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "修复",
       "title": "修正 Antigravity 官方模型等级从高到低排序与移动端保存条桌宠遮挡",
       "highlights": [
         "严格对齐 Antigravity 官方模型定位（Gemini 池从高到低：Neon 旗舰推理 > Carbon 前沿重型 > Helium 高能效主力 > Hydrogen 轻量极速；Claude 池：Opus 5.5 旗舰推理 > Sonnet 5.5 均衡主力），修正全自动三档策略排班（均衡陪伴：闲聊 Hydrogen Low / 常规 Helium Medium / 深度 Neon High；省额续航：Hydrogen / Hydrogen / Helium；品质旗舰：Helium / Carbon / Neon）与低额度省电借道选型",

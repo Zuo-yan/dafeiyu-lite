@@ -92,6 +92,48 @@ def step_down_effort_to_low(model_id: str, catalog: Mapping[str, str]) -> str:
     return resolve_effort_variant(model_id, "low", catalog)
 
 
+_HIGH_DIFFICULTY_RE = re.compile(
+    r"(```|架构|重构|死锁|并发|race|竞态|内存泄漏|算法|证明|推导|底层原理|对比分析|方案设计|"
+    r"深度分析|性能调优|安全审计|traceback|stack\s*trace|分布式|一致性|事务隔离|SQL优化)",
+    re.IGNORECASE,
+)
+
+
+def classify_effort_heuristic(
+    user_text: str,
+    *,
+    has_images: bool = False,
+    need_web_search: bool = False,
+    boost_on_media_search: bool = True,
+) -> tuple[str, float]:
+    """在已路由出模型等级后，独立评估本轮消息的思考难度（默认中度 medium，按难度调低 low 或调高 high）。"""
+    clean = (user_text or "").strip()
+    if not clean:
+        return ("medium", 0.60) if (boost_on_media_search and has_images) else ("low", 0.72)
+
+    q_marks = clean.count("?") + clean.count("？")
+    multi_clause = len(re.findall(r"[，,。；;\n]", clean))
+    # 明确高难多步推理 / 复杂代码排错 / 多重约束长需求 -> 调高思考强度
+    if _HIGH_DIFFICULTY_RE.search(clean):
+        return ("high", 0.84)
+    if _DEEP_TASK_RE.search(clean) and (len(clean) >= 24 or multi_clause >= 1 or q_marks >= 1):
+        return ("high", 0.78)
+    if len(clean) >= 140 or (len(clean) >= 75 and (q_marks >= 2 or multi_clause >= 3)):
+        return ("high", 0.74)
+
+    # 极简寒暄/确认/短吐槽（无图、无联网、非复杂提问）-> 调低至 low
+    if (
+        len(clean) <= 18
+        and not _DEEP_TASK_RE.search(clean)
+        and not _STANDARD_TASK_RE.search(clean)
+        and not (boost_on_media_search and (has_images or need_web_search))
+    ):
+        return ("low", 0.76)
+
+    # 其余所有常规互动、带情节闲聊、普通问答或单步查资料 -> 保持中度基准 medium
+    return ("medium", 0.68)
+
+
 def classify_task_heuristic(
     text: str,
     *,
@@ -142,24 +184,25 @@ def _abundant_other_pool(quota_snap: QuotaSnapshot | None, cur_pool: str, cur_pc
     return best
 
 
-# 官方 Antigravity 模型真实能力等级（从高到低）：
-# - Gemini 池：Gemini 4 Neon（顶配旗舰推理） > Gemini 4 Carbon（前沿重型） > Gemini Helium（高能效快速主力） > Gemini 4 Hydrogen（轻量极速执行）
+# 官方 Antigravity 现役模型等级（从高到低）：
+# - Gemini 池：Gemini 4 Neon（顶配旗舰推理） > Gemini 4 Carbon（前沿重型） > Gemini Helium（最新轻量高速主力）
+#   （Gemini Hydrogen 已被 Helium 迭代，不参与自动路由）
 # - Claude 池：Claude Opus 5.5（旗舰推理） > Claude Sonnet 5.5（均衡主力）
 _AUTO_STRATEGY_PREFIXES: dict[str, dict[str, tuple[str, ...]]] = {
     "balanced": {
-        "casual": ("gemini-hydrogen", "gemini-helium", "claude-sonnet"),
-        "standard": ("gemini-helium", "gemini-carbon", "gemini-hydrogen", "claude-sonnet"),
+        "casual": ("gemini-helium", "claude-sonnet"),
+        "standard": ("gemini-carbon", "gemini-helium", "claude-sonnet"),
         "deep": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium", "claude-sonnet"),
     },
     "economy": {
-        "casual": ("gemini-hydrogen", "gemini-helium", "claude-sonnet"),
-        "standard": ("gemini-hydrogen", "gemini-helium", "claude-sonnet"),
-        "deep": ("gemini-helium", "gemini-carbon", "gemini-neon", "claude-sonnet"),
+        "casual": ("gemini-helium", "claude-sonnet"),
+        "standard": ("gemini-helium", "claude-sonnet"),
+        "deep": ("gemini-carbon", "gemini-neon", "gemini-helium", "claude-sonnet"),
     },
     "quality": {
-        "casual": ("gemini-helium", "gemini-carbon", "gemini-neon", "claude-sonnet"),
-        "standard": ("gemini-carbon", "gemini-neon", "claude-opus", "gemini-helium", "claude-sonnet"),
-        "deep": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium", "claude-sonnet"),
+        "casual": ("gemini-carbon", "gemini-helium", "claude-sonnet"),
+        "standard": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium"),
+        "deep": ("gemini-neon", "gemini-carbon", "claude-opus", "gemini-helium"),
     },
 }
 
@@ -259,6 +302,8 @@ def decide_dynamic_model(
     d2_used: bool = False,
     d2_complexity: str = "",
     d2_confidence: float = 0.0,
+    d2_effort: str = "",
+    d2_effort_confidence: float = 0.0,
     auto_strategy: str = "balanced",
     dynamic_effort_enabled: bool = True,
     deep_model: str = "",
@@ -352,15 +397,48 @@ def decide_dynamic_model(
             default_effort="medium",
         )
 
-    # 3) 全模式通用动态思考强度（默认以 Medium 为中枢，按任务自动调低至 Low 或调高至 High/XHigh，同家族保留热窗）
+    # 3) 两阶段解耦：模型等级路由完成后，再根据本轮任务难度独立调整思考强度（默认中度 Medium，按难度调低 Low 或调高 High/XHigh）
     effort_applied = ""
+    effort_bucket = "medium"
     if dynamic_effort_enabled:
+        if d2_used and d2_effort in ("low", "medium", "high"):
+            e_conf = float(d2_effort_confidence or 0.0)
+            if d2_effort == "high" and e_conf < float(deep_threshold):
+                effort_bucket = "medium"
+            else:
+                effort_bucket = d2_effort
+        else:
+            # 未显式提供 d2_effort 时：结合本地难度启发式独立评估（短句闲聊降 Low、高难推理升 High、其余默认 Medium）
+            h_eff, h_conf = classify_effort_heuristic(
+                user_text,
+                has_images=has_images,
+                need_web_search=need_web_search,
+                boost_on_media_search=boost_on_media_search,
+            )
+            if h_eff == "high" and h_conf < float(deep_threshold):
+                h_eff = "medium"
+            # 若 Decision 2 已判定路由等级但未单独返回 d2_effort：
+            # - 高置信 deep 且有推理负载 -> 升至 high；
+            # - 判定为 standard 或低置信 deep -> 保底中度 medium（避免因短句被误压成 low）；
+            # - 判定为 casual 且极简短句 -> 降至 low，较长有内容的闲聊保中度 medium。
+            if d2_used and d2_complexity == "deep" and float(d2_confidence or 0.0) >= float(deep_threshold):
+                effort_bucket = "high" if (h_eff != "low" or len((user_text or "").strip()) >= 12) else "medium"
+            elif d2_used and d2_complexity in ("standard", "deep"):
+                effort_bucket = "high" if h_eff == "high" else "medium"
+            elif d2_used and d2_complexity == "casual":
+                effort_bucket = "low" if h_eff == "low" else "medium"
+            else:
+                effort_bucket = h_eff
+
+        if boost_on_media_search and (has_images or need_web_search) and effort_bucket == "low":
+            effort_bucket = "medium"
+
         target_eff_map = {
-            "casual": casual_effort,
-            "standard": standard_effort,
-            "deep": deep_effort,
+            "low": casual_effort,
+            "medium": standard_effort,
+            "high": deep_effort,
         }
-        desired_eff = str(target_eff_map.get(task_level) or "medium").strip().lower()
+        desired_eff = str(target_eff_map.get(effort_bucket) or "medium").strip().lower()
         if desired_eff != "keep":
             adjusted = resolve_effort_variant(chosen, desired_eff, catalog)
             if adjusted:
@@ -423,8 +501,10 @@ def decide_dynamic_model(
     level_cn = {"casual": "日常闲聊", "standard": "常规问答", "deep": "深度任务"}.get(task_level, task_level)
     src_cn = {"decision2": "D2", "heuristic": "规则", "fixed": "固定"}.get(source, source)
     reason_parts: list[str] = []
-    if clean_mode in ("dual", "auto") or dynamic_effort_enabled:
+    if clean_mode in ("dual", "auto"):
         reason_parts.append(f"{src_cn}:{level_cn}({confidence:.2f})")
+    if dynamic_effort_enabled and effort_applied:
+        reason_parts.append(f"思考:{effort_applied}")
     if quota_saver_triggered and quota_saver_detail:
         reason_parts.append(f"省电:{quota_saver_detail}")
     reason = " · ".join(reason_parts)

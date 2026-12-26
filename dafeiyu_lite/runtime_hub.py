@@ -2501,6 +2501,8 @@ class RuntimeHub:
                             d2_used=bool(preflight_dec.used),
                             d2_complexity=preflight_dec.task_complexity,
                             d2_confidence=preflight_dec.complexity_confidence,
+                            d2_effort=preflight_dec.thinking_effort,
+                            d2_effort_confidence=preflight_dec.effort_confidence,
                             auto_strategy=self.config.dynamic_auto_strategy,
                             dynamic_effort_enabled=bool(self.config.dynamic_effort_enabled),
                             deep_model=self.config.dynamic_deep_model,

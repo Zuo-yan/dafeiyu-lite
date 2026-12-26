@@ -6058,9 +6058,15 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
     grid-template-columns: minmax(0, 1fr);
   }
   #models-sub-dispatch {
-    padding-bottom: 108px;
+    padding-bottom: 112px;
   }
-  .dispatch-save-bar {
+  .dispatch-save-bar:not(.has-changes) {
+    position: static;
+    box-shadow: none;
+    background: var(--bg-cream);
+    border-style: dashed;
+  }
+  .dispatch-save-bar.has-changes {
     bottom: calc(var(--dock-h, 66px) + 10px);
     padding: 11px 13px;
   }

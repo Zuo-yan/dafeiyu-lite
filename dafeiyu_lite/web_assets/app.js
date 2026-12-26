@@ -390,15 +390,15 @@ const DISPATCH_MODE_LABELS = {
   auto: '全权智能调度',
 };
 
-// 官方 Antigravity 模型真实能力等级（从高到低）：
-// Gemini 池：Neon（旗舰推理） > Carbon（前沿重型） > Helium（高能效主力） > Hydrogen（轻量极速）
+// 官方 Antigravity 现役模型能力等级（从高到低）：
+// Gemini 池：Neon（旗舰推理） > Carbon（前沿重型） > Helium（最新轻量高速主力）；Hydrogen 已被 Helium 迭代，不参与自动路由
 // Claude 池：Opus 5.5（旗舰推理） > Sonnet 5.5（均衡主力）
 const MODEL_FAMILY_RANK = [
   { prefix: 'gemini-neon', rank: 10, badge: '旗舰推理' },
   { prefix: 'gemini-carbon', rank: 20, badge: '前沿重型' },
   { prefix: 'gemini-argon', rank: 25, badge: '企业旗舰' },
   { prefix: 'gemini-helium', rank: 30, badge: '高能效主力' },
-  { prefix: 'gemini-hydrogen', rank: 40, badge: '轻量极速' },
+  { prefix: 'gemini-hydrogen', rank: 90, badge: '已迭代旧版' },
   { prefix: 'claude-opus', rank: 10, badge: '旗舰推理' },
   { prefix: 'claude-sonnet', rank: 20, badge: '均衡主力' },
 ];
@@ -415,31 +415,31 @@ const AUTO_STRATEGY_META = {
   balanced: {
     label: '均衡陪伴',
     tag: '推荐',
-    desc: '闲聊用 Hydrogen 轻量快回，常规用 Helium 均衡，深度升 Neon 旗舰',
+    desc: '闲聊 Helium · 常规 Carbon · 深度 Neon，选定后再按难度调思考',
     prefixes: {
-      casual: ['gemini-hydrogen', 'gemini-helium', 'claude-sonnet'],
-      standard: ['gemini-helium', 'gemini-carbon', 'gemini-hydrogen', 'claude-sonnet'],
+      casual: ['gemini-helium', 'claude-sonnet'],
+      standard: ['gemini-carbon', 'gemini-helium', 'claude-sonnet'],
       deep: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium', 'claude-sonnet'],
     },
   },
   economy: {
     label: '省额续航',
     tag: '省额度',
-    desc: '日常与常规优先走 Hydrogen 轻量省额，仅深度难题升 Helium 高能效',
+    desc: '日常与常规主力走 Helium 省额，深度重活升 Carbon 前沿',
     prefixes: {
-      casual: ['gemini-hydrogen', 'gemini-helium', 'claude-sonnet'],
-      standard: ['gemini-hydrogen', 'gemini-helium', 'claude-sonnet'],
-      deep: ['gemini-helium', 'gemini-carbon', 'gemini-neon', 'claude-sonnet'],
+      casual: ['gemini-helium', 'claude-sonnet'],
+      standard: ['gemini-helium', 'claude-sonnet'],
+      deep: ['gemini-carbon', 'gemini-neon', 'gemini-helium', 'claude-sonnet'],
     },
   },
   quality: {
     label: '品质旗舰',
     tag: '高质感',
-    desc: '闲聊用 Helium，常规走 Carbon 前沿，深度拉满 Neon 顶配旗舰',
+    desc: '闲聊 Carbon，常规与深度均走 Neon 顶配旗舰（同家族保热窗）',
     prefixes: {
-      casual: ['gemini-helium', 'gemini-carbon', 'gemini-neon', 'claude-sonnet'],
-      standard: ['gemini-carbon', 'gemini-neon', 'claude-opus', 'gemini-helium', 'claude-sonnet'],
-      deep: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium', 'claude-sonnet'],
+      casual: ['gemini-carbon', 'gemini-helium', 'claude-sonnet'],
+      standard: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium'],
+      deep: ['gemini-neon', 'gemini-carbon', 'claude-opus', 'gemini-helium'],
     },
   },
 };
@@ -794,28 +794,29 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
         ? resolveEffortVariantJs(draft.primaryModel, draft.standardEffort, agyCatalog.models)
         : draft.primaryModel;
       const deepDisplayId = draft.deepModel
-        ? (effOn ? resolveEffortVariantJs(draft.deepModel, draft.deepEffort, agyCatalog.models) : draft.deepModel)
+        ? (effOn ? resolveEffortVariantJs(draft.deepModel, draft.standardEffort, agyCatalog.models) : draft.deepModel)
         : '';
+      const dynRangeTag = `动态 ${lowEffLabel}⇄${midEffLabel}⇄${highEffLabel}`;
       stage.innerHTML = `
         <div class="dispatch-stage-grid dual">
           ${renderSlotCardHtml({
             slotKey: 'primary',
             roleTag: '日常闲聊主模型',
             roleHint: effOn
-              ? `默认 ${midEffLabel}，轻闲聊自动调低至 ${lowEffLabel}`
+              ? `路由到此模型后默认 ${midEffLabel}，按难度自动调低/调高`
               : '闲聊陪伴与常规对话固定走此模型与档位',
             modelId: primaryDisplayId || draft.primaryModel,
             backendKey: draft.backend,
             isLive: !primaryChanged && live.mode === 'dual',
             isModified: primaryChanged,
-            effortTag: effOn ? `动态 ${lowEffLabel}⇄${midEffLabel}` : '固定思考档位',
+            effortTag: effOn ? dynRangeTag : '固定思考档位',
             actionLabel: '更换闲聊模型',
           })}
           ${renderSlotCardHtml({
             slotKey: 'deep',
             roleTag: '正经任务强模型',
             roleHint: effOn
-              ? `代码、深度分析、长文自动升舱并调高至 ${highEffLabel}`
+              ? `重活升舱后默认 ${midEffLabel}，高难自动调高至 ${highEffLabel}`
               : '遇到正经重活自动升舱至此模型',
             modelId: deepDisplayId,
             backendKey: 'agy_acp',
@@ -823,21 +824,20 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
             autoLabel: '自动择优旗舰',
             isLive: !deepChanged && live.mode === 'dual' && !!draft.deepModel,
             isModified: deepChanged,
-            effortTag: effOn ? `自动升至 ${highEffLabel}` : '固定思考档位',
+            effortTag: effOn ? dynRangeTag : '固定思考档位',
             actionLabel: '更换任务模型',
           })}
         </div>
       `;
     } else {
-      // 全权智能调度：彻底去锚定！仅选策略倾向（均衡/省额/旗舰），下方三档完全由系统自动排班只读预览
+      // 全权智能调度：两阶段解耦——先按策略选现役模型等级（Helium / Carbon / Neon，不含已迭代 Hydrogen），再按本轮难度独立从 Medium 调低/调高思考强度
       const effOn = draft.effortEnabled;
       const stratKey = AUTO_STRATEGY_META[draft.autoStrategy] ? draft.autoStrategy : 'balanced';
-      const casualEff = effOn ? draft.casualEffort : 'medium';
-      const standardEff = effOn ? draft.standardEffort : 'medium';
-      const deepEff = effOn ? draft.deepEffort : 'medium';
-      const casualPreview = pickAutoCatalogModelJs('casual', draft.primaryModel, agyCatalog.models, casualEff, stratKey);
-      const standardPreview = pickAutoCatalogModelJs('standard', draft.primaryModel, agyCatalog.models, standardEff, stratKey);
-      const deepPreview = pickAutoCatalogModelJs('deep', draft.primaryModel, agyCatalog.models, deepEff, stratKey);
+      const baseEff = effOn ? draft.standardEffort : 'medium';
+      const casualPreview = pickAutoCatalogModelJs('casual', draft.primaryModel, agyCatalog.models, baseEff, stratKey);
+      const standardPreview = pickAutoCatalogModelJs('standard', draft.primaryModel, agyCatalog.models, baseEff, stratKey);
+      const deepPreview = pickAutoCatalogModelJs('deep', draft.primaryModel, agyCatalog.models, baseEff, stratKey);
+      const dynTag = effOn ? `动态 ${lowEffLabel}⇄${midEffLabel}⇄${highEffLabel}` : '默认 Medium';
 
       const strategyButtons = Object.entries(AUTO_STRATEGY_META).map(([key, meta]) => {
         const active = key === stratKey;
@@ -855,8 +855,8 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
       stage.innerHTML = `
         <div class="auto-strategy-panel">
           <div class="auto-strategy-head">
-            <span class="slot-role-tag">全自动调度倾向（无需手动指定型号）</span>
-            <span class="muted" style="font-size:12px;">系统直接从账号实时目录自动匹配三档模型</span>
+            <span class="slot-role-tag">全自动调度倾向（先路由模型等级，再按难度动态调思考）</span>
+            <span class="muted" style="font-size:12px;">仅调度现役 Neon / Carbon / Helium（已跳过旧版 Hydrogen）</span>
           </div>
           <div class="auto-strategy-grid" role="group" aria-label="全自动策略倾向">
             ${strategyButtons}
@@ -865,30 +865,30 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
         <div class="dispatch-stage-grid triple">
           ${renderSlotCardHtml({
             slotKey: 'auto-casual',
-            roleTag: '① 日常闲聊',
-            roleHint: effOn ? `自动调低至 ${lowEffLabel}，快回省额度` : '默认中度思考（Medium）',
+            roleTag: '① 日常闲聊档',
+            roleHint: effOn ? `选定后默认 ${midEffLabel}，极简互动降 ${lowEffLabel}、复杂吐槽保中度` : '默认中度思考（Medium）',
             modelId: casualPreview,
             backendKey: 'agy_acp',
             readonly: true,
-            effortTag: effOn ? `调低 · ${lowEffLabel}` : '默认 Medium',
+            effortTag: dynTag,
           })}
           ${renderSlotCardHtml({
             slotKey: 'auto-standard',
-            roleTag: '② 常规问答',
-            roleHint: `自动按「${AUTO_STRATEGY_META[stratKey].label}」策略走均衡中枢`,
+            roleTag: '② 常规问答档',
+            roleHint: effOn ? `选定后默认 ${midEffLabel}，按问题难度自动调低或调高` : '默认中度思考（Medium）',
             modelId: standardPreview,
             backendKey: 'agy_acp',
             readonly: true,
-            effortTag: effOn ? `中枢 · ${midEffLabel}` : '默认 Medium',
+            effortTag: dynTag,
           })}
           ${renderSlotCardHtml({
             slotKey: 'auto-deep',
-            roleTag: '③ 深度任务',
-            roleHint: effOn ? `自动调高至 ${highEffLabel}，攻克复杂推理` : '默认中度思考（Medium）',
+            roleTag: '③ 深度任务档',
+            roleHint: effOn ? `选定后默认 ${midEffLabel}，高难多步推理自动拉高至 ${highEffLabel}` : '默认中度思考（Medium）',
             modelId: deepPreview,
             backendKey: 'agy_acp',
             readonly: true,
-            effortTag: effOn ? `调高 · ${highEffLabel}` : '默认 Medium',
+            effortTag: dynTag,
           })}
         </div>
       `;
