@@ -138,6 +138,7 @@ class WebUIServer:
         app.router.add_get("/api/memories/backups", self._handle_list_memory_backups)
         app.router.add_post("/api/memories/backups", self._handle_create_memory_backup)
         app.router.add_post("/api/memories/backups/settings", self._handle_memory_backup_settings)
+        app.router.add_post("/api/memories/backups/{name}/cloud/{provider}", self._handle_cloud_backup)
         app.router.add_get("/api/memories/backups/{name}/download", self._handle_download_memory_backup)
         app.router.add_post("/api/memories/backups/{name}/restore", self._handle_restore_memory_backup)
         app.router.add_delete("/api/memories/backups/{name}", self._handle_delete_memory_backup)
@@ -688,11 +689,22 @@ class WebUIServer:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
 
     async def _handle_memory_backup_settings(self, request: web.Request) -> web.Response:
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
         body = await request.json() if request.can_read_body else {}
         try:
             st = self.hub.update_memory_backup_settings(body or {})
             return web.json_response({"ok": True, **st})
         except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_cloud_backup(self, request: web.Request) -> web.Response:
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            await self.hub.upload_memory_snapshot(request.match_info["provider"], request.match_info["name"])
+            return web.json_response({"ok": True, **self.hub.get_memory_backups_status()})
+        except ValueError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
 
     async def _handle_download_memory_backup(self, request: web.Request) -> web.StreamResponse:

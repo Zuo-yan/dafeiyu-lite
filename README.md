@@ -1,6 +1,6 @@
 # 大肥鱼轻量单服务版 (`dafeiyu-lite`)
 
-- **当前版本**：`0.35.3`
+- **当前版本**：`0.36.0`
 - **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `Google AI Plan` 与 `OpenAI GPT Plan`）
 - **内置控制台**：`http://127.0.0.1:18080/`（默认仅监听本机回环，通过 SSH 隧道或可选 Caddy Unix Socket 鉴权代理访问）
 
@@ -8,7 +8,7 @@
 
 ---
 
-## 1. 核心能力 (`v0.35.3`)
+## 1. 核心能力 (`v0.36.0`)
 
 1. **双官方协议后端运行时热切换（Google AI Plan / OpenAI GPT Plan）**：
    - `agy_acp`（Google AI Plan · 官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
@@ -128,3 +128,18 @@ python scripts/export_sticker_manifest.py runtime/dafeiyu_lite.sqlite3 > data/st
 |---|---|---:|---:|---:|---:|
 | `agy_acp` | `gemini-4-neon-low` | 10/10 | 10/10 | 9346 ms | 10751 ms |
 | `codex_app_server` | `codex(low)` | 10/10 | 10/10 | 7028 ms | 10566 ms |
+
+## 把记忆快照备份到 Google Drive 或 Microsoft OneDrive
+
+此功能可选，默认关闭。仅使用服务端配置好的 rclone 连接，控制台不接收网盘凭据。每份快照是**未加密**的压缩文件，可能含私人记忆、摘要和会话标识，请使用自己独享的网盘目录。
+
+1. 在 Linux 服务器安装 rclone（建议 1.60 或更高），以运行大肥鱼的系统用户进入项目目录。若自定义了运行目录，请把下面的 `runtime` 换成实际目录。
+   ```sh
+   umask 077
+   mkdir -p runtime/cloud
+   rclone config --config runtime/cloud/rclone.conf
+   ```
+2. 选择新建连接，按需配置一个或两个。在 Google Drive 选用名称 `gdrive`、类型 `drive`，可选仅访问应用创建文件的 `drive.file` 权限。在 Microsoft OneDrive 选用名称 `onedrive`、类型 `onedrive`，选择自己的驱动器。按提示在浏览器授权。无浏览器服务器可依照 rclone 的远程授权提示操作。使用普通配置文件，限制为服务用户可读写，方便刷新授权。不要上传、分享或提交该文件。
+3. 刷新控制台，在记忆页展开「自动快照、云端备份与还原」。先对指定快照点击上传，确认网盘的 `Dafeiyu/Memory/` 中出现文件。每次上传生成独立副本。配置检测只检查工具和连接类型，实际授权以上传结果为准。
+4. 需要自动上传时，同时勾选每日自动保存和目标网盘，点击「保存备份策略」。从下一份新生成的每日快照开始上传全部作用域的记忆，不附带原始聊天记录。手动快照、还原保护快照不会自动上传。失败后可从快照列表手动重试。本地保留策略不清理网盘文件。
+5. 恢复时从网盘下载所需的 `.json.gz`，在记忆页选择备份文件导入，建议先使用安全合并。上传限制与导入一致，压缩文件最多 12 MiB，解压后最多 24 MiB。
