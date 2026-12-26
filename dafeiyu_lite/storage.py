@@ -341,6 +341,7 @@ class LiteStore:
                     content TEXT NOT NULL,
                     image_note TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
+                    turn_id INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (scope_key, msg_id)
                 );
 
@@ -531,6 +532,9 @@ class LiteStore:
                 "CREATE INDEX IF NOT EXISTS idx_memories_scope_tier "
                 "ON memories(scope_key, status, tier ASC, importance DESC, updated_at DESC, id DESC)"
             )
+            if not any(row["name"] == "turn_id" for row in db.execute("PRAGMA table_info(ref_index)")):
+                db.execute("ALTER TABLE ref_index ADD COLUMN turn_id INTEGER NOT NULL DEFAULT 0")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_refs_turn ON ref_index(turn_id) WHERE turn_id > 0")
             turn_cols = {row["name"] for row in db.execute("PRAGMA table_info(turns)").fetchall()}
             if "media_files" not in turn_cols:
                 db.execute("ALTER TABLE turns ADD COLUMN media_files TEXT NOT NULL DEFAULT ''")
@@ -638,6 +642,7 @@ class LiteStore:
         exclude_recall: bool = False,
         sticker: str = "",
         created_at: float | None = None,
+        message_refs: Sequence[tuple[str, str, str]] = (),
     ) -> None:
         ts = time.time() if created_at is None else float(created_at)
         clean_media = [
@@ -673,15 +678,15 @@ class LiteStore:
             )
             if not exclude_recall and not clean_media and not reply_to_msg_id:
                 self.index_turn_detail(db, inserted.lastrowid, scope_key, role, content, image_note, sender_id)
-            if msg_id:
-                db.execute(
-                    """
-                    INSERT OR REPLACE INTO ref_index (
-                        scope_key, msg_id, sender_label, content, image_note, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (scope_key, msg_id, sender_label or role, "" if exclude_recall else content,
-                     "" if exclude_recall else image_note, ts),
+            # 连发按一轮记忆，但 QQ 可逐句引用。原始 id 和 REFIDX 必须共用同一条隐私规则。
+            refs = message_refs or ([(msg_id, content, image_note)] if msg_id else [])
+            if refs:
+                db.executemany(
+                    """INSERT OR IGNORE INTO ref_index
+                       (scope_key, msg_id, sender_label, content, image_note, created_at, turn_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    [(scope_key, key, sender_label or role, "" if exclude_recall else body,
+                      "" if exclude_recall else note, ts, inserted.lastrowid) for key, body, note in refs if key],
                 )
 
     def recent_turns(self, scope_key: str, limit: int = 12) -> list[TurnRecord]:
