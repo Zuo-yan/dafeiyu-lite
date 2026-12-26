@@ -6,10 +6,11 @@
   'use strict';
 
   const STORAGE_KEY = 'dafeiyu-md3-theme';
+  const RAIL_STORAGE_KEY = 'dafeiyu-g-rail-collapsed';
   const VALID_MODES = ['auto', 'light', 'dark'];
   const THEME_META_COLOR = {
-    light: '#FAF9FF',
-    dark: '#121318',
+    light: '#F0F4F9',
+    dark: '#131314',
   };
   const MODE_LABELS = {
     auto: '跟随系统',
@@ -31,6 +32,7 @@
     '.picker-family-card',
     '.model-slot-card:not(.is-readonly)',
     '.theme-seg-btn',
+    '#btn-rail-toggle',
     '#btn-quick-nav',
     '#btn-theme-cycle',
   ].join(', ');
@@ -102,14 +104,43 @@
     return { mode: safeMode, resolved };
   }
 
+  function readRailCollapsed() {
+    try {
+      return window.localStorage.getItem(RAIL_STORAGE_KEY) === '1';
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function applyRailCollapsed(collapsed, persist) {
+    root.classList.toggle('g-rail-collapsed', !!collapsed);
+    if (persist) {
+      try {
+        window.localStorage.setItem(RAIL_STORAGE_KEY, collapsed ? '1' : '0');
+      } catch (_err) {
+        /* 忽略存储失败 */
+      }
+    }
+    const toggleBtn = document.getElementById('btn-rail-toggle');
+    if (toggleBtn) {
+      const label = collapsed ? '展开导航栏' : '收起导航栏';
+      toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      toggleBtn.setAttribute('title', label);
+      toggleBtn.setAttribute('aria-label', label);
+    }
+  }
+
   // 首帧零闪烁同步初始化
   const initialMode = readStoredMode();
   applyTheme(initialMode, false);
+  applyRailCollapsed(readRailCollapsed(), false);
 
   window.DafeiyuTheme = {
     getMode: () => root.dataset.themeMode || 'auto',
     getResolved: () => root.dataset.theme || resolveTheme('auto'),
     setMode: (mode) => applyTheme(mode, true),
+    isRailCollapsed: () => root.classList.contains('g-rail-collapsed'),
+    setRailCollapsed: (c) => applyRailCollapsed(!!c, true),
   };
 
   function bindTopbarScroll() {
@@ -173,6 +204,14 @@
   function initDomBindings() {
     const mode = root.dataset.themeMode || readStoredMode();
     syncThemeControls(mode, resolveTheme(mode));
+    applyRailCollapsed(root.classList.contains('g-rail-collapsed'), false);
+
+    const railBtn = document.getElementById('btn-rail-toggle');
+    if (railBtn) {
+      railBtn.addEventListener('click', () => {
+        applyRailCollapsed(!root.classList.contains('g-rail-collapsed'), true);
+      });
+    }
 
     const cycleBtn = document.getElementById('btn-theme-cycle');
     if (cycleBtn) {

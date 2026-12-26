@@ -1,10 +1,22 @@
 {
-  "current_version": "0.34.0",
+  "current_version": "0.35.0",
   "releases": [
+    {
+      "version": "0.35.0",
+      "date": "2026-12-26",
+      "tag": "最新",
+      "title": "升级为纯正 Google Workspace / Gemini 官方工作台外壳与可折叠导航抽屉",
+      "highlights": [
+        "重构桌面端整体架构：左侧 248px Google M3 Navigation Drawer（一键折叠为 72px 图标轨并持久化状态），主内容区为纯白圆角画布嵌于 #F0F4F9 外壳（深色 #131314 外壳嵌 #1B1C1D 画布）",
+        "顶栏升级为居中宽药丸搜索栏（Ctrl K 快速跳转）、无边框 40px 圆形工具按钮与 Google 四色环头像",
+        "全面切换至纯正 Google 官方色板（主蓝 #0B57D0 / 天蓝激活胶囊 #C2E7FF / 深色 #A8C7FA / #004A77），彻底移除彩虹 KPI 色块、46 处装饰性虚线边框与每页漫画插画横幅，统一中性白底/深灰卡片与 28px 圆形图标徽章",
+        "按钮升级为 Google 蓝药丸 / Outlined 细边按钮，分段标签升级为底部 3px 蓝条 Primary Tabs，进度条统一为 4px 极简线性指示条，并同步更新登录页 login.css 色板（web_auth.py 零改动）"
+      ]
+    },
     {
       "version": "0.34.0",
       "date": "2026-12-26",
-      "tag": "最新",
+      "tag": "重构",
       "title": "基于 Google Material Design 3 全面重构全站视觉体系与深浅色主题",
       "highlights": [
         "参考官方开源项目 material-components/material-web (Apache-2.0) 引入完整 --md-sys-* 设计令牌体系（Seed #3B5BA9 鲸羽蓝紫），覆盖 Light / Dark 双套色阶、5 级 Surface 阶梯、Elevation 层级、Shape 圆角与 Emphasized 动效曲线",
