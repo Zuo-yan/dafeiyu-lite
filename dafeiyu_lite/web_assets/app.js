@@ -18,6 +18,19 @@ const TAB_TITLES = {
   changelog: '版本更新记录',
 };
 
+const COVER_COPY = {
+  overview: ['Overview', '运行总览', '查看引擎、订阅余量与两地时间。'],
+  models: ['Engine', '模型与接口', '切换推理引擎，管理路由、审核与接口凭据。'],
+  cognition: ['Profile', '认知与印象', '看看她眼中的你，调整陪伴方式。'],
+  persona: ['Persona', '人设工坊', '写下大肥鱼的性格、语气和故事。'],
+  stickers: ['Stickers', '表情收藏', '整理表情、情绪标签和适用场景。'],
+  memories: ['Memory', '记忆与上下文', '回顾对话，整理值得记住的事。'],
+  integrations: ['Extensions', '拓展中心', '为大肥鱼接入音乐、游戏、天气与更多日常。'],
+  sandbox: ['Playground', '试聊沙箱', '在这里测试新设定，不会向 QQ 发消息。'],
+  guardrails: ['Safety', '合规与护栏', '管理访问边界、请求频率和回复策略。'],
+  changelog: ['Changelog', '更新日志', '从第一篇手账开始，回顾每一次变化。'],
+};
+
 const state = {
   activeTab: 'overview',
   modelsSubtab: 'dispatch',
@@ -48,7 +61,7 @@ const state = {
   historyLoading: false,
   historyRequestId: 0,
   intCatalog: null,
-  intCatalogFilter: 'all',
+  intCatalogFilter: 'available',
   intHostLocation: '',
   intRegionDefs: {},
   cascaderCache: {},
@@ -212,14 +225,17 @@ async function api(url, opts = {}) {
 function setMobileSidebar(open) {
   const sidebar = $('sidebar');
   const mobile = window.matchMedia('(max-width: 900px)').matches;
+  const host = mobile ? document.body : $('nav-slot');
+  if (sidebar.parentElement !== host) host.append(sidebar);
   if (!open && mobile && sidebar.contains(document.activeElement)) $('btn-mobile-menu').focus();
   sidebar.classList.toggle('open', open);
   sidebar.inert = mobile && !open;
   $('btn-mobile-menu').setAttribute('aria-expanded', String(open));
   if (open) sidebar.querySelector('.nav-item.active').focus();
+  document.querySelector('.app-shell').inert = mobile && open;
   if (open) {
     $('backdrop').classList.add('open');
-  } else if (!$('sticker-drawer').classList.contains('open') && !$('confirm-modal').classList.contains('open')) {
+  } else if (!document.querySelector('.drawer.open, .modal-wrap.open')) {
     $('backdrop').classList.remove('open');
   }
   window.DafeiyuPet?.onBackdropChange?.();
@@ -252,7 +268,24 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     else el.removeAttribute('aria-current');
   });
   $(`tab-${tabName}`).classList.add('active');
-  $('page-title').textContent = TAB_TITLES[tabName];
+  const [code, title, deck] = COVER_COPY[tabName];
+  document.body.dataset.page = tabName;
+  const direct = document.querySelector(`[data-jump-tab="${tabName}"]`);
+  for (const btn of $('phone-dock').children) {
+    if (btn === (direct || $('btn-mobile-menu'))) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  }
+  $('console-controls').open = false;
+  $('page-number').textContent = String(Object.keys(COVER_COPY).indexOf(tabName) + 1).padStart(2, '0');
+  $('page-code').textContent = code;
+  $('page-title').textContent = title;
+  $('page-deck').textContent = deck;
+  const cover = document.querySelector('.cover-copy');
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    cover.animate([{opacity: 0, transform: 'translateY(6px)'}, {opacity: 1, transform: 'none'}],
+                  {duration: 200, easing: 'ease-out'});
+  }
+  document.title = title + ' · 大肥鱼 Lite';
   if (updateHash && window.location.hash !== `#${tabName}`) {
     history.pushState(null, '', `#${tabName}`);
   }
@@ -269,7 +302,7 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
   if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
-  if (tabName !== 'integrations') stopAllQrPolls();
+  if (tabName !== 'integrations' && state.activeIntDrawerId) closeIntegrationDrawer();
   if (tabName === 'integrations') {
     loadIntegrations();
     loadIntegrationCatalog(false);
@@ -602,6 +635,8 @@ function renderSpacetime(st) {
 /* ==================== 状态刷新与动作 ==================== */
 async function refreshAll({ silent = false } = {}) {
   const request = ++state.statusRequest;
+  $('btn-refresh-all').disabled = true;
+  document.querySelector('.topbar').setAttribute('aria-busy', 'true');
   const refreshBtn = $('btn-refresh-all');
   const svg = refreshBtn.querySelector('svg');
   svg?.classList.add('spin');
@@ -621,6 +656,8 @@ async function refreshAll({ silent = false } = {}) {
 
     $('hdr-version').textContent = `v${s.version}`;
     if ($('nav-changelog-ver')) $('nav-changelog-ver').textContent = `v${s.version}`;
+    $('console-controls').dataset.gateway = s.qq_ready ? 'online' : 'local';
+    $('console-controls').querySelector('summary').title = s.qq_ready ? 'QQ 网关在线 · 工作台设置' : '仅 WebUI 模式 · 工作台设置';
     const qqEl = $('hdr-qq');
     qqEl.innerHTML = `<span class="dot ${s.qq_ready ? 'ok' : 'warn'}"></span>${s.qq_ready ? 'QQ 网关在线' : '仅 WebUI 模式'}`;
     qqEl.className = `badge ${s.qq_ready ? 'ok' : 'warn'}`;
@@ -664,14 +701,24 @@ async function refreshAll({ silent = false } = {}) {
     $('sync-time').textContent = new Date().toLocaleTimeString('zh-CN', {hour12: false}) + ' 更新';
     renderRoutingHealth(s.recent_metrics || []);
     renderMetrics(s.recent_metrics || []);
+    const oldScope = state.selectedScope;
     renderScopes(s.scopes || []);
+    if (state.activeTab === 'memories' && oldScope !== state.selectedScope) loadScopeData();
     renderModelsSummary();
 
     if (!silent) showToast('控制台状态已同步', 'ok');
   } catch (e) {
-    showToast(`状态加载失败：${e.message}`, 'err');
+    if (request === state.statusRequest) {
+      $('console-controls').dataset.gateway = 'error';
+      $('sync-time').textContent = state.status ? '同步失败，显示上次数据' : '未能连接服务';
+      showToast(`状态加载失败：${e.message}`, 'err');
+    }
   } finally {
-    svg?.classList.remove('spin');
+    if (request === state.statusRequest) {
+      refreshBtn.disabled = false;
+      document.querySelector('.topbar').removeAttribute('aria-busy');
+      svg?.classList.remove('spin');
+    }
   }
 }
 
@@ -2129,9 +2176,9 @@ function applyGuardrailFields(g) {
   if ($('gr-consolidate-min-chars')) $('gr-consolidate-min-chars').value = g.consolidate_min_chars ?? 8000;
   if ($('gr-consolidation-model')) $('gr-consolidation-model').value = g.consolidation_model || '';
   $('gr-bot-loc').value = g.bot_location_label || '';
-  $('gr-bot-tz').value = g.bot_timezone || 'America/Los_Angeles';
+  setTimezoneField('gr-bot-tz', g.bot_timezone || 'America/Los_Angeles');
   $('gr-user-loc').value = g.user_location_label || '';
-  $('gr-user-tz').value = g.user_timezone || 'Asia/Shanghai';
+  setTimezoneField('gr-user-tz', g.user_timezone || 'Asia/Shanghai');
   if ($('gr-proactive-festival-enabled')) $('gr-proactive-festival-enabled').checked = g.proactive_festival_enabled !== false;
   if ($('gr-proactive-festival-hour')) $('gr-proactive-festival-hour').value = g.proactive_festival_hour ?? 9;
   if (state.status?.spacetime?.note) {
@@ -2834,11 +2881,50 @@ async function sendSandbox() {
 }
 
 /* ==================== 事件绑定初始化 ==================== */
+function setTimezoneField(id, value) {
+  const input = $(id);
+  const preset = $(id + '-preset');
+  input.value = value;
+  preset.value = [...preset.options].some(option => option.value === value) ? value : '';
+  input.hidden = !!preset.value;
+}
+
 function bindEvents() {
-  // 侧边栏导航
+  for (const id of ['gr-bot-tz', 'gr-user-tz']) {
+    const input = $(id);
+    const preset = $(id + '-preset');
+    preset.append($('tz-presets').content.cloneNode(true));
+    preset.addEventListener('change', () => {
+      input.hidden = !!preset.value;
+      if (preset.value) input.value = preset.value;
+      else input.select();
+    });
+  }
+  const controls = $('console-controls');
+  document.addEventListener('pointerdown', e => {
+    if (!controls.contains(e.target)) controls.open = false;
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && controls.open) {
+      controls.open = false;
+      controls.querySelector('summary').focus();
+    }
+  });
+  $('catalog-region').addEventListener('change', () => renderIntegrationCatalog(state.intCatalog));
+  // 电脑横向导航与手机底部常用入口
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
+  const dock = $('phone-dock');
+  for (const tab of ['overview', 'sandbox', 'integrations', 'memories']) {
+    const nav = document.querySelector(`.nav-item[data-tab="${tab}"]`);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.jumpTab = tab;
+    btn.append(nav.querySelector('svg').cloneNode(true), nav.querySelector('span').cloneNode(true));
+    btn.addEventListener('click', () => switchTab(tab));
+    dock.insertBefore(btn, $('btn-mobile-menu'));
+  }
   $('btn-mobile-menu').addEventListener('click', () => setMobileSidebar(true));
   $('btn-refresh-all').addEventListener('click', () => refreshAll());
 
@@ -2873,9 +2959,6 @@ function bindEvents() {
   });
   $('btn-refresh-quota').addEventListener('click', refreshQuota);
   $('btn-reset-sessions').addEventListener('click', resetSessions);
-  $('btn-quick-models')?.addEventListener('click', () => switchTab('models'));
-  $('btn-quick-persona').addEventListener('click', () => switchTab('persona'));
-  $('btn-quick-stickers').addEventListener('click', () => switchTab('stickers'));
   $('btn-quick-sandbox').addEventListener('click', () => switchTab('sandbox'));
 
   // 模型与接口：页内子标签 & 审校与联网独立保存
@@ -3089,12 +3172,16 @@ function bindEvents() {
   $('btn-int-catalog-refresh')?.addEventListener('click', () => loadIntegrationCatalog(true));
   $('btn-int-plugin-upload')?.addEventListener('click', uploadPluginZip);
   $('btn-int-plugin-install-url')?.addEventListener('click', installPluginFromUrl);
+  $('catalog-search').addEventListener('input', () => renderIntegrationCatalog(state.intCatalog));
   $('int-catalog-filters')?.addEventListener('click', (e) => {
     const pill = e.target.closest('[data-int-filter]');
     if (!pill) return;
-    state.intCatalogFilter = pill.dataset.intFilter || 'all';
-    document.querySelectorAll('#int-catalog-filters .filter-pill').forEach((el) => {
+    state.intCatalogFilter = pill.dataset.intFilter;
+    $('catalog-search').value = '';
+    $('catalog-region').value = '';
+    document.querySelectorAll('#int-catalog-filters button').forEach((el) => {
       el.classList.toggle('active', el === pill);
+      el.setAttribute('aria-pressed', String(el === pill));
     });
     renderIntegrationCatalog(state.intCatalog);
   });
@@ -3118,7 +3205,15 @@ function bindEvents() {
   $('btn-close-int-drawer')?.addEventListener('click', closeIntegrationDrawer);
   $('btn-int-drawer-cancel')?.addEventListener('click', closeIntegrationDrawer);
   $('btn-int-drawer-save')?.addEventListener('click', () => {
-    if (state.activeIntDrawerId) saveIntegrationCard(state.activeIntDrawerId);
+    if (state.activeIntDrawerId) {
+      const save = $('btn-int-drawer-save');
+      save.disabled = true;
+      save.textContent = '保存中…';
+      saveIntegrationCard(state.activeIntDrawerId).finally(() => {
+        save.disabled = false;
+        save.textContent = '保存配置';
+      });
+    }
   });
   $('btn-int-drawer-test')?.addEventListener('click', () => {
     if (state.activeIntDrawerId) testIntegrationCard(state.activeIntDrawerId);
@@ -3169,8 +3264,19 @@ function bindEvents() {
     }
   });
   $('integrations-catalog-grid')?.addEventListener('click', (e) => {
+    const settings = e.target.closest('[data-cat-open]');
+    if (settings) { openIntegrationDrawer(settings.dataset.catOpen); return; }
     const instBtn = e.target.closest('[data-cat-install]');
-    if (instBtn) { installCatalogPlugin(instBtn.dataset.catInstall); return; }
+    if (instBtn) {
+      const label = instBtn.textContent;
+      instBtn.disabled = true;
+      instBtn.textContent = '正在校验…';
+      installCatalogPlugin(instBtn.dataset.catInstall).finally(() => {
+        instBtn.disabled = false;
+        instBtn.textContent = label;
+      });
+      return;
+    }
     const rmBtn = e.target.closest('[data-cat-uninstall]');
     if (rmBtn) { uninstallIntegrationPlugin(rmBtn.dataset.catUninstall); }
   });
@@ -3251,10 +3357,11 @@ function bindEvents() {
   $('btn-confirm-ok').addEventListener('click', () => closeConfirm(true));
 
   document.addEventListener('keydown', (e) => {
+    if ($('quick-nav').open) return;
     if (e.key === 'Tab') {
       const layer = [$('confirm-modal'), $('integration-drawer'), $('sticker-drawer'), $('sidebar')].find((el) => el?.classList.contains('open'));
       if (layer) {
-        const controls = [...layer.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')].filter((el) => el.getClientRects().length);
+        const controls = [...layer.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')].filter((el) => el.getClientRects().length);
         const first = controls[0], last = controls[controls.length - 1];
         if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
         if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
@@ -3446,12 +3553,12 @@ function renderIntegrations(data) {
     $('nav-integrations-cnt').textContent = installedCount ? `${enabledCount}/${installedCount}` : '0';
   }
   if ($('int-installed-summary')) {
-    $('int-installed-summary').textContent = `已装 ${installedCount} · 启用 ${enabledCount}`;
+    $('int-installed-summary').textContent = String(installedCount);
   }
   const listEl = $('integrations-list');
   if (listEl) {
     if (!items.length) {
-      listEl.innerHTML = '<div class="empty-state">暂未安装任何拓展功能，可在下方「可选拓展功能」按需点击安装。</div>';
+      listEl.innerHTML = '<div class="empty-state">还没有安装拓展，前往「发现拓展」挑选。</div>';
     } else {
       listEl.innerHTML = items.map((it) => {
         const sid = esc(it.service_id);
@@ -3527,7 +3634,7 @@ function renderIntegrations(data) {
       const songPart = np.artist ? `${np.artist}《${np.title}》` : `《${np.title}》`;
       $('int-np-status').textContent = `当前感知到主人正在播放${appPart}：${songPart}`;
     } else {
-      $('int-np-status').textContent = '当前暂无实时播放上报（后续接入网易云/Spotify/本机小助手后自动实时展示）';
+      $('int-np-status').textContent = '当前暂无实时播放上报（接入本机小助手后自动实时展示）';
     }
   }
 }
@@ -3572,7 +3679,7 @@ function copyIntegrationGuideText(text) {
   if (!val) return;
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     navigator.clipboard.writeText(val).then(
-      () => toast('已复制到剪贴板', 'ok'),
+      () => showToast('已复制到剪贴板', 'ok'),
       () => fallbackCopyGuideText(val)
     );
     return;
@@ -3589,11 +3696,12 @@ function fallbackCopyGuideText(val) {
     ta.style.left = '-9999px';
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
-    document.body.removeChild(ta);
-    toast('已复制到剪贴板', 'ok');
+    let copied;
+    try { copied = document.execCommand('copy'); } finally { ta.remove(); }
+    if (!copied) throw new Error('复制未获允许');
+    showToast('已复制到剪贴板', 'ok');
   } catch {
-    toast(`请手动复制：${val}`, 'warn');
+    showToast(`请手动复制：${val}`, 'err');
   }
 }
 
@@ -3613,11 +3721,11 @@ function switchIntegrationDrawerTab(tab, focusInput = false) {
   if (cfgPanel) cfgPanel.hidden = target !== 'config';
   if (guidePanel) guidePanel.hidden = target !== 'guide';
   if (focusInput && target === 'config' && cfgPanel) {
-    body.scrollTo({ top: 0, behavior: 'smooth' });
-    const targetEl = cfgPanel.querySelector('[data-int-qr-start]') || cfgPanel.querySelector('input[data-int-sec-key]');
+    body.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    const targetEl = cfgPanel.querySelector('[data-int-qr-start]') || cfgPanel.querySelector('input[data-int-sec-key], input[data-int-cfg-key="client_id"]');
     if (targetEl) setTimeout(() => targetEl.focus(), 80);
   } else if (focusInput && target === 'guide') {
-    body.scrollTo({ top: 0, behavior: 'smooth' });
+    body.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   }
 }
 
@@ -3807,6 +3915,13 @@ function renderIntegrationDrawer(it) {
         ` : ''}
       </div>
 
+      ${cfgInputs ? `
+        <div class="int-drawer-section">
+          <h4 class="int-drawer-section-title">参数配置</h4>
+          <div class="integration-form-body">${cfgInputs}</div>
+        </div>
+      ` : ''}
+
       ${showAuthSection ? `
         <div class="int-drawer-section">
           <div class="row-between" style="gap:8px; flex-wrap:wrap;">
@@ -3853,13 +3968,6 @@ function renderIntegrationDrawer(it) {
         </div>
       ` : ''}
 
-      ${cfgInputs ? `
-        <div class="int-drawer-section">
-          <h4 class="int-drawer-section-title">参数配置</h4>
-          <div class="integration-form-body">${cfgInputs}</div>
-        </div>
-      ` : ''}
-
       <div class="int-drawer-section">
         <h4 class="int-drawer-section-title">实时状态与开放能力</h4>
         <div id="int-drawer-usage" class="int-usage-box tabular">${esc(formatIntegrationUsageText(it.usage))}</div>
@@ -3882,6 +3990,8 @@ function openIntegrationDrawer(serviceId, initialTab = 'config') {
   const it = (state.intItems || []).find((x) => x.service_id === serviceId);
   if (!it) return;
   stopAllQrPolls();
+  state.integrationOpener = document.activeElement;
+  $('int-drawer-body').scrollTop = 0;
   state.activeIntDrawerId = serviceId;
   state.activeIntDrawerTab = (initialTab === 'guide' && it.setup_guide) ? 'guide' : 'config';
   renderIntegrationDrawer(it);
@@ -3897,7 +4007,12 @@ function openIntegrationDrawer(serviceId, initialTab = 'config') {
 
 function closeIntegrationDrawer() {
   stopAllQrPolls();
+  const sid = state.activeIntDrawerId;
   state.activeIntDrawerId = null;
+  const opener = state.integrationOpener;
+  state.integrationOpener = null;
+  if (sid) (opener?.isConnected && opener !== document.body ? opener :
+    document.querySelector(`[data-int-open="${CSS.escape(sid)}"]`))?.focus();
   const drawer = $('integration-drawer');
   if (drawer) {
     drawer.classList.remove('open');
@@ -4105,56 +4220,65 @@ async function hydrateWorldCascaders() {
   }
 }
 
+function catalogIcon(id) {
+  const paths = {
+    weather: 'M7 19a4 4 0 1 1 1-8 6 6 0 0 1 11 3 3 3 0 0 1-1 6H7 M4 8a4 4 0 0 1 7-4',
+    steam: 'M2 13l6 3 5-7a4.5 4.5 0 1 1 4 4l-5 5a3 3 0 1 1-4-4l3 2 M16 8a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0',
+    wiki_moegirl: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+    bilibili: 'M7 3l4 4m6-4-4 4M5 7h14q3 0 3 3v8q0 3-3 3H5q-3 0-3-3v-8q0-3 3-3M8 12v3m8-3v3',
+    spotify: 'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4',
+  };
+  return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[id] || 'M4 4h16v13H9l-5 4Z'}"/></svg>`;
+}
+
+const pluginNotes = {
+  spotify: '看看正在听的歌和近期排行，切歌、收藏，或加入你喜欢的歌单。',
+  steam: '随手查游戏折扣、在线人数和成就，连接账号后还能分享正在玩的游戏。',
+  bilibili: '分享视频链接就能看懂内容，扫码后还可查询历史、点赞和加入稍后再看。',
+  weather: '同步两地的天气与空气质量，出门前提醒带伞，也能查全球城市。',
+  wiki_moegirl: '从动漫角色到日常冷知识，一次查询萌娘百科和维基百科。',
+};
+
 function renderIntegrationCatalog(cat) {
-  const gridEl = $('integrations-catalog-grid');
-  if (!gridEl) return;
-  const all = Array.isArray(cat?.plugins) ? cat.plugins : [];
-  const flt = state.intCatalogFilter || 'all';
-  const list = all.filter((p) => {
-    if (flt === 'available') return p.status === 'available';
-    if (flt === 'cn') return p.region === 'cn';
-    if (flt === 'global') return p.region === 'global';
-    return true;
-  });
-  if (!list.length) {
-    gridEl.innerHTML = '<div class="empty-state">当前筛选下暂无拓展功能</div>';
+  const filter = state.intCatalogFilter;
+  const installed = filter === 'installed';
+  const tools = filter === 'tools';
+  const grid = $('integrations-catalog-grid');
+  grid.hidden = installed || tools;
+  $('integrations-list').hidden = !installed;
+  $('integration-tools').hidden = !tools;
+  $('btn-int-refresh').hidden = !installed;
+  $('catalog-region').hidden = installed || tools;
+  $('catalog-search').parentElement.hidden = installed || tools;
+  if (installed || tools) return;
+  const query = $('catalog-search').value.trim().toLowerCase();
+  const region = $('catalog-region').value;
+  const items = (cat?.plugins || []).filter(p =>
+    p.status === filter && (!region || region === p.region) &&
+    [p.plugin_id, p.display_name, p.summary, pluginNotes[p.plugin_id]].join(' ').toLowerCase().includes(query)
+  );
+  items.sort((a, b) => Number(b.plugin_id === 'spotify') - Number(a.plugin_id === 'spotify'));
+  if (!items.length) {
+    grid.innerHTML = '<div class="empty-state">没有匹配的拓展，换个关键词或地区试试。</div>';
     return;
   }
-  gridEl.innerHTML = list.map((p) => {
+  grid.innerHTML = items.map(p => {
     const pid = esc(p.plugin_id);
-    const isAvail = p.status === 'available';
-    const catLabel = INT_CAT_LABEL[p.category] || '拓展';
-    const authLabel = INT_AUTH_LABEL[p.auth_mode] || p.auth_mode || '标准';
-    let statusBadge = '<span class="badge">规划中</span>';
-    let actionHtml = '<button type="button" class="btn btn-secondary btn-sm" disabled>即将推出</button>';
-    if (p.installed && p.update_available) {
-      statusBadge = `<span class="badge warn tabular">可升级 v${esc(p.version)}</span>`;
-      actionHtml = `
-        <button type="button" class="btn btn-primary btn-sm" data-cat-install="${pid}">更新</button>
-        <button type="button" class="btn btn-danger btn-sm" data-cat-uninstall="${pid}">卸载</button>
-      `;
-    } else if (p.installed) {
-      statusBadge = `<span class="badge ok tabular">已安装 v${esc(p.installed_version || p.version)}</span>`;
-      actionHtml = `<button type="button" class="btn btn-danger btn-sm" data-cat-uninstall="${pid}">卸载</button>`;
-    } else if (isAvail) {
-      statusBadge = `<span class="badge ok tabular">可安装 v${esc(p.version)}</span>`;
-      actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-cat-install="${pid}">安装功能</button>`;
-    }
-    return `
-      <article class="catalog-card ${isAvail ? 'is-available' : ''}">
-        <div class="row-between" style="gap:6px; align-items:flex-start;">
-          <strong>${esc(p.display_name)}</strong>
-          <span class="badge ${p.region === 'cn' ? 'gemini' : ''}">${p.region === 'cn' ? '国内' : '海外'}</span>
-        </div>
-        <div class="row" style="gap:6px; flex-wrap:wrap;">
-          ${statusBadge}
-          <span class="badge">${esc(catLabel)}</span>
-          <span class="badge">${esc(authLabel)}</span>
-        </div>
-        <p class="integration-planned-desc">${esc(p.summary)}</p>
-        <div class="catalog-card-foot">${actionHtml}</div>
-      </article>
-    `;
+    const installed = p.installed && !p.update_available;
+    const action = p.status !== 'available' ? '<span>敬请期待</span>' : installed
+      ? `<button type="button" class="btn btn-secondary" data-cat-open="${pid}">设置 ↗</button>`
+      : `<button type="button" class="btn btn-primary" data-cat-install="${pid}">${p.update_available ? '更新 ↑' : '＋ 安装'}</button>`;
+    return `<article data-plugin="${pid}" class="catalog-card">
+      <div class="plugin-top">
+        ${catalogIcon(p.plugin_id)}
+        <div><small>${esc(INT_CAT_LABEL[p.category] || '拓展')}　/　${p.region === 'cn' ? '国内' : '海外'}</small>
+          <h3>${esc(p.display_name)}</h3></div>
+      </div>
+      <p>${esc(pluginNotes[p.plugin_id] || p.summary)}</p>
+      <div class="catalog-card-foot">
+        <span>${installed ? '✓ 已安装' : esc(INT_AUTH_LABEL[p.auth_mode] || '标准')} · v${esc(p.version)}</span>${action}
+      </div>
+    </article>`;
   }).join('');
 }
 
@@ -4196,6 +4320,9 @@ async function installCatalogPlugin(pluginId) {
     if (res.catalog) {
       state.intCatalog = res.catalog;
       renderIntegrationCatalog(res.catalog);
+    }
+    if (state.activeTab === 'integrations' && !state.activeIntDrawerId && res.item?.auth_mode === 'oauth2') {
+      openIntegrationDrawer(pluginId, 'guide');
     }
     showToast(`已安装并启用「${res.item?.display_name || pluginId}」v${res.item?.plugin_version || ''}`, 'ok');
   } catch (e) {
@@ -4320,6 +4447,7 @@ async function testIntegrationCard(serviceId) {
   const outEl = $(`int-test-result-${serviceId}`);
   if (outEl) {
     outEl.hidden = false;
+    outEl.scrollIntoView({ block: 'nearest' });
     outEl.className = 'cred-test-result';
     outEl.textContent = '正在测试连通性…';
   }
@@ -4571,7 +4699,7 @@ function renderCognition(snap) {
   if ($('cog-bond-title')) $('cog-bond-title').textContent = imp.bond_title || '海屿手账的专属主人';
   if ($('cog-mood-badge')) $('cog-mood-badge').textContent = imp.mood || '元气值班中';
   if ($('nav-cognition-badge')) $('nav-cognition-badge').textContent = (imp.mood || '手账').slice(0, 6);
-  if ($('cog-mood-note')) $('cog-mood-note').textContent = imp.mood_note || '正在玻璃鱼缸边晃尾巴，等主人随时来聊天~';
+  if ($('cog-mood-note')) $('cog-mood-note').textContent = imp.mood_note || '正在小岛上晃尾巴，等主人随时来聊天~';
   if ($('cog-impression-summary')) $('cog-impression-summary').textContent = imp.summary || '';
   if ($('cog-impression-tags')) {
     const tags = Array.isArray(imp.tags) ? imp.tags : [];
@@ -4902,6 +5030,4 @@ async function refreshCognitionImpression() {
   renderQuota(null);
   switchTab(location.hash.slice(1) || 'overview', { updateHash: false });
   await refreshAll({ silent: true });
-  if (state.activeTab === 'models') await loadModelsConfig();
-  if (state.activeTab === 'memories') loadScopeData();
 })();
