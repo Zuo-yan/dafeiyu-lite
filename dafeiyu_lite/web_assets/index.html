@@ -1242,6 +1242,71 @@
           </details>
         </div>
 
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 class="card-title">记忆导出、导入与服务端备份</h2>
+                <span id="mem-bak-summary-badge" class="badge ok tabular">每日自动备份 · 保留 2 份</span>
+              </div>
+              <div class="card-desc">默认导出最优选全量无损 JSON（含 Mythos/Opus/Sonnet 分级、特殊日子与摘要），支持原样导入迁移；每日自动备份严格限额不占磁盘</div>
+            </div>
+            <div class="row" style="gap:8px; flex-wrap:wrap;">
+              <button id="btn-mem-export-json" class="btn btn-primary btn-sm" type="button">导出 JSON 备份（推荐）</button>
+              <button id="btn-mem-export-md" class="btn btn-secondary btn-sm" type="button">导出 Markdown 手账</button>
+              <button id="btn-mem-export-sqlite" class="btn btn-secondary btn-sm" type="button">下载 SQLite 热备</button>
+              <button id="btn-mem-bak-create" class="btn btn-secondary btn-sm" type="button">立即拍服务端快照</button>
+            </div>
+          </div>
+
+          <div class="mem-bak-toolbar">
+            <div class="row" style="gap:10px; flex-wrap:wrap; align-items:center;">
+              <select id="mem-bak-scope" class="select mem-bak-select" aria-label="导出与备份范围">
+                <option value="all" selected>范围：全部作用域（推荐）</option>
+                <option value="current">范围：仅当前选中作用域</option>
+              </select>
+              <label class="mem-pin-check" title="勾选后 JSON / Markdown 导出会附带历史聊天记录">
+                <input id="mem-bak-include-turns" type="checkbox" />
+                <span>导出附带历史聊天记录</span>
+              </label>
+            </div>
+            <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+              <select id="mem-import-mode" class="select mem-bak-select" aria-label="导入合并方式">
+                <option value="merge" selected>导入模式：安全合并去重（推荐）</option>
+                <option value="replace">导入模式：覆盖还原（先自动应急备份）</option>
+              </select>
+              <input id="mem-import-file" type="file" accept=".json,.gz,application/json,application/gzip" hidden />
+              <button id="btn-mem-import" class="btn btn-secondary btn-sm" type="button">选择备份文件导入 (.json / .json.gz)</button>
+            </div>
+          </div>
+
+          <details class="advanced-fold" style="margin-top:10px;">
+            <summary class="advanced-fold-summary">
+              <span>服务端自动快照与一键还原</span>
+              <span id="mem-bak-count-badge" class="badge tabular">0 份</span>
+            </summary>
+            <div class="advanced-fold-body">
+              <div class="mem-bak-policy-row">
+                <label class="mem-pin-check">
+                  <input id="mem-auto-bak-enabled" type="checkbox" checked />
+                  <span>每天后台自动备份 1 份紧凑快照（Gzip 压缩，仅几十 KB）</span>
+                </label>
+                <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+                  <select id="mem-auto-bak-keep" class="select mem-bak-keep-select" aria-label="自动备份保留份数">
+                    <option value="1">自动备份保留 1 份</option>
+                    <option value="2" selected>自动备份保留 2 份（推荐）</option>
+                    <option value="3">自动备份保留 3 份</option>
+                  </select>
+                  <button id="btn-mem-bak-save-cfg" class="btn btn-secondary btn-sm" type="button">保存备份策略</button>
+                </div>
+              </div>
+              <div id="mem-backups-list" class="backup-list" style="margin-top:10px;">
+                <div class="empty-state">暂无服务端快照，点击「立即拍服务端快照」或等待每日自动备份</div>
+              </div>
+            </div>
+          </details>
+        </div>
+
         <div class="grid-2">
           <div class="card">
             <div class="card-header">

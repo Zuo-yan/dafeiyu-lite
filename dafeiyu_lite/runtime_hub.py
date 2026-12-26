@@ -23,6 +23,14 @@ from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyReq
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
 from .cognition import OwnerCognitionManager
 from .life_engine import DafeiyuLifeEngine
+from .memory_backup import (
+    MemoryBackupManager,
+    create_sqlite_hot_backup,
+    export_memory_bundle,
+    parse_backup_bytes,
+    render_memory_markdown,
+    restore_memory_bundle,
+)
 from .config import AppConfig, clamp_setting
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .embedding_client import GeminiEmbeddingClient, content_sha1
@@ -114,6 +122,10 @@ class RuntimeHub:
             default_bot_timezone=self.config.bot_timezone,
         )
         self.life = DafeiyuLifeEngine(self.config.life_state_path)
+        self.memory_backup = MemoryBackupManager(
+            self.config.memory_backup_dir,
+            max_auto_keep=int(self.config.memory_auto_backup_keep),
+        )
         self.integrations = IntegrationManager(
             self.config.integrations_config_path,
             self.config.integrations_secrets_path,
@@ -385,6 +397,23 @@ class RuntimeHub:
                 except Exception as err:
                     logger.warning("后台推进大肥鱼生活日程跳过: %s", err)
 
+            # 7) 每日自动备份 1 份紧凑记忆快照（默认仅保留最近 1~2 份，绝不挤占磁盘）
+            if (
+                self._started
+                and self.config.memory_auto_backup_enabled
+                and self.memory_backup.is_daily_auto_backup_due(tz_name=self.config.user_timezone)
+            ):
+                try:
+                    self.memory_backup.set_max_auto_keep(int(self.config.memory_auto_backup_keep))
+                    self.memory_backup.create_snapshot(
+                        self.store,
+                        kind="auto",
+                        include_turns=False,
+                        tz_name=self.config.user_timezone,
+                    )
+                except Exception as err:
+                    logger.warning("后台每日自动备份记忆跳过: %s", err)
+
     async def _maybe_auto_classify_scope(
         self,
         scope_key: str,
@@ -462,6 +491,123 @@ class RuntimeHub:
 
         self._compact_pending_tasks[scope_key] = loop.create_task(_runner())
         return True
+
+    # ---------- 记忆导出、服务端自动快照与安全导入还原 ----------
+
+    def export_memories_data(
+        self,
+        *,
+        scope_key: str = "",
+        include_inactive: bool = True,
+        include_turns: bool = False,
+    ) -> dict:
+        return export_memory_bundle(
+            self.store,
+            scope_key=scope_key,
+            include_inactive=include_inactive,
+            include_turns=include_turns,
+            tz_name=self.config.user_timezone,
+        )
+
+    def render_memories_markdown(self, bundle: dict) -> str:
+        return render_memory_markdown(bundle, tz_name=self.config.user_timezone)
+
+    def create_sqlite_backup_file(self, dest_path: Path) -> int:
+        return create_sqlite_hot_backup(self.config.db_path, dest_path)
+
+    def get_memory_backups_status(self) -> dict:
+        items = self.memory_backup.list_snapshots(tz_name=self.config.user_timezone)
+        total_bytes = sum(int(it.get("size_bytes") or 0) for it in items)
+        return {
+            "auto_enabled": bool(self.config.memory_auto_backup_enabled),
+            "auto_keep": int(self.config.memory_auto_backup_keep),
+            "total_bytes": total_bytes,
+            "items": items,
+        }
+
+    def create_memory_snapshot(
+        self,
+        *,
+        kind: str = "manual",
+        scope_key: str = "",
+        include_turns: bool = False,
+    ) -> dict:
+        self.memory_backup.set_max_auto_keep(int(self.config.memory_auto_backup_keep))
+        return self.memory_backup.create_snapshot(
+            self.store,
+            kind=kind,
+            scope_key=scope_key,
+            include_turns=include_turns,
+            tz_name=self.config.user_timezone,
+        )
+
+    def update_memory_backup_settings(self, payload: dict) -> dict:
+        if "auto_enabled" in payload:
+            self.config.memory_auto_backup_enabled = bool(payload["auto_enabled"])
+        if "auto_keep" in payload:
+            keep = int(clamp_setting("memory_auto_backup_keep", int(payload["auto_keep"])))
+            self.config.memory_auto_backup_keep = keep
+            self.memory_backup.set_max_auto_keep(keep)
+        self.config.save_persisted_settings()
+        return self.get_memory_backups_status()
+
+    def _restore_payload_safely(
+        self,
+        payload: dict,
+        *,
+        mode: str = "merge",
+        target_scope: str = "",
+        restore_turns: bool = False,
+    ) -> dict:
+        # 任何导入/还原前先自动拍一份应急快照，确保误操作可随时回退
+        pre_snap = self.memory_backup.create_snapshot(
+            self.store,
+            kind="pre_restore",
+            include_turns=False,
+            tz_name=self.config.user_timezone,
+        )
+        res = restore_memory_bundle(
+            self.store,
+            payload,
+            mode=mode,
+            target_scope=target_scope,
+            restore_turns=restore_turns,
+        )
+        res["pre_restore_backup"] = pre_snap.get("name", "")
+        self.schedule_vector_sync(delay_sec=1.0)
+        return res
+
+    def import_memories_from_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        mode: str = "merge",
+        target_scope: str = "",
+        restore_turns: bool = False,
+    ) -> dict:
+        payload = parse_backup_bytes(raw_bytes)
+        return self._restore_payload_safely(
+            payload,
+            mode=mode,
+            target_scope=target_scope,
+            restore_turns=restore_turns,
+        )
+
+    def restore_memory_from_snapshot(
+        self,
+        name: str,
+        *,
+        mode: str = "merge",
+        target_scope: str = "",
+        restore_turns: bool = False,
+    ) -> dict:
+        payload = self.memory_backup.read_snapshot_payload(name)
+        return self._restore_payload_safely(
+            payload,
+            mode=mode,
+            target_scope=target_scope,
+            restore_turns=restore_turns,
+        )
 
     def get_memory_lifecycle_status(self, scope_key: str) -> dict:
         summary = self.store.get_session_summary(scope_key)

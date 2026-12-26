@@ -86,6 +86,8 @@ PERSISTED_FIELDS = (
     "tier_classify_interval_hours",
     "proactive_festival_enabled",
     "proactive_festival_hour",
+    "memory_auto_backup_enabled",
+    "memory_auto_backup_keep",
 )
 
 
@@ -110,6 +112,7 @@ _SETTING_BOUNDS = {
     "consolidate_min_chars": (1000, 100000),
     "consolidate_min_delta": (5, 200),
     "proactive_festival_hour": (0, 23),
+    "memory_auto_backup_keep": (1, 7),
     "decision_rewrite_threshold": (0.1, 0.99),
     "web_search_threshold": (0.1, 0.99),
     "episode_min_score": (0.1, 0.99),
@@ -220,6 +223,7 @@ class AppConfig:
     db_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "dafeiyu_lite.sqlite3")
     persona_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "persona_v2.md")
     persona_backup_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "persona_backups")
+    memory_backup_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "memory_backups")
     settings_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "settings.json")
     api_secrets_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "api_secrets.json")
     integrations_config_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "runtime" / "integrations.json")
@@ -330,6 +334,10 @@ class AppConfig:
     proactive_festival_enabled: bool = True
     proactive_festival_hour: int = 9
 
+    # 记忆服务端每日自动快照备份（默认每天 1 份，仅保留最近 2 份避免占用磁盘）
+    memory_auto_backup_enabled: bool = True
+    memory_auto_backup_keep: int = 2
+
     def __post_init__(self) -> None:
         """当调用方自定义 runtime_dir 且未显式覆盖密钥/配置路径时，自动隔离到该 runtime_dir 内。"""
         default_runtime = PACKAGE_ROOT / "runtime"
@@ -341,6 +349,7 @@ class AppConfig:
         default_life_state = default_runtime / "life_state.json"
         default_plugins_dir = default_runtime / "plugins"
         default_turn_media = default_runtime / "turn_media"
+        default_mem_backups = default_runtime / "memory_backups"
         if self.runtime_dir != default_runtime and self.api_secrets_path == default_secrets:
             self.api_secrets_path = self.runtime_dir / "api_secrets.json"
         if self.runtime_dir != default_runtime and self.integrations_config_path == default_int_cfg:
@@ -357,12 +366,15 @@ class AppConfig:
             self.plugins_dir = self.runtime_dir / "plugins"
         if self.runtime_dir != default_runtime and self.turn_media_dir == default_turn_media:
             self.turn_media_dir = self.runtime_dir / "turn_media"
+        if self.runtime_dir != default_runtime and self.memory_backup_dir == default_mem_backups:
+            self.memory_backup_dir = self.runtime_dir / "memory_backups"
 
     def ensure_dirs(self) -> None:
         """确保运行时、备份目录与持久化沙箱目录存在（Windows 下避免临时目录被占用）。"""
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
         self.persona_backup_dir.mkdir(parents=True, exist_ok=True)
+        self.memory_backup_dir.mkdir(parents=True, exist_ok=True)
         self.stickers_dir.mkdir(parents=True, exist_ok=True)
         self.turn_media_dir.mkdir(parents=True, exist_ok=True)
         self.agy_sandbox_dir.mkdir(parents=True, exist_ok=True)
