@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterable
 from zoneinfo import ZoneInfo
 
-from .memory_cues import clean_tags, safe_detail
+from .memory_cues import clean_tags, safe_detail, summarize_episode_cue
 from .storage import EpisodeRecord, MemoryRecord, RefEntry, StickerRecord, TurnRecord
 
 
@@ -54,6 +54,7 @@ def build_turn_prompt(
     topic_gap_sec: int = 900,
     pinned_memories: Iterable[MemoryRecord] = (),
     recalled_episodes: Iterable[EpisodeRecord] = (),
+    expand_episodes: bool = True,
     user_tz: str = "Asia/Shanghai",
     rolling_summary: str = "",
     allow_native_web_search: bool = False,
@@ -184,24 +185,38 @@ def build_turn_prompt(
             tz_obj = ZoneInfo("Asia/Shanghai")
         ep_blocks: list[str] = []
         used_ep_chars = 0
+        per_cap = 350 if expand_episodes else 85
+        total_cap = 700 if expand_episodes else 190
         for ep in episode_list[:2]:
             ts_label = ""
             if ep.ended_at or ep.started_at:
                 dt = datetime.datetime.fromtimestamp(ep.ended_at or ep.started_at, tz=tz_obj)
                 ts_label = dt.strftime("%Y-%m-%d %H:%M")
-            body = (ep.content or "").strip()
-            if len(body) > 350:
-                body = body[:349].rstrip() + "…"
-            block = f"[{ts_label}]\n{body}" if ts_label else body
-            if ep_blocks and used_ep_chars + len(block) > 700:
+            if expand_episodes:
+                body = (ep.content or "").strip()
+                if len(body) > per_cap:
+                    body = body[: per_cap - 1].rstrip() + "…"
+                block = f"[{ts_label}]\n{body}" if ts_label else body
+            else:
+                cue = summarize_episode_cue(ep.content or "", max_chars=per_cap)
+                if not cue:
+                    continue
+                block = f"- [{ts_label}] {cue}" if ts_label else f"- {cue}"
+            if ep_blocks and used_ep_chars + len(block) > total_cap:
                 break
             ep_blocks.append(block)
             used_ep_chars += len(block)
         if ep_blocks:
-            sections.append(
-                "## 相关过往对话片段（仅高相关旧事参考，自然衔接勿生硬背诵）\n"
-                + "\n\n".join(ep_blocks)
-            )
+            if expand_episodes:
+                sections.append(
+                    "## 相关过往对话片段（仅高相关旧事参考，自然衔接勿生硬背诵）\n"
+                    + "\n\n".join(ep_blocks)
+                )
+            else:
+                sections.append(
+                    "## 过往对话线索（紧凑索引，仅相关时顺口衔接）\n"
+                    + "\n".join(ep_blocks)
+                )
 
     if recent_turns:
         turn_lines: list[str] = []
@@ -306,6 +321,7 @@ def build_delta_turn_prompt(
     current_text: str,
     new_memories: Iterable[MemoryRecord] = (),
     new_episodes: Iterable[EpisodeRecord] = (),
+    expand_episodes: bool = True,
     user_tz: str = "Asia/Shanghai",
     quoted_ref: RefEntry | None = None,
     quoted_raw_text: str = "",
@@ -369,20 +385,29 @@ def build_delta_turn_prompt(
             tz_obj = ZoneInfo("Asia/Shanghai")
         ep_parts: list[str] = []
         used = 0
+        per_cap = 350 if expand_episodes else 85
+        total_cap = 700 if expand_episodes else 190
         for ep in ep_list[:2]:
             ts_label = ""
             if ep.ended_at or ep.started_at:
                 ts_label = datetime.datetime.fromtimestamp(ep.ended_at or ep.started_at, tz=tz_obj).strftime("%Y-%m-%d %H:%M")
-            body = (ep.content or "").strip()
-            if len(body) > 350:
-                body = body[:349].rstrip() + "…"
-            blk = f"[{ts_label}] {body}" if ts_label else body
-            if ep_parts and used + len(blk) > 700:
+            if expand_episodes:
+                body = (ep.content or "").strip()
+                if len(body) > per_cap:
+                    body = body[: per_cap - 1].rstrip() + "…"
+                blk = f"[{ts_label}] {body}" if ts_label else body
+            else:
+                cue = summarize_episode_cue(ep.content or "", max_chars=per_cap)
+                if not cue:
+                    continue
+                blk = f"- [{ts_label}] {cue}" if ts_label else f"- {cue}"
+            if ep_parts and used + len(blk) > total_cap:
                 break
             ep_parts.append(blk)
             used += len(blk)
         if ep_parts:
-            lines.append("【过往片段】\n" + "\n".join(ep_parts))
+            ep_hdr = "【过往片段】" if expand_episodes else "【过往线索】"
+            lines.append(f"{ep_hdr}\n" + "\n".join(ep_parts))
 
     ref_bits: list[str] = []
     if quoted_ref is not None:

@@ -90,6 +90,24 @@ def continuing_topic(text: str) -> bool:
     return bool(_CONTINUE.search(text))
 
 
+def wants_episode_detail(text: str) -> bool:
+    """判定用户是否明确追问过往对话原话/续聊细节（两阶段 L3 展开开关）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    return bool(_RECALL.search(raw) or _CONTINUE.search(raw) or re.search(r"原话|当时怎么说|聊过|提过|前面说", raw))
+
+
+def summarize_episode_cue(content: str, *, max_chars: int = 85) -> str:
+    """将多轮历史对话片段压缩为 1 行极简线索索引，平时减少 75% L3 Token 开销。"""
+    clean = re.sub(r"\s+", " ", (content or "").strip())
+    if not clean:
+        return ""
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max(12, int(max_chars) - 1)].rstrip() + "…"
+
+
 def is_trivial_chitchat(text: str) -> bool:
     """保守判定纯寒暄/极短情绪反应，用于免向量、免记忆召回的零延迟快路径。"""
     raw = (text or "").strip()

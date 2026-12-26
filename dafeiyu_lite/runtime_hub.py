@@ -36,6 +36,7 @@ from .memory_cues import (
     memory_document,
     pack_memory_budget,
     safe_detail,
+    wants_episode_detail,
 )
 from .life_engine import DafeiyuLifeEngine
 from .memory_backup import (
@@ -2840,6 +2841,8 @@ class RuntimeHub:
                     ):
                         active_summary = summary_rec.summary
 
+                    # 两阶段 L3 情景展开门控：仅在明确追问旧事/续聊或引用旧消息时展开完整 350 字原文，其余用 85 字极简线索索引
+                    expand_episodes = bool(quoted_ref is not None or wants_episode_detail(search_query))
                     sent_prompt_chars = 0
                     for idx, cand_model in enumerate(candidates_models):
                         cur_reason = ""
@@ -2862,6 +2865,7 @@ class RuntimeHub:
                             recalled_memories=recalled,
                             pinned_memories=pinned_memories,
                             recalled_episodes=recalled_episodes,
+                            expand_episodes=expand_episodes,
                             user_tz=self.config.user_timezone,
                             rolling_summary=active_summary,
                             quoted_ref=quoted_ref,
@@ -2914,6 +2918,7 @@ class RuntimeHub:
                                 current_text=text,
                                 new_memories=[m for m in [*pinned_memories, *recalled] if m.id not in inj_mem_ids],
                                 new_episodes=[ep for ep in recalled_episodes if ep.id not in inj_ep_ids],
+                                expand_episodes=expand_episodes,
                                 user_tz=self.config.user_timezone,
                                 quoted_ref=quoted_ref,
                                 quoted_raw_text=ref_raw_text,
@@ -3468,6 +3473,7 @@ class RuntimeHub:
                         "tokens": self.backend.get_session_snapshot(scope_key).get("tokens", 0),
                         "prompt_chars": sent_prompt_chars,
                         "memory_fast_path": memory_fast_path,
+                        "episode_mode": ("none" if not recalled_episodes else ("expanded" if expand_episodes else "compact")),
                     },
                     "memory_fast_path": memory_fast_path,
                     "web_search": (

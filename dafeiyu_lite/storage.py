@@ -15,6 +15,7 @@ from typing import Iterable, Sequence
 
 from .embedding_client import content_sha1, cosine_dot, pack_vector, unpack_vector
 from .memory_cues import clean_tags, has_new_detail, meaningful_terms, memory_document, safe_detail, scene_terms, strong_match
+from .memory_graph import expand_graph_ppr, extract_entity_nodes, extract_query_entities
 from .special_days import SpecialDayRecord, extract_special_days_from_text
 
 
@@ -261,6 +262,7 @@ class LiteStore:
         self._pending_media: dict[tuple[str, str], PendingMediaEntry] = {}
         self._init_schema()
         self.backfill_turn_details()
+        self.backfill_memory_graph()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -373,6 +375,16 @@ class LiteStore:
                     vec BLOB NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS memory_graph_edges (
+                    memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                    scope_key TEXT NOT NULL,
+                    entity TEXT NOT NULL,
+                    weight REAL NOT NULL DEFAULT 0.65,
+                    PRIMARY KEY (memory_id, entity)
+                );
+                CREATE INDEX IF NOT EXISTS idx_memory_graph_scope_entity
+                    ON memory_graph_edges(scope_key, entity);
 
                 CREATE TABLE IF NOT EXISTS turn_episodes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1239,6 +1251,7 @@ class LiteStore:
                 "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                 (mem_id, scope_key, toks),
             )
+            self._sync_memory_graph_edges(db, mem_id, scope_key, text, subject=clean_subject, trigger_tags=clean_tags)
             return mem_id
 
     def update_memory(
@@ -1315,6 +1328,7 @@ class LiteStore:
             )
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (target_id,))
             db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (target_id,))
+            db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (target_id,))
             toks = _tokenize_zh(f"{text} {next_subject} {next_tags}".strip())
             cur = db.execute(
                 """
@@ -1336,6 +1350,7 @@ class LiteStore:
                 "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                 (mem_id, scope_key, toks),
             )
+            self._sync_memory_graph_edges(db, mem_id, scope_key, text, subject=next_subject, trigger_tags=next_tags)
             return mem_id
 
     def set_memory_pin(
@@ -2265,6 +2280,103 @@ class LiteStore:
         result.sort(key=lambda pair: (-len(pair[1]), -sum(len(m.content) for m in pair[1])))
         return result
 
+    @staticmethod
+    def _sync_memory_graph_edges(
+        db: sqlite3.Connection,
+        memory_id: int,
+        scope_key: str,
+        content: str,
+        *,
+        subject: str = "",
+        trigger_tags: str = "",
+    ) -> int:
+        """在事务内同步单条活跃记忆的海马体实体图谱边。"""
+        mid = int(memory_id)
+        db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (mid,))
+        nodes = extract_entity_nodes(content, subject=subject, trigger_tags=trigger_tags)
+        if not nodes:
+            return 0
+        db.executemany(
+            "INSERT OR REPLACE INTO memory_graph_edges (memory_id, scope_key, entity, weight) VALUES (?, ?, ?, ?)",
+            [(mid, scope_key, ent, w) for ent, w in nodes],
+        )
+        return len(nodes)
+
+    def backfill_memory_graph(self, *, limit: int = 2000) -> int:
+        """幂等回填存量活跃记忆的海马体图谱边（毫秒级纯本地执行，老库零感知升级）。"""
+        with closing(self._connect()) as db, db:
+            rows = db.execute(
+                """
+                SELECT m.id, m.scope_key, m.content, m.subject, m.trigger_tags
+                FROM memories m
+                WHERE m.status = 'active'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memory_graph_edges g WHERE g.memory_id = m.id
+                  )
+                ORDER BY m.id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            rebuilt = 0
+            for r in rows:
+                if self._sync_memory_graph_edges(
+                    db,
+                    int(r["id"]),
+                    str(r["scope_key"]),
+                    str(r["content"] or ""),
+                    subject=str(r["subject"] or ""),
+                    trigger_tags=str(r["trigger_tags"] or ""),
+                ):
+                    rebuilt += 1
+            return rebuilt
+
+    def graph_expand_memories(
+        self,
+        scope_key: str,
+        query_text: str,
+        *,
+        seed_memory_ids: Sequence[int] = (),
+        exclude_ids: Iterable[int] = (),
+        limit: int = 12,
+    ) -> list[tuple[MemoryRecord, float]]:
+        """基于 SQLite memory_graph_edges 执行 <5ms 的 1~2 跳海马体多跳联想召回。"""
+        q_ents = extract_query_entities(query_text)
+        seeds = [int(x) for x in seed_memory_ids if int(x) > 0]
+        if not q_ents and not seeds:
+            return []
+        with closing(self._connect()) as db:
+            edge_rows = db.execute(
+                """
+                SELECT g.memory_id, g.entity, g.weight
+                FROM memory_graph_edges g
+                JOIN memories m ON m.id = g.memory_id
+                WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                """,
+                (scope_key, scope_key),
+            ).fetchall()
+            if not edge_rows:
+                return []
+            ranked = expand_graph_ppr(
+                query_entities=q_ents,
+                seed_memory_ids=seeds,
+                edges=((int(r["memory_id"]), str(r["entity"]), float(r["weight"])) for r in edge_rows),
+                exclude_ids=exclude_ids,
+                max_results=max(1, int(limit)),
+            )
+            if not ranked:
+                return []
+            ids = [mid for mid, _sc in ranked]
+            placeholders = ",".join("?" for _ in ids)
+            rec_map = {
+                int(row["id"]): self._row_to_memory(row)
+                for row in db.execute(
+                    f"SELECT * FROM memories WHERE scope_key=? AND status='active' AND id IN ({placeholders})",
+                    (scope_key, *ids),
+                )
+            }
+            return [(rec_map[mid], sc) for mid, sc in ranked if mid in rec_map]
+
     def hybrid_search_memories(
         self,
         scope_key: str,
@@ -2280,13 +2392,33 @@ class LiteStore:
         sender_label: str = "",
         is_owner: bool = False,
     ) -> tuple[list[MemoryRecord], dict[int, float]]:
-        """RRF 融合向量语义检索 + FTS5 字面检索 + 重要度/说话人加权/Sonnet 半衰期衰减。"""
+        """三路 RRF 融合：向量语义检索 + FTS5 字面检索 + SQLite 海马体 2 跳图谱联想 + 重要度/说话人加权。"""
         if query_vec is None or not query_vec:
-            if not include_fallback:
-                return self.search_memories_for_draft(
-                    scope_key, query_text, exclude_ids=exclude_ids, limit=limit
-                ), {}
-            return self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_ids), {}
+            base_recs = (
+                self.search_memories_for_draft(scope_key, query_text, exclude_ids=exclude_ids, limit=limit)
+                if not include_fallback
+                else self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_ids)
+            )
+            if not query_text.strip():
+                return base_recs, {}
+            # 无向量降级路径也启用本地 2 跳海马体图谱扩展（补齐多跳隐式关联，零网络耗时）
+            seed_ids = [m.id for m in base_recs[:6]]
+            graph_hits = self.graph_expand_memories(
+                scope_key,
+                query_text,
+                seed_memory_ids=seed_ids,
+                exclude_ids=exclude_ids,
+                limit=max(6, limit // 2),
+            )
+            if not graph_hits:
+                return base_recs, {}
+            merged: list[MemoryRecord] = list(base_recs)
+            seen = {m.id for m in merged}
+            for rec, _sc in graph_hits:
+                if rec.id not in seen:
+                    merged.append(rec)
+                    seen.add(rec.id)
+            return merged[:limit], {}
 
         exclude_set = set(exclude_ids)
         records_by_id: dict[int, MemoryRecord] = {}
@@ -2374,13 +2506,29 @@ class LiteStore:
                     if len(learned_fallback) >= 3:
                         break
 
-        # 4) RRF 融合 + 重要度/说话人匹配加权 + Sonnet 半衰期衰减
+        # 3.5) 海马体 2 跳图谱联想（从向量与 FTS 种子顺藤摸瓜补齐多跳隐藏关联记忆）
+        graph_ranked: list[int] = []
+        if query_text.strip() or vec_ranked or fts_ranked:
+            seed_for_graph = list(dict.fromkeys([*vec_ranked[:4], *fts_ranked[:4]]))
+            for rec, _gsc in self.graph_expand_memories(
+                scope_key,
+                query_text,
+                seed_memory_ids=seed_for_graph,
+                exclude_ids=exclude_set,
+                limit=10,
+            ):
+                records_by_id.setdefault(rec.id, rec)
+                graph_ranked.append(rec.id)
+
+        # 4) 三路 RRF 融合（向量 + FTS5 + 海马体图谱）+ 重要度/说话人匹配加权 + Sonnet 半衰期衰减
         rrf_k = 60.0
         fused: dict[int, float] = {}
         for rank, mid in enumerate(vec_ranked):
             fused[mid] = fused.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
         for rank, mid in enumerate(fts_ranked):
             fused[mid] = fused.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
+        for rank, mid in enumerate(graph_ranked):
+            fused[mid] = fused.get(mid, 0.0) + 0.72 / (rrf_k + rank + 1.0)
         for mid in learned_fallback:
             fused[mid] = fused.get(mid, 0.0) + 0.005
 
@@ -3067,6 +3215,7 @@ class LiteStore:
             )
             db.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({vp})", valid_ids)
             db.execute(f"DELETE FROM memory_vectors WHERE memory_id IN ({vp})", valid_ids)
+            db.execute(f"DELETE FROM memory_graph_edges WHERE memory_id IN ({vp})", valid_ids)
 
             toks = _tokenize_zh(memory_document(clean_text, merged_tags))
             cur = db.execute(
@@ -3083,6 +3232,7 @@ class LiteStore:
                 "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                 (new_id, scope_key, toks),
             )
+            self._sync_memory_graph_edges(db, new_id, scope_key, clean_text, subject=eff_subj, trigger_tags=merged_tags)
             log_cur = db.execute(
                 """
                 INSERT INTO consolidation_logs (
@@ -3114,6 +3264,7 @@ class LiteStore:
             db.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (ts, mid))
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mid,))
             db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (mid,))
+            db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (mid,))
             log_cur = db.execute(
                 """
                 INSERT INTO consolidation_logs (
@@ -3180,10 +3331,11 @@ class LiteStore:
                 )
                 db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (new_mid,))
                 db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (new_mid,))
+                db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (new_mid,))
 
             for sid in sids:
                 m_row = db.execute(
-                    "SELECT id, content, trigger_tags FROM memories WHERE id = ? AND scope_key = ?",
+                    "SELECT id, content, subject, trigger_tags FROM memories WHERE id = ? AND scope_key = ?",
                     (sid, scope_key),
                 ).fetchone()
                 if not m_row:
@@ -3198,6 +3350,14 @@ class LiteStore:
                     db.execute(
                         "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                         (sid, scope_key, toks),
+                    )
+                    self._sync_memory_graph_edges(
+                        db,
+                        sid,
+                        scope_key,
+                        str(m_row["content"] or ""),
+                        subject=str(m_row["subject"] or ""),
+                        trigger_tags=str(m_row["trigger_tags"] or ""),
                     )
                 except sqlite3.IntegrityError:
                     # 极少数已有完全相同内容处于活跃态时跳过冲突恢复
