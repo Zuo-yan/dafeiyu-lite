@@ -3750,6 +3750,7 @@ async function sendSandbox() {
 
   btn.disabled = true;
   txtEl.value = '';
+  resizeSandboxTextarea();
   setSandboxImage(null);
   petReact('sandbox_thinking', { targetEl: btn });
 
@@ -3860,8 +3861,17 @@ async function sendSandbox() {
     petReact('error', { targetEl: btn, text: `试聊出错啦：${e.message}` });
   } finally {
     btn.disabled = false;
-    txtEl.focus();
+    if (!window.matchMedia('(pointer: coarse)').matches) {
+      txtEl.focus();
+    }
   }
+}
+
+function resizeSandboxTextarea() {
+  const el = $('sb-text');
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
 }
 
 /* ==================== 事件绑定初始化 ==================== */
@@ -3886,7 +3896,7 @@ function bindEvents() {
   }
   const controls = $('console-controls');
   document.addEventListener('pointerdown', e => {
-    if (!controls.contains(e.target)) controls.open = false;
+    if (controls.open && !controls.contains(e.target)) controls.open = false;
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && controls.open) {
@@ -4407,8 +4417,17 @@ function bindEvents() {
   $('sb-image').addEventListener('change', (e) => setSandboxImage(e.target.files?.[0]));
   $('btn-sb-rm-img').addEventListener('click', () => setSandboxImage(null));
   $('sb-send-btn').addEventListener('click', sendSandbox);
+  $('sb-text').addEventListener('input', resizeSandboxTextarea);
+  $('sb-text').addEventListener('focus', () => {
+    if (window.matchMedia('(max-width: 900px)').matches) {
+      setTimeout(() => {
+        $('sb-text')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }, 180);
+    }
+  });
   $('sb-text').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    const isTouch = window.matchMedia('(pointer: coarse)').matches;
+    if (!isTouch && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       sendSandbox();
     }
