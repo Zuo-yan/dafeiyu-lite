@@ -1880,6 +1880,7 @@ function metricTraceHtml(t) {
     tags.push('主模型 ' + main.requests + ' 次 · 共 ' + main.chars + ' 字符');
     tags.push('输入 / 输出 / 缓存读 ' + [main.input, main.output, main.cached].map(n => n ?? '未知').join(' / '));
     const first = t.calls?.find(c => c.stage === 'draft' && c.ok);
+    if (first?.generation_index) tags.push('窗口第 ' + first.generation_index + ' 次生成');
     if (first?.first_text_ms != null) tags.push('首段 ' + first.first_text_ms + ' ms');
     if (t.calls?.some(c => c.fallback)) tags.push('已回退全量');
     for (const [key, label] of [['decision', '决策'], ['embedding', '向量']]) {
@@ -1888,6 +1889,7 @@ function metricTraceHtml(t) {
     }
   }
   if (t.queue_ms >= 1) tags.push('等待推理 ' + t.queue_ms + ' ms');
+  if (t.first_send_ms != null) tags.push('首条发送至回执 ' + t.first_send_ms + ' ms');
   if (t.qq_total_ms != null) tags.push('QQ 全程 ' + t.qq_total_ms + ' ms');
   const warn = ['partial', 'unconfirmed'].includes(t.delivery);
   return tags.length ? `<div class="metric-note qq-trace ${warn ? 'qq-incomplete' : ''}">${esc(tags.join(' · '))}</div>` : '';

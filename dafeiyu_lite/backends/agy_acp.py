@@ -734,6 +734,7 @@ class AgyAcpBackend(WindowBackend):
                     search_queries: list[str] = []
                     with measure_call(req.stage, mode=mode, chars=len(effective_prompt), images=len(images),
                                       opened=opened_new, fallback=req.used_fallback) as call:
+                        call.update(self.window_metrics(req.scope_key))
                         result, raw_text = await self._rpc_call(
                             "session/prompt",
                             {"sessionId": sid, "prompt": prompt_blocks},

@@ -39,6 +39,14 @@ class WindowBackend(LLMBackend):
         meta = self._session_meta.get(scope_key)
         return meta.generation if meta else None
 
+    def window_metrics(self, scope_key: str) -> dict:
+        """按发包前的会话位置分桶，未上报用量时不推算。"""
+        meta = self._session_meta.get(scope_key)
+        if not meta:
+            return {}
+        return {"generation_index": meta.turns_in_window + 1,
+                "last_reported_tokens": meta.tokens or None}
+
     def window_changed(self, req: ReplyRequest) -> bool:
         return req.expected_window is not None and self.session_marker(req.scope_key) is not req.expected_window
 

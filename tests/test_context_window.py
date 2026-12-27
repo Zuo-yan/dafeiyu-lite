@@ -127,6 +127,19 @@ class ThreadReplay(unittest.IsolatedAsyncioTestCase):
         self.backend._run_turn.side_effect = None
         self.assertEqual((await self.chat(allow_memory=False))["window"]["mode"], "full")
 
+    async def test_image_turn_preserves_window_but_cannot_write(self):
+        from pathlib import Path
+        self.hub.config.codex_incremental_enabled = True
+        self.backend._run_turn.return_value = (
+            '{"reply":["在听"],"memory_op":{"action":"add","content":"图片不写入记忆"}}', {}
+        )
+        result = await self.chat(images=(Path("fixture.png"),), image_status="available:1")
+        self.assertFalse(result["memory_saved"])
+        self.assertIn("本轮禁止写入", self.backend._run_turn.await_args.args[1][0]["text"])
+        self.backend._run_turn.return_value = self.answer
+        self.assertEqual((await self.chat())["window"]["mode"], "delta")
+        self.assertEqual(self.backend._rpc_simple.await_count, 1)
+
     async def test_continuation_images_only_on_fallback(self):
         from pathlib import Path
         from dafeiyu_lite.backends.base import ReplyRequest

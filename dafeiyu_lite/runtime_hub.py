@@ -2652,7 +2652,7 @@ class RuntimeHub:
         request = ReplyRequest(
             scope_key=scope, stage=stage, reset_scope=reset,
             prompt_text=delta.prompt_text if delta else full_text(),
-            expected_window=marker if delta else None,
+            expected_window=marker,
             full_prompt_factory=full_text if delta else None,
             schema=context["schema"], images=images, valid_stickers=aliases,
             allow_memory=context["allow_memory_write"], allow_sticker_hint=context["allow_sticker"],
@@ -2850,6 +2850,7 @@ class RuntimeHub:
                         else 0
                     )
                     spacetime_kwargs = dict(
+                        now_utc=user_dt_now.astimezone(datetime.timezone.utc),
                         bot_location=self.config.bot_location_label,
                         bot_tz=self.config.bot_timezone,
                         user_location=self._prompt_location(scope_type),
@@ -3198,6 +3199,7 @@ class RuntimeHub:
                             image_status=image_status,
                             available_stickers=candidates,
                             allow_memory_write=allow_memory,
+                            memory_write_policy=write_policy,
                             allow_sticker=allow_sticker,
                             sticker_mode=sticker_mode,
                             runtime_context_note=runtime_note,
@@ -3332,7 +3334,7 @@ class RuntimeHub:
                 async def continue_reply(stage: str, feedback: str = "", need_search: bool = False) -> ReplyResult:
                     same_window = (
                         draft_marker is not None and marker() is draft_marker and not preview
-                        and self._prompt_scopes.get(backend_scope) == persona_hash and can_reuse(res.model_name)
+                        and self._prompt_scopes.get(backend_scope) == persona_hash
                     )
                     search = stage == "rewrite" and allow_native_search
                     context = dict(
@@ -3343,7 +3345,7 @@ class RuntimeHub:
                         rewrite_feedback=feedback, integration_actions_guide="", integration_result_note=tool_result,
                     )
                     delta = None
-                    if same_window and self.config.continuation_delta_enabled:
+                    if same_window and self.config.continuation_delta_enabled and can_reuse(res.model_name):
                         delta = build_continuation_prompt(
                             schema=self.schema, stage=stage, result=tool_result, feedback=feedback,
                             need_search=search and need_search, allow_memory=allow_memory, allow_sticker=allow_sticker,

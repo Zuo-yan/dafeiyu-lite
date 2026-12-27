@@ -267,6 +267,7 @@ class CodexAppServerBackend(WindowBackend):
 
                     with measure_call(req.stage, mode=mode, chars=len(prompt), images=len(images),
                                       opened=opened, fallback=req.used_fallback) as call:
+                        call.update(self.window_metrics(req.scope_key))
                         raw_text, usage = await self._run_turn(
                             tid,
                             input_items,

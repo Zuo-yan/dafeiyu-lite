@@ -109,6 +109,7 @@ def build_turn_prompt(
     image_status: str,
     available_stickers: Iterable[str | StickerRecord],
     allow_memory_write: bool,
+    memory_write_policy: bool = False,
     allow_sticker: bool = True,
     sticker_mode: str = "normal",  # "normal" | "soft_cooldown" | "blocked"
     runtime_context_note: str = "",
@@ -170,9 +171,11 @@ def build_turn_prompt(
         "  · opus(4~7,默认)：设备、长期项目、常玩游戏、固定偏好、群梗或明确要求记住；\n"
         "  · sonnet(1~3)：鲜活生活小事、刚听的歌/买的小物或近期小计划。\n"
         "- 无记忆价值寒暄/临时天气时间问答保持 action=\"none\", target_id=null, content=\"\"。"
-        if allow_memory_write
+        if allow_memory_write or memory_write_policy
         else "记忆写入：当前禁写，memory_op 固定为 {\"action\": \"none\", \"target_id\": null, \"content\": \"\"}。"
     )
+    if memory_write_policy and not allow_memory_write:
+        mem_rule += '\n以上为通常规则。本轮禁止写入，memory_op.action 必须为 "none"。'
     mood_rule = (
         "\n心境反馈（可选）：情绪明显波动或对方倾诉/疲惫需安慰时可附 \"mood_op\": "
         "{\"mood\":-10~12,\"energy\":-6~6,\"satiety\":-6~8,\"warmth\":-4~10,\"empathy\":\"none|caring\",\"reason\":\"<=28字\"}，"

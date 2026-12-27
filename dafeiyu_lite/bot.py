@@ -726,7 +726,8 @@ class DafeiyuLiteClient(botpy.Client):
                     text=effective_text, images=tuple(images), image_status=image_status,
                     msg_id=item.msg_id, ref_msg_id=ref_msg_id, ref_raw_text=item.ref_raw_text,
                     qq_refs=qq_refs, indirect_input=kind != "text" or (quoted and not merged_text),
-                    allow_memory=not merged_urls, turn_trace=trace,
+                    # 图片（含下载失败）由 chat_turn 逐轮禁写，不改变整个会话的权限。
+                    turn_trace=trace,
                     persist_turns=True,
                 )
         except Exception as err:
@@ -801,6 +802,8 @@ class DafeiyuLiteClient(botpy.Client):
             text = ("这张图没有收到 QQ 的发送确认，方便再试一次吗？" if attempted_media
                     else "本鱼刚才没接上话，再说一次好吗？")
             fallback = await send_text(message, text, sequence=reserved + 1 + int(attempted_media), max_attempts=2)
+            if fallback:
+                trace["first_send_ms"] = round((asyncio.get_running_loop().time() - send_started) * 1000, 1)
             trace["delivery"] = "fallback" if fallback else "unconfirmed"
             self._count_delivery(trace["delivery"])
             self.hub.record_qq_delivery(
