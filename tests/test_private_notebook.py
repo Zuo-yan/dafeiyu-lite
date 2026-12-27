@@ -19,7 +19,7 @@ OWNER = "private:sample"
 
 class Notebook(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID="sample"))
+        self.enterContext(patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID="sample", QQ_PROACTIVE_AUTHORIZED=""))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.hub = RuntimeHub(AppConfig(
             runtime_dir=root, db_path=root / "example.db", settings_path=root / "settings.json",
@@ -99,6 +99,42 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
         self.teach("口头禅 稳稳拿下")
         self.assertEqual(self.book.snapshot()["suggestions"], [])
         self.assertIn("稳稳拿下", self.book.vocabulary(OWNER, "稳稳拿下").note)
+
+    async def test_reminder_api_revision_privacy_and_permission(self):
+        async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:
+            url = "/api/reminders"
+            response = await client.get(url)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            data = await response.json()
+            self.assertNotIn(OWNER, str(data))
+            self.assertFalse(data["authorized"] or data["care_enabled"] or data["push_enabled"])
+            options = dict(op="options", revision=data["revision"], push_enabled=True, care_enabled=True)
+            self.assertEqual((await client.post(url, json=options)).status, 400)
+            create = dict(op="create", revision=data["revision"], value="明天下午两点提醒我买薄荷")
+            self.assertEqual((await client.post(url, data="not json")).status, 415)
+            self.assertEqual((await client.post(url, json=[])).status, 400)
+            self.assertEqual((await client.post(url, json={**create, "value": "取消提醒 1"})).status, 400)
+            self.assertEqual((await client.post(url, json=create)).status, 200)
+            self.assertEqual((await client.post(url, json=create)).status, 400)
+            after = await (await client.get(url)).json()
+            self.assertNotIn(OWNER, str(after))
+            task = after["tasks"][0]
+            self.assertEqual(task["content"], "买薄荷")
+            self.assertNotIn("claim", task)
+            self.assertNotIn("scope_key", task)
+            with patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID="different"):
+                empty = await (await client.get(url + "?scope=" + OWNER)).json()
+                self.assertFalse(empty["tasks"])
+                self.assertEqual((await client.post(url, json=dict(
+                    op="delete", revision=empty["revision"], id=task["id"], scope=OWNER,
+                ))).status, 400)
+            with patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID=""):
+                self.assertEqual(await (await client.get(url)).json(), {"bound": False})
+                self.assertEqual((await client.post(url, json=create)).status, 400)
+            with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED="1"):
+                options.update(revision=after["revision"])
+                self.assertEqual((await client.post(url, json=options)).status, 200)
+                self.assertTrue((await (await client.get(url)).json())["push_enabled"])
 
     async def test_web_binding_revision_and_pause(self):
         async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:

@@ -9139,3 +9139,34 @@ html[data-theme="dark"] #quick-nav {
   .book-grid > .card { gap:12px; }
   .book-fields { grid-template-columns:minmax(0,1fr); }
 }
+
+/* 与手账同一套颜色和按钮。长事项换行，窄屏工具栏与操作项允许分行。 */
+#book-tabs { min-width:0; max-width:100%; }
+#book-tabs .seg-tab { white-space:normal; overflow-wrap:anywhere; }
+.book-status { margin:12px 0 16px; line-height:1.6; }
+#task-form { grid-template-columns:minmax(0, 1fr); line-height:1.6; }
+#task-value { width:100%; min-width:0; min-height:78px; resize:vertical; font:inherit; }
+#task-samples .filter-pill { white-space:normal; text-align:left; height:auto; overflow-wrap:anywhere; }
+#task-submit { margin-left:auto; }
+#task-feedback {
+  background:var(--accent-soft); border-radius:14px; padding:12px 14px; line-height:1.65;
+  white-space:pre-line; overflow-wrap:anywhere;
+}
+#task-feedback.is-error { color:var(--md-sys-color-error); background:var(--md-sys-color-error-container); }
+.task-list { max-height:640px; overflow:auto; scrollbar-width:thin; }
+.task-item {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:8px; overflow-wrap:anywhere;
+  border-top:var(--rule); padding:16px 0; line-height:1.5;
+}
+.task-item time { font-size:14px; color:var(--accent); }
+.task-item strong, .task-subtitle { font-size:16px; font-weight:600; }
+.task-item .task-due { color:var(--md-sys-color-on-tertiary-container); background:var(--md-sys-color-tertiary-container); }
+.task-item .book-chips { margin-top:4px; }
+.task-empty { display:grid; align-content:center; gap:6px; text-align:center; }
+@media (max-width:600px) {
+  #book-tabs { display:grid; width:100%; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #book-tabs .seg-tab { padding-inline:6px; }
+  #book-refresh { margin-left:auto; }
+  .task-list { max-height:none; }
+  #task-form .book-row .btn { white-space:normal; height:auto; min-height:36px; }
+}

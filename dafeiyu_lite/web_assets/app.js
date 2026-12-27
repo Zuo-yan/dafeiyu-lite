@@ -23,7 +23,7 @@ const COVER_COPY = {
   overview: ['Overview', '运行总览', '查看引擎、订阅余量与两地时间。'],
   models: ['Engine', '模型与接口', '切换推理引擎，管理路由、审核与接口凭据。'],
   cognition: ['Profile', '认知与印象', '看看她眼中的你，调整陪伴方式。'],
-  notebook: ['Notebook', '私聊手账', '翻翻每天的小事，记下只属于你们的说法。'],
+  notebook: ['Notebook', '私聊手账', '翻日记、教黑话，或约好下次提醒和关心你的时间。'],
   persona: ['Persona', '人设工坊', '写下大肥鱼的性格、语气和故事。'],
   stickers: ['Stickers', '表情收藏', '整理表情、情绪标签和适用场景。'],
   memories: ['Memory', '记忆与上下文', '回顾对话，整理值得记住的事。'],

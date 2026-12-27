@@ -114,8 +114,13 @@ class Reminders:
                 label = "正在发送"
             elif pending and row["due_at"] <= ts:
                 label = "待私聊带出" if row["push_attempted"] or not (settings["push_enabled"] and qq_push_authorized()) else "已到时间"
+            anchor = _local(row, "anchor_at")
+            prefix = {"daily": "每天", "weekdays": "工作日", "weekly": "每周" + "一二三四五六日"[anchor.weekday()]}
+            edit_time = (prefix[row["repeat"]] + anchor.strftime("%H:%M") if row["repeat"] != "once"
+                         else _local(row).strftime("%Y-%m-%d %H:%M"))
             tasks.append({
                 "id": row["id"], "kind": row["kind"], "content": row["content"], "repeat": row["repeat"],
+                "edit_time": edit_time,
                 "state": row["state"], "label": label, "busy": busy, "due": _local(row).strftime("%Y-%m-%d %H:%M"),
                 "timezone": row["timezone"], "overdue": pending and row["due_at"] <= ts,
                 "delivered": _local(row, "delivered_at").strftime("%m-%d %H:%M") if row["delivered_at"] else "",

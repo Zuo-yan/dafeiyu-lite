@@ -3,6 +3,8 @@ window.FishNotebook = (() => {
   const labels = { term: '黑话', nickname: '称呼', phrase: '口头禅' };
   let snapshot = null;
   let requestId = 0;
+  let activeTab = 'notes';
+  let reminders;
   let pending = false;
   let draftVersion = '';
 
@@ -157,8 +159,36 @@ window.FishNotebook = (() => {
     if (sure) await change({op, id}, version);
   }
 
+  function loadCurrent() {
+    return activeTab === 'tasks' ? reminders.load() : load();
+  }
+
   function init() {
-    $('book-refresh').addEventListener('click', () => load());
+    reminders = window.FishReminders({node, action});
+    const tabs = ['notes', 'tasks'];
+    function selectTab(name) {
+      activeTab = name;
+      for (const tab of tabs) {
+        const button = $('book-' + tab + '-tab');
+        button.classList.toggle('active', tab === name);
+        button.setAttribute('aria-selected', String(tab === name));
+        button.tabIndex = tab === name ? 0 : -1;
+        $('book-' + tab + '-panel').hidden = tab !== name;
+      }
+      loadCurrent();
+    }
+    for (const tab of tabs) {
+      const button = $('book-' + tab + '-tab');
+      button.addEventListener('click', () => selectTab(tab));
+      button.addEventListener('keydown', e => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+        e.preventDefault();
+        const dest = e.key === 'Home' ? 'notes' : e.key === 'End' ? 'tasks' : tabs[1 - tabs.indexOf(tab)];
+        selectTab(dest);
+        $('book-' + dest + '-tab').focus();
+      });
+    }
+    $('book-refresh').addEventListener('click', loadCurrent);
     $('book-latest').addEventListener('click', () => load(''));
     $('book-day').addEventListener('change', () => load());
     $('book-kind').addEventListener('change', updateForm);
@@ -175,5 +205,5 @@ window.FishNotebook = (() => {
     });
   }
 
-  return {init, load};
+  return {init, load: loadCurrent};
 })();

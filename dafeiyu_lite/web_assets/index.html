@@ -1362,60 +1362,114 @@
         </div>
       </section>
 
-      <!-- ==================== 3. 极简人设工坊 ==================== -->
+      <!-- ==================== 私聊手账 ==================== -->
       <section id="tab-notebook" class="tab-panel">
         <div class="book-toolbar">
-          <span id="book-status" class="muted" role="status">正在打开手账…</span>
+          <div id="book-tabs" class="segmented-tabs" role="tablist" aria-label="私聊手账子模块">
+            <button id="book-notes-tab" type="button" class="seg-tab active" aria-selected="true" aria-controls="book-notes-panel" role="tab">日记与词典</button>
+            <button id="book-tasks-tab" type="button" class="seg-tab" aria-selected="false" aria-controls="book-tasks-panel" role="tab" tabindex="-1">提醒与关心</button>
+          </div>
           <button id="book-refresh" class="btn btn-secondary btn-sm" type="button">刷新手账</button>
         </div>
-        <div id="book-content" class="book-grid" hidden>
-          <section class="card book-diary">
-            <div class="book-row">
-              <h2 class="card-title">每日回忆</h2>
-              <label class="mem-pin-check"><input type="checkbox" id="book-diary-enabled" />自动收录</label>
-            </div>
-            <p class="card-desc">只选主人亲口说过的短句，按主人时区整理。图片、引用、转写和禁记内容不收录。</p>
-            <div class="book-row">
-              <input type="date" id="book-day" class="input tabular" aria-label="日记日期" />
-              <button id="book-latest" class="btn btn-secondary btn-sm" type="button">最新一页</button>
-            </div>
-            <div id="book-days" class="book-chips" aria-label="最近有记录的日期"></div>
-            <article class="book-paper">
-              <svg viewBox="0 0 90 50" width="82" height="46" aria-hidden="true">
-                <path fill="currentColor" opacity=".18" d="M13 28C28 5 52 7 67 22L85 12L81 29L86 42L67 34Q36 54 13 28Z"/>
-                <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 24Q2 18 5 15M21 29Q42 7 63 25L77 18Q71 28 77 36L63 31Q39 49 21 29Z M32 27h1 M40 33q6 4 10-4"/>
-                <circle fill="none" stroke="currentColor" cx="15" cy="10" r="4"/>
-              </svg>
-              <h3 id="book-title"></h3>
-              <div id="book-lines"></div>
-            </article>
-            <p class="card-desc">试着在 QQ 私聊说「看看昨天的日记」。移除片段只会从手账中拿掉它，原聊天不变。</p>
-          </section>
-          <section class="card book-dictionary">
-            <div class="book-row">
-              <h2 class="card-title">我们的小词典 <span id="book-count" class="badge tabular"></span></h2>
-              <label class="mem-pin-check"><input type="checkbox" id="book-words-enabled" />聊天时使用</label>
-            </div>
-            <p class="card-desc">在私聊里直接教我「以后我说充电就是出去散步」，也可以在这里写下专属称呼和口头禅。</p>
-            <form id="book-form" class="book-form">
-              <div class="book-fields">
-                <select id="book-kind" class="select" aria-label="词条类型">
-                  <option value="term">黑话</option><option value="nickname">称呼</option><option value="phrase">口头禅</option>
-                </select>
-                <input id="book-term" class="input" aria-label="说法" maxlength="30" required placeholder="例如 充电" />
-              </div>
-              <input id="book-meaning" class="input" maxlength="80" required aria-label="含义" placeholder="例如 出去散步" />
+        <div id="book-notes-panel" role="tabpanel" aria-labelledby="book-notes-tab">
+          <p id="book-status" class="muted book-status" role="status">正在打开手账…</p>
+          <div id="book-content" class="book-grid" hidden>
+            <section class="card book-diary">
               <div class="book-row">
-                <span id="book-form-hint" class="muted">同名黑话会更新含义。</span>
-                <button class="btn btn-primary btn-sm" type="submit" id="book-submit">保存词条</button>
+                <h2 class="card-title">每日回忆</h2>
+                <label class="mem-pin-check"><input type="checkbox" id="book-diary-enabled" />自动收录</label>
               </div>
-            </form>
-            <div id="book-suggestions" class="book-chips"></div>
-            <div id="book-words" class="book-list"></div>
-          </section>
+              <p class="card-desc">只选主人亲口说过的短句，按主人时区整理。图片、引用、转写和禁记内容不收录。</p>
+              <div class="book-row">
+                <input type="date" id="book-day" class="input tabular" aria-label="日记日期" />
+                <button id="book-latest" class="btn btn-secondary btn-sm" type="button">最新一页</button>
+              </div>
+              <div id="book-days" class="book-chips" aria-label="最近有记录的日期"></div>
+              <article class="book-paper">
+                <svg viewBox="0 0 90 50" width="82" height="46" aria-hidden="true">
+                  <path fill="currentColor" opacity=".18" d="M13 28C28 5 52 7 67 22L85 12L81 29L86 42L67 34Q36 54 13 28Z"/>
+                  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 24Q2 18 5 15M21 29Q42 7 63 25L77 18Q71 28 77 36L63 31Q39 49 21 29Z M32 27h1 M40 33q6 4 10-4"/>
+                  <circle fill="none" stroke="currentColor" cx="15" cy="10" r="4"/>
+                </svg>
+                <h3 id="book-title"></h3>
+                <div id="book-lines"></div>
+              </article>
+              <p class="card-desc">试着在 QQ 私聊说「看看昨天的日记」。移除片段只会从手账中拿掉它，原聊天不变。</p>
+            </section>
+            <section class="card book-dictionary">
+              <div class="book-row">
+                <h2 class="card-title">我们的小词典 <span id="book-count" class="badge tabular"></span></h2>
+                <label class="mem-pin-check"><input type="checkbox" id="book-words-enabled" />聊天时使用</label>
+              </div>
+              <p class="card-desc">在私聊里直接教我「以后我说充电就是出去散步」，也可以在这里写下专属称呼和口头禅。</p>
+              <form id="book-form" class="book-form">
+                <div class="book-fields">
+                  <select id="book-kind" class="select" aria-label="词条类型">
+                    <option value="term">黑话</option><option value="nickname">称呼</option><option value="phrase">口头禅</option>
+                  </select>
+                  <input id="book-term" class="input" aria-label="说法" maxlength="30" required placeholder="例如 充电" />
+                </div>
+                <input id="book-meaning" class="input" maxlength="80" required aria-label="含义" placeholder="例如 出去散步" />
+                <div class="book-row">
+                  <span id="book-form-hint" class="muted">同名黑话会更新含义。</span>
+                  <button class="btn btn-primary btn-sm" type="submit" id="book-submit">保存词条</button>
+                </div>
+              </form>
+              <div id="book-suggestions" class="book-chips"></div>
+              <div id="book-words" class="book-list"></div>
+            </section>
+          </div>
+        </div>
+        <div id="book-tasks-panel" role="tabpanel" aria-labelledby="book-tasks-tab" hidden>
+          <p id="task-status" class="muted book-status" role="status">正在查看提醒…</p>
+          <div id="task-content" class="book-grid" hidden>
+            <section class="card">
+              <div class="book-row">
+                <h2 class="card-title" id="task-heading">约个时间</h2>
+                <span id="task-zone" class="badge tabular"></span>
+              </div>
+              <form id="task-form" class="book-form">
+                <label for="task-value" id="task-instruction">像在 QQ 里一样，告诉我时间和事情。</label>
+                <textarea class="input" rows="2" id="task-value" maxlength="180" autocomplete="off" required placeholder="明早八点提醒我带伞" aria-describedby="task-hint"></textarea>
+                <div id="task-samples" class="book-chips" aria-label="填入示例">
+                  <button class="filter-pill" type="button">半小时后提醒我喝水</button>
+                  <button class="filter-pill" type="button">工作日八点提醒我打卡</button>
+                  <button class="filter-pill" type="button">明晚七点问问我面试怎么样</button>
+                </div>
+                <span class="muted" id="task-hint">点击示例可填入。工作日指周一至周五。</span>
+                <div class="book-row">
+                  <button class="btn btn-ghost btn-sm" type="button" id="task-discard" hidden>取消修改</button>
+                  <button class="btn btn-primary btn-sm" type="submit" id="task-submit">添加提醒</button>
+                </div>
+              </form>
+              <div id="task-feedback" role="status" aria-live="polite" hidden></div>
+              <div class="book-row">
+                <h3 class="task-subtitle">怎么提醒我</h3>
+                <label class="mem-pin-check"><input type="checkbox" id="task-push" />尝试 QQ 主动私信</label>
+              </div>
+              <p class="card-desc" id="task-mode"></p>
+              <div class="book-row">
+                <h3 class="task-subtitle">隔天问候</h3>
+                <label class="mem-pin-check"><input type="checkbox" id="task-care" />自动关心</label>
+              </div>
+              <p class="card-desc">只在你明确提到疲惫，或明天有面试、考试、答辩时安排一句问候。每天最多一条，9 点至 22 点间带出。关闭会移除未送出的自动问候，手动设置的提醒不变。</p>
+            </section>
+            <section class="card">
+              <div class="book-row">
+                <h2 class="card-title">提醒清单 <span id="task-count" class="badge tabular"></span></h2>
+                <div class="book-chips" role="group" aria-label="筛选提醒">
+                  <button class="filter-pill active" id="task-open" type="button" aria-pressed="true">待办</button>
+                  <button class="filter-pill" id="task-history" type="button" aria-pressed="false">已结束</button>
+                </div>
+              </div>
+              <div class="task-list" id="task-list"></div>
+              <p class="card-desc" id="task-foot">在 QQ 私聊发「提醒列表」查编号，再发「推迟提醒 1 10分钟」或「完成提醒 1」。</p>
+            </section>
+          </div>
         </div>
       </section>
 
+      <!-- ==================== 3. 极简人设工坊 ==================== -->
       <section id="tab-persona" class="tab-panel">
         <div class="persona-grid">
           <div class="card">
@@ -2514,6 +2568,7 @@
   </div>
 </dialog>
 <script src="/assets/pet.js?v=__ASSET_VERSION__"></script>
+<script src="/assets/reminders.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/notebook.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/app.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/navigation.js?v=__ASSET_VERSION__"></script>
