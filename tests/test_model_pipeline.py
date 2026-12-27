@@ -337,6 +337,38 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("枫叶小挂件", str(self.embed_calls))
         self.assertEqual(len(self.store.list_memories(ROOM)), 1)
 
+    async def test_fts_overlaps_embedding_and_rechecks_active_ids(self):
+        self.cfg.group_memory_to_private = False
+        old = self.store.add_memory(OWNER, "奶茶只加芋圆")
+        live = self.store.add_memory(OWNER, "奶茶要常温")
+        foreign = self.store.add_memory(ROOM, "群里的奶茶节")
+        loop = asyncio.get_running_loop()
+        prefetched = asyncio.Event()
+        prefetch = self.store.prefetch_memory_ids
+        embed = self.hub.embedding_client.embed_content
+
+        def lookup(*args, **kwargs):
+            ids = prefetch(*args, **kwargs)
+            self.assertIn(old, ids)
+            self.assertIn(live, ids)
+            loop.call_soon_threadsafe(prefetched.set)
+            return (*ids, foreign)  # 即使给出别的会话的 ID 也不能拿到正文
+
+        async def delayed(**kwargs):
+            await asyncio.wait_for(prefetched.wait(), 2)
+            self.store.archive_memory(OWNER, old)
+            return await embed(**kwargs)
+
+        with patch.object(self.store, "prefetch_memory_ids", side_effect=lookup) as query, \
+                patch.object(self.hub.embedding_client, "embed_content", side_effect=delayed):
+            await self.turn("我平时怎么喝奶茶")
+        query.assert_called_once()
+        self.assertTrue(self.hub.metrics[-1].trace["parallel_fts"])
+        self.assertIn("奶茶要常温", self.wire.prompts[0])
+        for secret in ["群里的奶茶节", "奶茶只加芋圆"]:
+            self.assertNotIn(secret, self.wire.prompts[0])
+            self.assertNotIn(secret, str(self.checks))
+
     async def test_rate_limits_skip_following_requests_keep_local_fts_and_mood(self):
         self.store.add_memory(OWNER, "喝拿铁习惯加杏仁奶", tier="sonnet")
         self.embed_failure = self.decision_failure = "rate"

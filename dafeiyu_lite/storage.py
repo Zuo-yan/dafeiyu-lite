@@ -1799,36 +1799,39 @@ class LiteStore:
         limit: int = 6,
     ) -> list[MemoryRecord]:
         """仅基于草稿文本做严格 FTS5 匹配（不保底补位），用于精准探测主轮漏召回记忆。"""
-        terms = _extract_query_terms(draft_text)
-        if not terms:
+        with closing(self._connect()) as db:
+            return self._lexical_candidates(db, scope_key, draft_text, set(exclude_ids), limit)
+
+    def _lexical_candidates(self, db: sqlite3.Connection, scope_key: str, query: str,
+                            exclude_set: set[int], limit: int) -> list[MemoryRecord]:
+        terms = _extract_query_terms(query)
+        if not terms or limit <= 0:
             return []
-        exclude_set = set(exclude_ids)
         fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
         results: list[MemoryRecord] = []
-        with closing(self._connect()) as db:
-            try:
-                fts_rows = db.execute(
-                    """
-                    SELECT m.*
-                    FROM memories_fts f
-                    CROSS JOIN memories m ON m.id = f.memory_id
-                    WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
-                      AND (m.expires_at <= 0 OR m.expires_at > ?)
-                      AND memories_fts MATCH ?
-                    ORDER BY bm25(memories_fts), m.pinned DESC, m.id DESC
-                    LIMIT ?
-                    """,
-                    (scope_key, scope_key, time.time(), fts_query, limit + len(exclude_set)),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
-            for r in fts_rows:
-                rec = self._row_to_memory(r)
-                if rec.id in exclude_set:
-                    continue
-                results.append(rec)
-                if len(results) >= limit:
-                    break
+        try:
+            fts_rows = db.execute(
+                """
+                SELECT m.*
+                FROM memories_fts f
+                CROSS JOIN memories m ON m.id = f.memory_id
+                WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                  AND (m.expires_at <= 0 OR m.expires_at > ?)
+                  AND memories_fts MATCH ?
+                ORDER BY bm25(memories_fts), m.pinned DESC, m.id DESC
+                LIMIT ?
+                """,
+                (scope_key, scope_key, time.time(), fts_query, limit + len(exclude_set)),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        for r in fts_rows:
+            rec = self._row_to_memory(r)
+            if rec.id in exclude_set:
+                continue
+            results.append(rec)
+            if len(results) >= limit:
+                break
         return results
 
     def list_memories(
@@ -2944,8 +2947,9 @@ class LiteStore:
                 FROM memory_graph_edges g
                 JOIN memories m ON m.id = g.memory_id
                 WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                  AND (m.expires_at <= 0 OR m.expires_at > ?)
                 """,
-                (scope_key, scope_key),
+                (scope_key, scope_key, time.time()),
             ).fetchall()
             if not edge_rows:
                 return []
@@ -2969,6 +2973,27 @@ class LiteStore:
             }
             return [(rec_map[mid], sc) for mid, sc in ranked if mid in rec_map]
 
+    def prefetch_memory_ids(self, scope_key: str, cues: str, *, exclude_ids: Iterable[int],
+                            limit: int = 24) -> tuple[int, ...]:
+        """向量请求在途时完成 FTS 排序。只交付候选编号，稍后重新检查有效性。"""
+        return tuple(m.id for m in self.search_memories_for_draft(
+            scope_key, cues, exclude_ids=exclude_ids, limit=limit,
+        ))
+
+    @staticmethod
+    def _live_candidates(db: sqlite3.Connection, scope_key: str, ids: Sequence[int],
+                         excluded: set[int]) -> list[MemoryRecord]:
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.execute(
+            f"""SELECT * FROM memories WHERE scope_key = ? AND status = 'active'
+                AND id IN ({placeholders}) AND (expires_at <= 0 OR expires_at > ?)""",
+            (scope_key, *ids, time.time()),
+        )
+        by_id = {r["id"]: LiteStore._row_to_memory(r) for r in rows if r["id"] not in excluded}
+        return [by_id[mid] for mid in ids if mid in by_id]
+
     def hybrid_search_memories(
         self,
         scope_key: str,
@@ -2983,14 +3008,18 @@ class LiteStore:
         include_fallback: bool = True,
         sender_label: str = "",
         is_owner: bool = False,
+        prefetched_ids: tuple[int, ...] | None = None,
     ) -> tuple[list[MemoryRecord], dict[int, float]]:
         """三路 RRF 融合：向量语义检索 + FTS5 字面检索 + SQLite 海马体 2 跳图谱联想 + 重要度/说话人加权。"""
-        if query_vec is None or not query_vec:
-            base_recs = (
-                self.search_memories_for_draft(scope_key, query_text, exclude_ids=exclude_ids, limit=limit)
-                if not include_fallback
-                else self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_ids)
-            )
+        exclude_set = set(exclude_ids)
+        if not query_vec:
+            if include_fallback:
+                base_recs = self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_set)
+            elif prefetched_ids is not None:
+                with closing(self._connect()) as db:
+                    base_recs = self._live_candidates(db, scope_key, prefetched_ids[:limit], exclude_set)
+            else:
+                base_recs = self.search_memories_for_draft(scope_key, query_text, exclude_ids=exclude_set, limit=limit)
             if not query_text.strip():
                 return base_recs, {}
             # 无向量降级路径也启用本地 2 跳海马体图谱扩展（补齐多跳隐式关联，零网络耗时）
@@ -2999,7 +3028,7 @@ class LiteStore:
                 scope_key,
                 query_text,
                 seed_memory_ids=seed_ids,
-                exclude_ids=exclude_ids,
+                exclude_ids=exclude_set,
                 limit=max(6, limit // 2),
             )
             if not graph_hits:
@@ -3012,7 +3041,6 @@ class LiteStore:
                     seen.add(rec.id)
             return merged[:limit], {}
 
-        exclude_set = set(exclude_ids)
         records_by_id: dict[int, MemoryRecord] = {}
         vec_scores: dict[int, float] = {}
         fts_ranked: list[int] = []
@@ -3028,9 +3056,9 @@ class LiteStore:
                 FROM memories m
                 JOIN memory_vectors v ON v.memory_id = m.id
                 WHERE m.scope_key = ? AND m.status = 'active'
-                  AND v.model = ? AND v.dim = ?
+                  AND (m.expires_at <= 0 OR m.expires_at > ?) AND v.model = ? AND v.dim = ?
                 """,
-                (scope_key, model, int(dim)),
+                (scope_key, now_ts, model, int(dim)),
             )
             for r in v_rows:
                 mid = int(r["id"])
@@ -3049,34 +3077,14 @@ class LiteStore:
                     records_by_id[row["id"]] = self._row_to_memory(row)
                 vec_ranked = [mid for mid in candidates if mid in records_by_id]
 
-            # 2) FTS5 精确/2-gram 字面检索
-            terms = _extract_query_terms(query_text)
-            if terms:
-                fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
-                try:
-                    fts_rows = db.execute(
-                        """
-                        SELECT m.*
-                        FROM memories_fts f
-                        CROSS JOIN memories m ON m.id = f.memory_id
-                        WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
-                          AND memories_fts MATCH ?
-                        ORDER BY bm25(memories_fts), m.id DESC
-                        LIMIT ?
-                        """,
-                        (scope_key, scope_key, fts_query, 12 + len(exclude_set)),
-                    ).fetchall()
-                    for r in fts_rows:
-                        mid = int(r["id"])
-                        if mid in exclude_set:
-                            continue
-                        records_by_id.setdefault(mid, self._row_to_memory(r))
-                        if mid not in fts_ranked:
-                            fts_ranked.append(mid)
-                            if len(fts_ranked) >= 12:
-                                break
-                except sqlite3.OperationalError:
-                    pass
+            # 空元组也表示检索已结束，不能因为零命中再查一次。
+            if prefetched_ids is None:
+                lexical = self._lexical_candidates(db, scope_key, query_text, exclude_set, 12)
+            else:
+                lexical = self._live_candidates(db, scope_key, prefetched_ids, exclude_set)[:12]
+            for rec in lexical:
+                records_by_id.setdefault(rec.id, rec)
+                fts_ranked.append(rec.id)
 
             # 3) 可选：最新 3 条 learned/manual 保底（防止刚教的新梗短问句漏召回）
             if include_fallback:

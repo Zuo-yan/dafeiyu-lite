@@ -2799,13 +2799,29 @@ class RuntimeHub:
                         not memory_fast_path
                         and (bool(cues) or bool(images) or self.config.sticker_vector_enabled)
                     )
+                    prefetched_ids = None
                     if need_query_vec and self.embedding_client.is_available():
-                        emb_res = await self.embedding_client.embed_content(
-                            text=search_query,
-                            image_paths=images[:1],
-                            task_type="RETRIEVAL_QUERY",
-                            timeout_sec=5.0,
-                        )
+                        # 仅并行本地只读 FTS。模型调用留在当前任务，保留请求计时与取消语义。
+                        lexical = None
+                        if cues:
+                            lexical = asyncio.create_task(asyncio.to_thread(
+                                self.store.prefetch_memory_ids, scope_key, cues, exclude_ids=pinned_ids,
+                            ))
+                        try:
+                            emb_res = await self.embedding_client.embed_content(
+                                text=search_query,
+                                image_paths=images[:1],
+                                task_type="RETRIEVAL_QUERY",
+                                timeout_sec=5.0,
+                            )
+                        except BaseException:
+                            if lexical is not None:
+                                lexical.cancel()
+                                await asyncio.gather(lexical, return_exceptions=True)
+                            raise
+                        if lexical is not None:
+                            prefetched_ids = await lexical
+                            trace["parallel_fts"] = True
                         vec_latency_ms = emb_res.latency_ms
                         vec_provider = emb_res.provider
                         vec_failed_over = emb_res.failed_over
@@ -2822,7 +2838,7 @@ class RuntimeHub:
                             self.store.hybrid_search_memories,
                             scope_key, cues, query_vec if cues or images else None, model=emb_model, dim=emb_dim,
                             limit=24, exclude_ids=pinned_ids, sender_label=sender_label, is_owner=is_owner,
-                            include_fallback=False,
+                            include_fallback=False, prefetched_ids=prefetched_ids,
                         )
                         recalled_episodes = await asyncio.to_thread(
                             self._recall_episodes,
