@@ -55,7 +55,7 @@ from .memory_backup import (
 )
 from .config import AppConfig, PACKAGE_ROOT, clamp_setting
 from .context_budget import condense_tool, head_tail
-from .context_policy import recall_budget
+from .context_policy import detail_topic, recall_budget
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .dynamic_router import (
     DynamicRoutePlan,
@@ -3279,8 +3279,8 @@ class RuntimeHub:
                         early = bool(
                             is_warm and self.config.adaptive_window_enabled
                             and isinstance(self.backend, WindowBackend)
-                            and not (expand_episodes or quote or images or image_status != "none"
-                                     or budget.mode == "detail" or suggest_web_search)
+                            and not (source_quoted or indirect_input or images or image_status != "none"
+                                     or detail_topic(search_query) or suggest_web_search)
                             and self.backend.should_rotate_early(
                                 backend_scope, cand_model, max_turns=self._window_turn_limit(),
                                 max_tokens=self.config.window_max_tokens,

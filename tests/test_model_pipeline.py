@@ -358,6 +358,13 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.wire.session_no, first)
         backend.observe_draft(OWNER, meta.model_id, dict(stage="draft", mode="delta", ok=True,
                                                         chars=100, first_text_ms=1900))
+        # 固定记忆预算不应取消换窗策略对纠错消息的保护。
+        self.hub.config.adaptive_memory_enabled = False
+        correction = await self.turn("纠正一下，我不吃花生")
+        self.assertEqual(correction["window"]["mode"], "delta")
+        self.assertEqual(self.wire.session_no, first)
+        backend.observe_draft(OWNER, meta.model_id, dict(stage="draft", mode="delta", ok=True,
+                                                        chars=100, first_text_ms=1900))
         ordinary = await self.turn("早呀")
         self.assertTrue(ordinary["window"]["early_rotation"])
         self.assertEqual(ordinary["window"]["mode"], "full")

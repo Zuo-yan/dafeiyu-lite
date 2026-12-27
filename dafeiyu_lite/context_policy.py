@@ -22,6 +22,11 @@ class RecallBudget:
     sonnets: int
 
 
+def detail_topic(text: str) -> bool:
+    """换窗和记忆预算各自可关闭，但应当对需要连续上下文的话题作出一致判断。"""
+    return bool(_DETAIL.search(text) or wants_episode_detail(text) or len(text) > 72)
+
+
 def recall_budget(text: str, *, items: int, chars: int, adaptive: bool, trivial: bool,
                   rich_input: bool, pressure: bool) -> RecallBudget:
     """置顶记忆与情景回忆另计。不会因窗口压力削减纠错与追问的检索结果。"""
@@ -29,7 +34,7 @@ def recall_budget(text: str, *, items: int, chars: int, adaptive: bool, trivial:
         return RecallBudget("skip", 0, 0, 0)
     if not adaptive:
         return RecallBudget("fixed", items, chars, min(2, max(0, items - 1)))
-    if rich_input or _DETAIL.search(text) or wants_episode_detail(text) or len(text) > 72:
+    if rich_input or detail_topic(text):
         return RecallBudget("detail", items, chars, min(2, items))
     if pressure or len(text.strip()) <= 8:
         return RecallBudget("compact", min(items, 3), max(180, chars // 2), 1)
