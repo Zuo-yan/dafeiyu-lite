@@ -222,8 +222,6 @@ class NotebookLearner:
             return False
 
         state = await asyncio.to_thread(hub.notebook.get_learning_state, scope_key)
-        if not state["words_enabled"] or not state["auto_learn_enabled"]:
-            return False
         if state["last_auto_learn_at"] > 0 and (now_ts - state["last_auto_learn_at"]) < AUTO_LEARN_COOLDOWN_SEC:
             return False
 
@@ -247,6 +245,11 @@ class NotebookLearner:
             timeout_sec=35.0,
         )
         candidates = parse_learned_words(raw_text, max_items=MAX_AUTO_LEARN_ITEMS)
+        # 模型自行编造的词和仅由机器人说过的词都不写入。
+        evidence = [_plain(text[:220]).casefold() for _, text in recent_dialog]
+        candidates = [item for item in candidates if any(
+            _plain(item["term"]).casefold() in line for line in evidence
+        )]
         saved = await asyncio.to_thread(
             hub.notebook.save_auto_words,
             scope_key,
@@ -268,33 +271,18 @@ class NotebookLearner:
         cursor: int,
     ) -> tuple[int, list[tuple[str, str]], int]:
         with closing(hub.store._connect()) as db:
-            count_row = db.execute(
-                """SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id
-                   FROM turns
-                   WHERE scope_key=? AND id > ? AND role='user' AND sender_id=?
-                     AND exclude_recall=0""",
-                (scope_key, cursor, owner_id),
-            ).fetchone()
-            user_cnt = int(count_row["cnt"] or 0) if count_row else 0
-            max_id = int(count_row["max_id"] or 0) if count_row else 0
-            if user_cnt < AUTO_LEARN_MIN_TURNS:
-                return user_cnt, [], max_id
+            # 只读主人原话，避免机器人的复述、图片描述、引用和群聊线索被二次学习。
             rows = db.execute(
-                """SELECT id, role, content FROM turns
-                   WHERE scope_key=? AND id > ? AND exclude_recall=0
-                     AND (role='assistant' OR sender_id=?)
+                """SELECT id, content FROM turns
+                   WHERE scope_key=? AND id>? AND role='user' AND sender_id=? AND exclude_recall=0
+                     AND reply_to_msg_id='' AND image_note='' AND media_files IN ('','[]')
                    ORDER BY id DESC LIMIT 40""",
                 (scope_key, cursor, owner_id),
             ).fetchall()
-        dialog: list[tuple[str, str]] = []
-        for row in reversed(rows):
-            text = str(row["content"] or "").strip()
-            if not text:
-                continue
-            if row["role"] == "user" and not safe_private_text(text):
-                continue
-            label = "主人" if row["role"] == "user" else "大肥鱼"
-            dialog.append((label, text))
-            if int(row["id"]) > max_id:
-                max_id = int(row["id"])
+        dialog = [
+            ("主人", row["content"].strip()) for row in reversed(rows)
+            if row["content"].strip() and safe_private_text(row["content"])
+        ]
+        user_cnt = len(dialog)
+        max_id = int(rows[0]["id"]) if rows else cursor
         return user_cnt, dialog, max_id

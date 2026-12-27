@@ -58,9 +58,7 @@ window.FishNotebook = (() => {
       updateForm();
       return;
     }
-    $('book-diary-enabled').checked = data.diary_enabled;
     $('book-words-enabled').checked = data.words_enabled;
-    $('book-auto-learn-enabled').checked = Boolean(data.auto_learn_enabled);
     $('book-day').value = data.page?.day || '';
     for (const day of data.days.slice(0, 7)) {
       const btn = action(day.slice(5).replace('-', '/'), () => load(day), 'filter-pill');
@@ -81,8 +79,7 @@ window.FishNotebook = (() => {
     }
     if (data.page?.closing) $('book-lines').append(node('p', 'muted', data.page.closing));
     if (!data.page?.entries.length) {
-      $('book-lines').append(node('p', 'muted', data.diary_enabled
-        ? '这页还是空白。和大肥鱼聊聊刚刚发生的事吧。' : '自动收录已暂停，以前的日记仍可翻阅。'));
+      $('book-lines').append(node('p', 'muted', '这页还是空白。和大肥鱼聊聊刚刚发生的事吧。'));
     }
 
     $('book-count').textContent = data.words.length + ' / 100';
@@ -242,14 +239,10 @@ window.FishNotebook = (() => {
     $('book-latest').addEventListener('click', () => load(''));
     $('book-day').addEventListener('change', () => load());
     $('book-kind').addEventListener('change', updateForm);
-    for (const id of ['book-words-enabled', 'book-auto-learn-enabled', 'book-diary-enabled']) {
-      $(id).addEventListener('change', () => change({
-        op: 'options',
-        words_enabled: $('book-words-enabled').checked,
-        auto_learn_enabled: $('book-auto-learn-enabled').checked,
-        diary_enabled: $('book-diary-enabled').checked,
-      }));
-    }
+    $('book-words-enabled').addEventListener('change', () => change({
+      op: 'options',
+      words_enabled: $('book-words-enabled').checked,
+    }));
     $('book-extract-btn').addEventListener('click', extractFromMemories);
     $('book-form').addEventListener('input', () => { draftVersion = snapshot?.revision; });
     $('book-form').addEventListener('submit', e => {

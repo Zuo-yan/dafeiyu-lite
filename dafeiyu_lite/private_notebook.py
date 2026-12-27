@@ -203,10 +203,10 @@ class PrivateNotebook:
             )]
             day = selected or (days[0] if days else "")
             page = _page(day, self._rows(db, scope, day)) if day else None
-            suggestions = self._suggestions(db, scope, words) if settings["diary_enabled"] and settings["words_enabled"] else []
+            suggestions = self._suggestions(db, scope, words) if settings["words_enabled"] else []
         return {"bound": True, "words": words, "revision": settings["revision"], "days": days,
-                "words_enabled": bool(settings["words_enabled"]), "diary_enabled": bool(settings["diary_enabled"]),
-                "auto_learn_enabled": bool(settings["auto_learn_enabled"]),
+                "words_enabled": bool(settings["words_enabled"]), "diary_enabled": True,
+                "auto_learn_enabled": True,
                 "memory_extracted": bool(float(settings["memory_extracted_at"] or 0) > 0),
                 "memory_extracted_at": float(settings["memory_extracted_at"] or 0),
                 "memory_extracted_count": int(settings["memory_extracted_count"] or 0),
@@ -239,19 +239,11 @@ class PrivateNotebook:
             if not from_chat and payload.get("revision") != settings["revision"]:
                 raise ValueError("词典或绑定已变化，请刷新后再操作。")
             if op == "options":
-                words, diary = payload.get("words_enabled"), payload.get("diary_enabled")
-                if type(words) is not bool or type(diary) is not bool:
-                    raise ValueError("请检查私聊手账开关。")
-                if "auto_learn_enabled" in payload:
-                    auto_learn = payload.get("auto_learn_enabled")
-                    if type(auto_learn) is not bool:
-                        raise ValueError("请检查自动学习开关。")
-                else:
-                    auto_learn = bool(settings["auto_learn_enabled"])
-                db.execute(
-                    "UPDATE notebook_options SET words_enabled=?,diary_enabled=?,auto_learn_enabled=? WHERE scope_key=?",
-                    (words, diary, auto_learn, scope),
-                )
+                # 旧控制台可能仍发送两个已废弃的选项。仅允许切换词典在聊天中的使用。
+                words = payload.get("words_enabled")
+                if type(words) is not bool:
+                    raise ValueError("请检查聊天时使用词典的开关。")
+                db.execute("UPDATE notebook_options SET words_enabled=? WHERE scope_key=?", (words, scope))
                 result = "已保存手账设置。"
             elif op == "remove_entry":
                 tid = payload.get("id")
@@ -278,8 +270,6 @@ class PrivateNotebook:
                     )
                 result = "已删除词条。"
             elif op in ("save", "forget"):
-                if from_chat and not settings["words_enabled"]:
-                    raise ValueError("私聊词典已暂停，可以在「私聊手账」里重新开启。")
                 result = self._edit(db, scope, payload)
             else:
                 raise ValueError("不支持这项手账操作。")

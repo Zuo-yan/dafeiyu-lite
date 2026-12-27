@@ -626,6 +626,16 @@ class LiteStore:
                 db.execute("ALTER TABLE notebook_options ADD COLUMN last_auto_learn_turn_id INTEGER NOT NULL DEFAULT 0")
             if "last_auto_learn_at" not in nb_opt_cols:
                 db.execute("ALTER TABLE notebook_options ADD COLUMN last_auto_learn_at REAL NOT NULL DEFAULT 0")
+            # 旧开关仅用于兼容。恢复收录时从现在起学习，不追溯关闭期间的聊天。
+            db.execute(
+                """UPDATE notebook_options SET
+                   last_auto_learn_turn_id=CASE WHEN auto_learn_enabled=0 OR words_enabled=0 THEN
+                     MAX(last_auto_learn_turn_id, COALESCE((SELECT MAX(id) FROM turns
+                          WHERE turns.scope_key=notebook_options.scope_key),0))
+                     ELSE last_auto_learn_turn_id END,
+                   auto_learn_enabled=1,diary_enabled=1
+                   WHERE auto_learn_enabled=0 OR diary_enabled=0"""
+            )
             nb_word_cols = {row["name"] for row in db.execute("PRAGMA table_info(notebook_words)").fetchall()}
             if "source" not in nb_word_cols:
                 db.execute("ALTER TABLE notebook_words ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
@@ -770,11 +780,10 @@ class LiteStore:
                 self.index_turn_detail(db, inserted.lastrowid, scope_key, role, content, image_note, sender_id)
                 if (diary_stamp and role == "user" and sender_id and scope_key == f"private:{sender_id}"
                         and not image_note):
-                    # 和原始发言在同一个事务内落库，尊重推理过程中主人暂停日记的操作。
+                    # 调用方仅为已绑定主人的合规发言生成时间戳，无需先访问手账创建设置。
                     db.execute(
-                        """INSERT INTO notebook_diary(turn_id,scope_key,day,hm)
-                           SELECT ?,scope_key,?,? FROM notebook_options WHERE scope_key=? AND diary_enabled=1""",
-                        (inserted.lastrowid, *diary_stamp, scope_key),
+                        "INSERT INTO notebook_diary(turn_id,scope_key,day,hm) VALUES(?,?,?,?)",
+                        (inserted.lastrowid, scope_key, *diary_stamp),
                     )
             # 连发按一轮记忆，但 QQ 可逐句引用。原始 id 和 REFIDX 必须共用同一条隐私规则。
             refs = message_refs or ([(msg_id, content, image_note)] if msg_id else [])

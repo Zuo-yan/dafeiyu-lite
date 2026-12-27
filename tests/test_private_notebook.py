@@ -35,6 +35,26 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
     def say(self, text, day="2026-06-15", hour="08:25", sender="sample", **kw):
         self.store.append_turn(OWNER, role="user", content=text, sender_id=sender, diary_stamp=(day, hour), **kw)
 
+    def test_always_on_upgrade_preserves_cursor_and_manual_control(self):
+        self.book.snapshot()
+        with closing(self.store._connect()) as db, db:
+            db.execute("UPDATE notebook_options SET diary_enabled=0,auto_learn_enabled=0,words_enabled=0")
+        self.store.append_turn(OWNER, role="user", sender_id="sample", content="旧版暂停时说的内容")
+        self.store._init_schema()
+        cursor = self.book.get_learning_state(OWNER)["last_auto_learn_turn_id"]
+        self.assertGreater(cursor, 0)
+        self.say("今天一起去看电影了")
+        self.store._init_schema()
+        self.assertEqual(self.book.get_learning_state(OWNER)["last_auto_learn_turn_id"], cursor)
+        current = self.book.snapshot()
+        self.assertTrue(current["diary_enabled"] and current["auto_learn_enabled"])
+        self.assertFalse(current["words_enabled"])
+        self.assertEqual(len(current["page"]["entries"]), 1)
+        self.teach("黑话 充电 = 睡觉")
+        self.assertFalse(self.book.vocabulary(OWNER, "充电").note)
+        self.teach("忘掉黑话 充电")
+        self.assertEqual(self.book.snapshot()["words"], [])
+
     def test_nickname_longest_match_and_correction(self):
         self.teach("以后叫我小岚")
         self.teach("黑话 充电 = 睡觉")
@@ -137,7 +157,7 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.post(url, json=options)).status, 200)
                 self.assertTrue((await (await client.get(url)).json())["push_enabled"])
 
-    async def test_web_binding_revision_and_pause(self):
+    async def test_web_binding_revision_and_always_on_notebook(self):
         async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:
             res = await client.get("/api/notebook")
             self.assertEqual(res.status, 200)
@@ -147,10 +167,13 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
             change = dict(revision=data["revision"], op="save", term="看海", meaning="买花", kind="term")
             self.assertEqual((await client.post("/api/notebook", json=change)).status, 200)
             self.assertEqual((await client.post("/api/notebook", json=change)).status, 400)
-            pause = dict(revision=self.book.snapshot()["revision"], op="options", diary_enabled=False, words_enabled=False)
+            pause = dict(revision=self.book.snapshot()["revision"], op="options", diary_enabled=False,
+                         auto_learn_enabled=False, words_enabled=False)
             self.assertEqual((await client.post("/api/notebook", json=pause)).status, 200)
             self.say("去海边看日落了")
-            self.assertIsNone(self.book.snapshot()["page"])
+            current = self.book.snapshot()
+            self.assertTrue(current["diary_enabled"] and current["auto_learn_enabled"])
+            self.assertIn("去海边看日落了", str(current["page"]))
             self.assertFalse(self.book.vocabulary(OWNER, "看海").note)
             with patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID="different"):
                 data = await (await client.get("/api/notebook?scope=" + OWNER)).json()
@@ -257,7 +280,7 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(called[0], 0)
             self.assertTrue(self.book.snapshot()["memory_extracted"])
 
-    async def test_idle_auto_learn_threshold_toggle_and_cursor(self):
+    async def test_idle_auto_learn_independent_of_chat_toggle_and_cursor(self):
         # 未达阈值不触发
         for i in range(6):
             self.say(f"第{i}句普通聊天内容")
@@ -265,8 +288,10 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
 
         async def fake_complete_text(**_kw):
             calls[0] += 1
+            self.assertNotIn("其他暗语", _kw["prompt_text"])
             return (
-                '{"items": [{"kind": "term", "term": "续命水", "meaning": "冰美式"}]}',
+                '{"items": [{"kind": "term", "term": "续命水", "meaning": "冰美式"},'
+                '{"kind": "term", "term": "没有说过", "meaning": "凭空杜撰"}]}',
                 "fake-model",
                 10.0,
                 {},
@@ -279,23 +304,13 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ran0)
             self.assertEqual(calls[0], 0)
 
-            # 补足到 12 条，但先关闭自动学习开关 -> 不触发
+            # 关闭聊天使用仍能整理主人原话，群聊不触发，引用和图片不作证据。
+            self.say("转发里面有其他暗语", reply_to_msg_id="quoted")
+            self.say("配图里面有其他暗语", image_note="photo")
             for i in range(6, 13):
                 self.say(f"第{i}句聊到续命水就是冰美式")
-            snap = self.book.snapshot()
             self.book.change(dict(
-                op="options", words_enabled=True, diary_enabled=True,
-                auto_learn_enabled=False, revision=snap["revision"],
-            ))
-            self.assertFalse(await self.hub.notebook_learner.maybe_auto_learn_scope(
-                self.hub, OWNER, now_ts=100_000.0, idle_sec=3600.0,
-            ))
-
-            # 打开自动学习开关，但群聊作用域不触发，主人私聊触发一次并推进游标
-            snap = self.book.snapshot()
-            self.book.change(dict(
-                op="options", words_enabled=True, diary_enabled=True,
-                auto_learn_enabled=True, revision=snap["revision"],
+                op="options", words_enabled=False, revision=self.book.snapshot()["revision"],
             ))
             self.assertFalse(await self.hub.notebook_learner.maybe_auto_learn_scope(
                 self.hub, "group:other", now_ts=100_000.0, idle_sec=3600.0,
