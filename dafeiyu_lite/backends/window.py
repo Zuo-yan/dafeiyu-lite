@@ -23,6 +23,7 @@ class SessionMeta:
     last_used_at: float = field(default_factory=time.time)
     last_image_at: float = 0.0
     persona_hash: str = ""
+    memory_versions: dict[int, tuple[float, int, int]] = field(default_factory=dict, init=False)
     injected_memory_ids: set[int] = field(default_factory=set)
     injected_episode_ids: set[int] = field(default_factory=set)
     last_life_hash: str = ""
@@ -41,6 +42,10 @@ class WindowBackend(LLMBackend):
     def window_changed(self, req: ReplyRequest) -> bool:
         return req.expected_window is not None and self.session_marker(req.scope_key) is not req.expected_window
 
+    def memory_versions(self, scope_key: str) -> dict[int, tuple[float, int, int]]:
+        meta = self._session_meta.get(scope_key)
+        return dict(meta.memory_versions) if meta else {}
+
     def episode_coverage(self, scope_key: str) -> dict[int, EpisodeMark]:
         meta = self._session_meta.get(scope_key)
         return dict(meta.episode_marks) if meta else {}
@@ -53,6 +58,7 @@ class WindowBackend(LLMBackend):
         memory_ids: Iterable[int] = (),
         episode_ids: Iterable[int] = (),
         episode_marks: dict[int, EpisodeMark] | None = None,
+        memory_versions: dict[int, tuple[float, int, int]] | None = None,
         has_images: bool = False,
         life_hash: str = "",
         stickers_sig: str = "",
@@ -66,6 +72,8 @@ class WindowBackend(LLMBackend):
             meta.persona_hash = persona_hash
         meta.injected_memory_ids.update(int(mid) for mid in memory_ids)
         meta.injected_episode_ids.update(int(eid) for eid in episode_ids)
+        if memory_versions:
+            meta.memory_versions.update(memory_versions)
         if episode_marks:
             meta.episode_marks.update(episode_marks)
         if life_hash:

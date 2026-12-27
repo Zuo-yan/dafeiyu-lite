@@ -3137,6 +3137,11 @@ class RuntimeHub:
                     ])))
                     # 仅成功的生成可以复用。超时或任务取消后，下一次必须重新发送完整上下文。
                     reset_prompt = preview or self._prompt_scopes.pop(backend_scope, None) != persona_hash
+                    if not reset_prompt and isinstance(self.backend, WindowBackend):
+                        # 旧偏好可能在后台到期、被取代或在控制台撤回。全量重发也必须使用新会话。
+                        reset_prompt = not self.store.window_memories_current(
+                            scope_key, self.backend.memory_versions(backend_scope)
+                        )
                     summary_rec = self.store.get_session_summary(scope_key)
                     latest_turn_ts = self.store.latest_turn_time(scope_key)
                     active_summary = ""
@@ -3265,8 +3270,13 @@ class RuntimeHub:
                                 persona_hash=persona_hash,
                                 memory_ids=sent_bundle.memory_ids,
                                 episode_ids=sent_bundle.episode_marks.keys(),
-                                **({"episode_marks": sent_bundle.episode_marks}
-                                   if isinstance(self.backend, WindowBackend) else {}),
+                                **({
+                                    "episode_marks": sent_bundle.episode_marks,
+                                    "memory_versions": {
+                                        m.id: (m.updated_at, m.tier, m.importance)
+                                        for m in recalled if m.id in sent_bundle.memory_ids
+                                    },
+                                } if isinstance(self.backend, WindowBackend) else {}),
                                 has_images=bool(images),
                                 life_hash=life_hash,
                                 stickers_sig=stickers_sig,

@@ -396,6 +396,17 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(duplicate["memory_saved"])
         self.assertEqual(len(self.store.list_memories(OWNER)), 3)
 
+    async def test_retire_previous_preference_even_on_trivial_chat(self):
+        mid = self.store.add_memory(OWNER, "咖啡店总点橙皮拿铁")
+        await self.turn("咖啡店的拿铁选哪一种")
+        self.assertIn("橙皮拿铁", self.wire.prompts[-1])
+        self.assertEqual((await self.turn("在吗"))["window"]["mode"], "delta")
+        old = self.wire.session_no
+        self.store.archive_memory(OWNER, mid)
+        self.assertEqual((await self.turn("在吗"))["window"]["mode"], "full")
+        self.assertGreater(self.wire.session_no, old)
+        self.assertNotIn("橙皮拿铁", self.wire.prompts[-1])
+
     async def test_decision_references_each_candidate_once_and_caps_only_remote_ranking(self):
         for n in range(12):
             self.store.add_memory(OWNER, f"模拟咖啡店{n:02d}号")

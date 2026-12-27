@@ -1896,6 +1896,25 @@ class LiteStore:
             db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (memory_id,))
             return bool(cur.rowcount)
 
+    def window_memories_current(self, scope_key: str, versions: dict[int, tuple[float, int, int]]) -> bool:
+        """只检查已展示记录的版本、层级和有效期，不读取聊天或记忆正文。"""
+        if not versions:
+            return True
+        ids = tuple(versions)
+        with closing(self._connect()) as db:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = db.execute(
+                    f"""SELECT id, updated_at, tier, importance FROM memories
+                        WHERE scope_key = ? AND status = 'active' AND id IN ({placeholders})
+                        AND (expires_at <= 0 OR expires_at > ?)""",
+                    (scope_key, *batch, time.time()),
+                ).fetchall()
+                if len(rows) != len(batch) or any(tuple(row)[1:] != versions[row["id"]] for row in rows):
+                    return False
+        return True
+
     def get_memory_by_id(self, scope_key: str, memory_id: int) -> MemoryRecord | None:
         """按作用域与 ID 获取单条记忆（含 active / superseded / archived）。"""
         with closing(self._connect()) as db:
