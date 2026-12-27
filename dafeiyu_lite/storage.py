@@ -328,6 +328,33 @@ class LiteStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_diary_scope_day ON notebook_diary(scope_key,day,turn_id DESC);
 
+                CREATE TABLE IF NOT EXISTS reminder_options (
+                    scope_key TEXT PRIMARY KEY,
+                    revision TEXT NOT NULL,
+                    push_enabled INTEGER NOT NULL DEFAULT 0,
+                    care_enabled INTEGER NOT NULL DEFAULT 0,
+                    last_care_day TEXT NOT NULL DEFAULT '',
+                    last_push_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS reminder_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    due_at REAL NOT NULL,
+                    anchor_at REAL NOT NULL,
+                    timezone TEXT NOT NULL,
+                    repeat TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    push_attempted INTEGER NOT NULL DEFAULT 0,
+                    claim TEXT NOT NULL DEFAULT '',
+                    lease_until REAL NOT NULL DEFAULT 0,
+                    delivered_at REAL NOT NULL DEFAULT 0,
+                    delivered_via TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reminder_due ON reminder_tasks(scope_key,state,due_at);
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS turn_details_fts USING fts5(tokens, tokenize='unicode61');
                 CREATE TRIGGER IF NOT EXISTS delete_turn_detail AFTER DELETE ON turns WHEN OLD.role='user'
                 BEGIN

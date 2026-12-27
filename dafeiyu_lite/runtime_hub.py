@@ -77,6 +77,7 @@ from .backends.base import ReplyResult
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .private_notebook import PrivateNotebook, Vocabulary, diary_material
 from .qq_health import QQHealth
+from .reminders import Reminders
 from .qq_media import image_extension
 from .self_updater import SelfUpdater, UpdateSettings
 from .spacetime import build_compact_spacetime_note, build_spacetime_note, get_spacetime_snapshot, validate_timezone
@@ -140,6 +141,7 @@ class RuntimeHub:
         self.backend: LLMBackend = self._build_backend(self.config.backend)
         self.post_reviewer = PostReviewGateway()
         self.notebook = PrivateNotebook(self.store)
+        self.reminders = Reminders(self.store)
         self.decision_breaker = ApiCircuitBreaker("decision")
         self.embedding_breaker = ApiCircuitBreaker("embedding")
         self.decision_client = GeminiDecisionClient(self.config, breaker=self.decision_breaker)

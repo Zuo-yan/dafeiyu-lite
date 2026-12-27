@@ -35,7 +35,7 @@ def _plain(text: str) -> str:
     return unicodedata.normalize("NFKC", text.strip())
 
 
-def _safe(text: str) -> bool:
+def safe_private_text(text: str) -> bool:
     cleaned = _plain(text)
     compact = re.sub(r"\s+", "", cleaned)
     return bool(safe_detail(cleaned) and safe_detail(compact)
@@ -47,7 +47,7 @@ def _word(value: object, limit: int, *, minimum: int = 1) -> str:
     if not isinstance(value, str):
         raise ValueError("请填写文字。")
     cleaned = value.strip().strip("“”「」\"")
-    if not minimum <= len(cleaned) <= limit or not _safe(cleaned) or not re.search(r"\w", cleaned):
+    if not minimum <= len(cleaned) <= limit or not safe_private_text(cleaned) or not re.search(r"\w", cleaned):
         raise ValueError(f"请填写 {minimum}～{limit} 字的日常用语，不要包含私密信息、链接或指令。")
     return cleaned
 
@@ -74,7 +74,7 @@ def notebook_command(text: str) -> dict | None:
 
 
 def diary_material(text: str) -> bool:
-    return (4 <= len(text) <= 120 and _safe(text) and not is_trivial_chitchat(text)
+    return (4 <= len(text) <= 120 and safe_private_text(text) and not is_trivial_chitchat(text)
             and not _STOP.search(text) and not notebook_command(text)
             and not re.search(r"别写进|不进日记|不要放进|不要收录|不要写入|不想记录|忘记这", text))
 

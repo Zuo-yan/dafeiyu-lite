@@ -23,6 +23,7 @@ from .qq_delivery import Receipt, TypingNotice, receipt, send_text
 from .qq_inbox import MAX_TEXT, Batch, Incoming, QQInbox, event_text, expired
 from .qq_media import attachment_urls, download_images, extract_media_and_ref, scene_indexes
 from .qq_play import DRAW_MEMORY, PRIVATE_ACTIONS, READ_WATCH, draw_memory, play_reply, watch_digest
+from .reminder_text import HELP as REMINDER_HELP, command as reminder_command
 from .runtime_hub import RuntimeHub
 from .special_days import resolve_today_special_days
 from .stickers import STICKERS, send_image_bytes, send_sticker
@@ -126,6 +127,7 @@ class DafeiyuLiteClient(botpy.Client):
     """大肥鱼轻量单服务 QQ 客户端（内置 WebUI 控制台）。"""
 
     PURE_IMAGE_DEBOUNCE_SEC = 3.5
+    REMINDER_POLL_INTERVAL_SEC = 15.0
     FESTIVAL_POLL_INTERVAL_SEC = 300.0
     FESTIVAL_STARTUP_DELAY_SEC = 25.0
 
@@ -136,6 +138,7 @@ class DafeiyuLiteClient(botpy.Client):
         self._webui_started = False
         self._inbox = QQInbox(self._dispatch_batch, on_busy=self._busy_notice)
         self._festival_task: asyncio.Task | None = None
+        self._reminder_task: asyncio.Task | None = None
 
         # 身份与白名单仅从环境变量读取，绝不落盘
         self.owner_private_openid = os.environ.get("QQ_OWNER_PRIVATE_OPENID", "").strip()
@@ -157,6 +160,9 @@ class DafeiyuLiteClient(botpy.Client):
         # 主动消息依赖账号权限与用户设置。未明确开启时只回复当前事件。
         if qq_push_authorized() and (self._festival_task is None or self._festival_task.done()):
             self._festival_task = asyncio.create_task(self._festival_proactive_loop())
+        if (qq_push_authorized() and self.owner_private_openid
+                and (self._reminder_task is None or self._reminder_task.done())):
+            self._reminder_task = asyncio.create_task(self._reminder_loop())
         print(
             f"dafeiyu-lite QQ READY (backend={self.hub.config.backend}, "
             f"model={self.hub.current_model_label()}, strict_tos_mode={self.hub.config.strict_tos_mode})",
@@ -164,6 +170,10 @@ class DafeiyuLiteClient(botpy.Client):
         )
 
     async def close(self) -> None:
+        if task := getattr(self, "_reminder_task", None):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._reminder_task = None
         if self._festival_task is not None and not self._festival_task.done():
             self._festival_task.cancel()
             await asyncio.gather(self._festival_task, return_exceptions=True)
@@ -173,6 +183,53 @@ class DafeiyuLiteClient(botpy.Client):
         await self.webui.stop()
         await self.hub.close()
         await super().close()
+
+    async def _reminder_loop(self) -> None:
+        """单个轻量轮询器。不为每项任务建定时器，也不调用模型。"""
+        while self.hub.qq_ready:
+            try:
+                if not (self._inbox.pending or self._inbox.tasks):
+                    await self._send_due(bound_scopes()[0])
+            except Exception as err:
+                logging.getLogger(__name__).warning("提醒检查失败 (%s)", type(err).__name__)
+            await asyncio.sleep(self.REMINDER_POLL_INTERVAL_SEC)
+
+    async def _send_due(self, scope: str, *, message=None, sequence: int = 1, now_utc=None) -> bool:
+        """主动消息只走有权限的 C2C。被动消息仅使用当前主人事件剩余的序号。"""
+        proactive = message is None
+        if not scope or scope != bound_scopes()[0] or scope != f"private:{self.owner_private_openid}":
+            return False
+        if proactive:
+            if not self.hub.qq_ready or not qq_push_authorized():
+                return False
+        elif (not 1 <= sequence <= 4 or expired(message) or not getattr(message, "id", "")
+              or getattr(message.author, "user_openid", None) != self.owner_private_openid):
+            return False
+        now = self.hub.get_user_now(now_utc)[0]
+        dispatch = self.hub.reminders.claim(scope, now, proactive=proactive)
+        if not dispatch:
+            return False
+        sent = None
+        try:
+            async with asyncio.timeout(15):
+                if proactive:
+                    raw = await self.api.post_c2c_message(
+                        openid=self.owner_private_openid, msg_type=0, content=dispatch.text,
+                    )
+                    sent = receipt(raw, dispatch.text)
+                else:
+                    sent = await send_text(message, dispatch.text, sequence=sequence, max_attempts=1)
+        except Exception as err:
+            logging.getLogger(__name__).info("QQ 私聊提醒等待补发 (%s)", type(err).__name__)
+        finally:
+            confirmed = bool(sent and sent.content == dispatch.text)
+            self.hub.reminders.finish(scope, dispatch, self.hub.get_user_now(now_utc)[0], confirmed=confirmed)
+        if confirmed:
+            self.hub.record_qq_delivery(
+                scope, content="[私聊提醒]", sticker="", refs=tuple((k, "", "") for k in sent.indexes),
+                exclude_recall=True, reset_window=False,
+            )
+        return confirmed
 
     async def _festival_proactive_loop(self) -> None:
         """后台定期检查今日是否命中特殊节日/生日；若具备 QQ 主动消息能力则主动送祝福，否则静默降级为被动聊天祝福。"""
@@ -395,6 +452,8 @@ class DafeiyuLiteClient(botpy.Client):
                 return
             urls, quoted, ref_msg_id, ref_raw_text = extract_media_and_ref(data)
             text, kind = event_text(data, has_images=bool(urls))
+            if kind == "text" and not (urls or quoted) and (data.get("attachments") or str(data.get("message_type") or "0") != "0"):
+                kind = "attachment"  # 未知富媒体的附文不是主人按下发送的独立指令。
             if len(text) > MAX_TEXT and event != "group_at_message_create":
                 text, kind = "", "too_long"
             # 只交给旧 SDK 所需字段，避免可空扩展字段让构造函数失败或携带鉴权信息。
@@ -666,9 +725,28 @@ class DafeiyuLiteClient(botpy.Client):
             await self._quick_reply(item, qq_refs, text=text, transient=True)
             return
 
-        if (private and kind == "text" and not (quoted or ref_msg_id or item.ref_raw_text or merged_urls)
-                and owner_in_scope(channel="qq_private", scope_key=scope_key, sender_id=item.sender_id,
-                                   is_owner=item.is_owner)):
+        direct = kind == "text" and not (quoted or ref_msg_id or item.ref_raw_text or merged_urls)
+        owner_text = (direct and private and owner_in_scope(
+            channel="qq_private", scope_key=scope_key, sender_id=item.sender_id, is_owner=item.is_owner,
+        ))
+        if direct and trace.get("messages", 1) == 1 and (task := reminder_command(merged_text)):
+            if not owner_text:
+                reply = "提醒只在已绑定主人的私聊里设置和查看。"
+            elif task["op"] == "help":
+                reply = REMINDER_HELP
+            else:
+                try:
+                    now = self.hub.get_user_now()[0]
+                    if task["op"] == "list":
+                        reply = self.hub.reminders.list_text(now, task.get("page", 1))
+                    else:
+                        reply = self.hub.reminders.change(task, now, chat_scope=scope_key)
+                except ValueError as err:
+                    reply = str(err)
+            await self._quick_reply(item, qq_refs, text=reply, private_label="[私聊提醒操作]")
+            return
+
+        if owner_text and trace.get("messages", 1) == 1:
             command = notebook_command(merged_text)
             if command:
                 try:
@@ -771,11 +849,21 @@ class DafeiyuLiteClient(botpy.Client):
         # 主人等回复时又发了新的一轮，给第一条气泡标明在答哪句话。日常对话保持干净。
         reply_to = (item.msg_idx if private and item.msg_id != getattr(self, "_latest_private_id", item.msg_id)
                     and not res.get("exclude_recall") and kind == "text" and safe_detail(merged_text) else "")
-        await self._deliver_response(message, scope_key, scope_type, res, reserved=reserved, trace=trace,
-                                     reply_to_idx=reply_to)
+        next_seq = await self._deliver_response(
+            message, scope_key, scope_type, res, reserved=reserved, trace=trace, reply_to_idx=reply_to,
+        )
+        # 群聊线索可能使模型回复禁记。关心只读这次主人独立输入的文字，不读回复和桥接上下文。
+        if owner_text and trace["delivery"] == "ok" and safe_detail(merged_text):
+            try:
+                if trace.get("messages", 1) == 1:
+                    self.hub.reminders.observe(scope_key, merged_text, self.hub.get_user_now()[0])
+                if next_seq and item.msg_id == getattr(self, "_latest_private_id", item.msg_id):
+                    await self._send_due(scope_key, message=message, sequence=next_seq)
+            except Exception as err:
+                logging.getLogger(__name__).warning("私聊提醒暂不可用 (%s)", type(err).__name__)
 
     async def _deliver_response(self, message: object, scope_key: str, scope_type: str,
-                                res: dict, *, reserved: int, trace: dict, reply_to_idx: str = "") -> None:
+                                res: dict, *, reserved: int, trace: dict, reply_to_idx: str = "") -> int | None:
         private = scope_type == "private"
         media = res.get("integration_media")
         has_media = bool(isinstance(media, dict) and media.get("b64"))
@@ -847,6 +935,8 @@ class DafeiyuLiteClient(botpy.Client):
             greeting=res.get("_qq_greeting"), watch_events=res.get("_qq_watch"),
             hurt_at=res.get("_qq_hurt_at") if complete else None,
         )
+        next_seq = reserved + len(sent_parts) + int(bool(image)) + 1
+        return next_seq if private and complete and next_seq <= 4 else None
 
     async def _reply_text_with_retry(
         self, message: object, content: str, *, scope_type: str, sequence: int = 1, max_attempts: int = 3,

@@ -20,6 +20,7 @@ from dafeiyu_lite.guardrails import QuotaSnapshot
 from dafeiyu_lite.qq_delivery import TypingNotice, send_text
 from dafeiyu_lite.qq_inbox import MAX_TEXT, QQInbox, expired
 from dafeiyu_lite.qq_media import extract_media_and_ref, scene_indexes
+from dafeiyu_lite.reminder_text import command as reminder_command
 from dafeiyu_lite.runtime_hub import RuntimeHub
 
 OWNER = "private:owner"
@@ -112,6 +113,117 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(3):
             while self.client._inbox.tasks or self.client._inbox.pending:
                 await asyncio.sleep(0.005)
+
+    def due_task(self, *, push=False):
+        now = self.hub.get_user_now()[0]
+        board = self.hub.reminders
+        if push:
+            board.change(dict(op="options", push_enabled=True, care_enabled=False,
+                              revision=board.snapshot(now)["revision"]), now)
+        board.change(reminder_command("1分钟后提醒我去看铃兰"), now - dt.timedelta(minutes=2), chat_scope=OWNER)
+
+    def reminder_tasks(self):
+        return self.hub.reminders.snapshot(self.hub.get_user_now()[0])["tasks"]
+
+    async def test_reminder_single_native_event_private_bound_and_replay_protected(self):
+        self.cfg.qq_private_merge_ms = 500
+        await self.emit("new", "明早八点提醒我拿雨衣")
+        await self.emit("new", "明早八点提醒我拿雨衣")
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("下次私聊", self.sent[-1][1]["content"])
+        await self.emit("list", "提醒列表")
+        self.assertIn("拿雨衣", self.sent[-1][1]["content"])
+        await self.emit("group", "提醒列表", group=True)
+        self.assertNotIn("拿雨衣", self.sent[-1][1]["content"])
+        self.assertFalse(self.model.requests)
+        self.assertNotIn("拿雨衣", str(self.store.recent_turns(OWNER)))
+        self.assertEqual(self.store.lookup_ref(OWNER, "new").content, "")
+        self.assertEqual(self.store.lookup_ref(OWNER, "outref-1==").content, "")
+        self.cfg.qq_private_merge_ms = 0
+        await self.emit("quote", "取消提醒 1", message_type=103,
+                        message_scene={"ext": ["ref_msg_idx=in-new=="]})
+        await self.emit("asr", attachments=[{"content_type": "voice", "asr_refer_text": "取消提醒 1"}])
+        await self.emit("unknown", "取消提醒 1", attachments=[{"content_type": "file"}])
+        await self.emit("room", "取消提醒 1", group=True)
+        self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+        await self.emit("finish", "完成提醒 1")
+        self.assertEqual(self.reminder_tasks()[0]["state"], "done")
+
+    async def test_due_delivery_keeps_regular_reply_and_leaves_no_raw_refs(self):
+        self.due_task()
+        await self.emit("group", "你好", group=True)
+        self.assertEqual(len(self.sent), 1)
+        await self.emit("hello", "今天好呀")
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.sent[-2][1]["content"], "我在听。")
+        self.assertIn("去看铃兰", self.sent[-1][1]["content"])
+        self.assertEqual(self.sent[-1][1]["msg_id"], "hello")
+        self.assertEqual(self.sent[-1][1]["msg_seq"], 2)
+        self.assertEqual(self.reminder_tasks()[0]["via"], "reply")
+        self.assertNotIn("去看铃兰", str(self.store.recent_turns(OWNER)))
+        self.assertEqual(self.store.lookup_ref(OWNER, "out-3").content, "")
+        await self.emit("again", "再聊一会儿吧")
+        self.assertEqual(len(self.sent), 4)
+        self.assertNotIn("去看铃兰", self.model.requests[-1].prompt_text)
+
+    async def test_no_spare_slot_or_no_receipt_does_not_lose_reminders(self):
+        self.due_task()
+        self.model.bubbles = ("今天", "我", "很", "开心")
+        with patch("dafeiyu_lite.bot.human_bubble_delay_sec", return_value=0):
+            await self.emit("busy", "好呀")
+        self.assertEqual(len(self.sent), 4)
+        self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+        self.model.bubbles = ("好哦",)
+        self.responses = [{"id": "ok"}, {}]
+        await self.emit("again", "你还在吗")
+        self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+        await self.emit("third", "好啦")
+        self.assertEqual(self.reminder_tasks()[0]["state"], "notified")
+        self.assertEqual(self.sent[-1][1]["msg_id"], "third")
+
+    async def test_proactive_only_with_both_switches_sdk_receipt_and_current_recipient(self):
+        self.hub.qq_ready = True
+        with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED="1"):
+            self.due_task(push=True)
+            self.assertFalse(await self.client._send_due(GROUP))
+            with patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID="someone-else"):
+                self.assertFalse(await self.client._send_due(OWNER))
+            with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED=""):
+                self.assertFalse(await self.client._send_due(OWNER))
+            self.assertFalse(self.sent)
+            self.assertTrue(await self.client._send_due(OWNER))
+            self.assertEqual(self.sent[-1][0], "/v2/users/{openid}/messages")
+            self.assertFalse(self.sent[-1][1].get("msg_id"))
+            self.assertEqual(self.reminder_tasks()[0]["via"], "push")
+            self.assertFalse(await self.client._send_due(OWNER))
+            self.assertEqual(len(self.sent), 1)
+
+    async def test_official_denial_waits_for_new_private_chat(self):
+        self.hub.qq_ready = True
+        with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED="1"):
+            self.due_task(push=True)
+            self.responses = [{"code": 40054013, "message": "未授权"}]
+            self.assertFalse(await self.client._send_due(OWNER))
+            self.assertTrue(self.reminder_tasks()[0]["attempted"])
+            self.assertFalse(await self.client._send_due(OWNER))
+            self.assertEqual(len(self.sent), 1)
+            self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+            await self.emit("new-chat", "你好")
+            self.assertEqual(self.reminder_tasks()[0]["via"], "reply")
+            self.assertIn("去看铃兰", self.sent[-1][1]["content"])
+
+    async def test_care_only_after_real_direct_conversation(self):
+        now = self.hub.get_user_now()[0]
+        board = self.hub.reminders
+        board.change(dict(op="options", care_enabled=True, push_enabled=False,
+                          revision=board.snapshot(now)["revision"]), now)
+        await self.emit("room", "我明天有面试", group=True)
+        await self.emit("voice", attachments=[{"content_type": "voice", "asr_refer_text": "我明天有面试"}])
+        self.assertFalse(self.reminder_tasks())
+        await self.emit("mine", "我明天有面试，有点紧张")
+        self.assertEqual(self.reminder_tasks()[0]["kind"], "auto")
+        await self.emit("done", "不用再问了")
+        self.assertFalse(self.reminder_tasks())
 
     async def test_notebook_native_commands_private_no_echo_to_history(self):
         self.cfg.qq_private_merge_ms = 300
