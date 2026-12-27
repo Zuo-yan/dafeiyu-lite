@@ -2333,6 +2333,15 @@ async function loadScopeData() {
   await Promise.all([loadMemories(), loadTurns(), loadMemoryLifecycle(), loadMemoryBackups()]);
 }
 
+function renderReconcileStatus(info) {
+  const badge = $('mem-reconcile-badge');
+  if (!badge || !info) return;
+  const waiting = info.pending ? '待处理 ' + info.pending + ' 条' : '暂无待处理';
+  const retry = info.retrying ? ' · 其中 ' + info.retrying + ' 条稍后重试' : '';
+  badge.textContent = (info.enabled ? '自动核对：' : '核对已暂停 · ') + waiting + retry;
+  badge.className = 'badge tabular' + (info.retrying ? ' warn' : info.enabled && !info.pending ? ' ok' : '');
+}
+
 function renderMemoryLifecycle(data) {
   if (!data) return;
   const w = data.window || {};
@@ -2349,6 +2358,7 @@ function renderMemoryLifecycle(data) {
     $('mem-volume-badge').textContent = `非置顶 ${vol.count ?? 0}/${vol.min_memories ?? 100} 条 · ${vol.total_chars ?? 0}/${vol.min_chars ?? 8000} 字`;
     $('mem-volume-badge').className = `badge tabular ${over ? 'warn' : ''}`;
   }
+  renderReconcileStatus(data.reconcile);
   const tc = data.tier_classification || {};
   if ($('mem-classify-badge')) {
     const intervalH = tc.interval_hours || 72;
@@ -3658,6 +3668,7 @@ function applyGuardrailFields(g) {
   $('gr-max-stk').value = g.max_sticker_candidates;
   $('gr-stk-gap').value = g.sticker_min_gap_turns ?? 2;
   if ($('gr-incremental-window')) $('gr-incremental-window').checked = g.incremental_window_enabled !== false;
+  $('gr-auto-reconcile').checked = g.memory_auto_reconcile_enabled !== false;
   if ($('gr-consolidation-enabled')) $('gr-consolidation-enabled').checked = g.consolidation_enabled !== false;
   if ($('gr-window-max-tokens')) $('gr-window-max-tokens').value = g.window_max_tokens ?? 30000;
   if ($('gr-window-max-turns')) $('gr-window-max-turns').value = g.window_max_turns ?? 25;
@@ -4198,6 +4209,7 @@ async function saveGuardrails() {
         sticker_min_gap_turns: Number($('gr-stk-gap').value),
         incremental_window_enabled: !!$('gr-incremental-window')?.checked,
         consolidation_enabled: !!$('gr-consolidation-enabled')?.checked,
+        memory_auto_reconcile_enabled: $('gr-auto-reconcile').checked,
         window_max_tokens: Number($('gr-window-max-tokens')?.value || 30000),
         window_max_turns: Number($('gr-window-max-turns')?.value || 25),
         window_max_age_hours: Number($('gr-window-max-age')?.value || 48),
@@ -7577,6 +7589,10 @@ async function syncActivePanel() {
       const revision = watchRevision;
       const data = await api('/api/watch-tasks');
       if (revision === watchRevision && canAutoSync(tab)) renderWatchTasks(data, true);
+    } else if (tab === 'memories' && state.selectedScope) {
+      const scope = state.selectedScope;
+      const data = await api('/api/memory/lifecycle?scope=' + encodeURIComponent(scope));
+      if (scope === state.selectedScope && canAutoSync(tab)) renderReconcileStatus(data.reconcile);
     } else if (tab === 'guardrails') {
       const revision = healthRevision;
       const data = await api('/api/guardrails');

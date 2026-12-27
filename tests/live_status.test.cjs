@@ -25,6 +25,7 @@ function setup(tab) {
     api: url => new Promise(resolve => calls.push({ url, resolve })),
   });
   vm.runInContext([
+    section('function renderReconcileStatus', 'function renderMemoryLifecycle'),
     section('let healthRevision', 'function metricTraceHtml'),
     section('let watchRevision', 'async function loadIntegrationCatalog'),
     section('let lifeRevision', 'async function interactWithLife'),
@@ -81,4 +82,20 @@ test('QQ 兜底和部分送达单独计数，切页后丢弃过期响应', async
   calls[1].resolve({ qq_health: { delivered: 9 } });
   await later;
   assert.equal(nodes['qq-delivered'].textContent, '1 轮');
+});
+
+test('自动核对只显示当前会话的待处理和重试数', async () => {
+  const { ctx, calls, nodes } = setup('memories');
+  const badge = nodes['mem-reconcile-badge'] = {};
+  ctx.state.selectedScope = 'private:sample';
+  const pending = ctx.syncActivePanel();
+  assert.equal(calls[0].url, '/api/memory/lifecycle?scope=private%3Asample');
+  ctx.state.selectedScope = 'group:room';
+  calls[0].resolve({ reconcile: { enabled: true, pending: 8 } });
+  await pending;
+  assert.equal(badge.textContent, undefined);
+  const next = ctx.syncActivePanel();
+  calls[1].resolve({ reconcile: { enabled: true, pending: 3, retrying: 1 } });
+  await next;
+  assert.match(badge.textContent, /待处理 3 条.*1 条稍后重试/);
 });
