@@ -438,6 +438,10 @@ class IntegrationManager:
     def _can_read_ambient(self, svc: BaseIntegration, cfg: dict[str, Any], ctx: IntegrationContext) -> bool:
         if not cfg.get("enabled", False):
             return False
+        if (svc.service_id == "weather" and ctx.scope_type == "group"
+                and cfg.get("city", "__sync_spacetime__") == "__sync_spacetime__"
+                and not self.host.allow_group_weather()):
+            return False
         if not svc.is_personal_ambient:
             return True
         if ctx.scope_type == "private":
@@ -677,6 +681,11 @@ class IntegrationManager:
             self._record_usage(sid, "action", usage_label, ok=False)
             return res
 
+        # 兼容旧版已安装天气插件。公开查天气必须指定城市，不能回退至主人坐标。
+        if sid == "weather" and (ctx.scope_type != "private" or not ctx.is_owner):
+            city = str(params.get("city") or "").strip()
+            if not city or city.startswith("__"):
+                return ActionResult(ok=False, summary="请指定要查询的城市", error="missing_city")
         secrets = self.secret_store.get_service(sid)
         try:
             res = await svc.execute_action(

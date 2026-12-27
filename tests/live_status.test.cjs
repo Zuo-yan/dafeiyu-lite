@@ -16,7 +16,7 @@ function setup(tab) {
   const nodes = {
     'auto-sync': { checked: true },
     backdrop: { classList: { contains: () => false } },
-    'life-mood-badge': {}, 'life-quiet-start': { value: '22' },
+    'life-mood-badge': {}, 'cog-mood-badge': {}, 'nav-cognition-badge': {}, 'life-quiet-start': { value: '22' },
     'int-watch-tasks-card': { open: false }, 'watch-events-unread-badge': {},
   };
   const ctx = vm.createContext({
@@ -29,6 +29,7 @@ function setup(tab) {
     section('let healthRevision', 'function metricTraceHtml'),
     section('let watchRevision', 'async function loadIntegrationCatalog'),
     section('let lifeRevision', 'async function interactWithLife'),
+    section('const cognitionEdits', 'async function saveCognitionMapKey'),
     section('function canAutoSync', '/* ==================== 启动引导'),
   ].join('\n'), ctx);
   return { ctx, calls, nodes };
@@ -41,6 +42,8 @@ test('心情同步保留免打扰编辑，隐藏页面和关闭自动同步不�
   calls[0].resolve({ life: { mood_label: '开心', proactive: { quiet_start_hour: 7 } } });
   await sync;
   assert.equal(nodes['life-mood-badge'].textContent, '开心');
+  assert.equal(nodes['cog-mood-badge'].textContent, '开心');
+  assert.equal(nodes['nav-cognition-badge'].textContent, '开心');
   assert.equal(nodes['life-quiet-start'].value, '22');
   ctx.document.hidden = true;
   await ctx.syncActivePanel();
@@ -98,4 +101,42 @@ test('自动核对只显示当前会话的待处理和重试数', async () => {
   calls[1].resolve({ reconcile: { enabled: true, pending: 3, retrying: 1 } });
   await next;
   assert.match(badge.textContent, /待处理 3 条.*1 条稍后重试/);
+});
+
+test('印象单独保存不提交地址或天气，刷新和延迟响应都保留未保存输入', async () => {
+  const { ctx, nodes } = setup('cognition');
+  Object.assign(nodes, {
+    'cog-imp-manual-note': { value: '早起读书' }, 'cog-imp-locked': { checked: true },
+    'cog-imp-inject': { checked: false }, 'cog-detail-address': { value: '新地址' },
+    'cog-impression-meta': {}, 'btn-cog-save-imp': {}, 'btn-cog-save-all': {},
+  });
+  let finish;
+  let body;
+  ctx.api = (url, options) => new Promise(resolve => {
+    body = JSON.parse(options.body);
+    finish = resolve;
+  });
+  ctx.formatEpoch = () => '刚才';
+  ctx.updateCognitionSliderLabels = ctx.petReact = ctx.refreshAll = () => {};
+  ctx.markCognitionEdit('profile');
+  ctx.markCognitionEdit('impression');
+  const snapshot = {
+    profile: { owner: { detail_address: '旧地址' }, impression: {
+      manual_note: '旧备注', updated_at: 1, source_memory_count: 2, source_turn_count: 3,
+    } }, memory_stats: { total_sampled: 20 },
+  };
+  ctx.renderCognition(snapshot);
+  assert.match(nodes['cog-impression-meta'].textContent, /2 条记忆 · 3 条主人发言/);
+  const pending = ctx.saveCognitionProfile(true);
+  assert.deepEqual(body, { sync_weather: false, impression: {
+    manual_note: '早起读书', inject_to_prompt: false, locked: true, auto_refresh_hours: 72,
+  } });
+  nodes['cog-imp-manual-note'].value = '继续输入';
+  ctx.markCognitionEdit('impression');
+  finish({ snapshot });
+  await pending;
+  assert.equal(ctx.toast.tone, 'ok');
+  assert.equal(nodes['cog-imp-manual-note'].value, '继续输入');
+  assert.equal(nodes['cog-detail-address'].value, '新地址');
+  assert.equal(nodes['btn-cog-save-imp'].disabled, false);
 });

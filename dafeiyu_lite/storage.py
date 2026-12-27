@@ -700,18 +700,18 @@ class LiteStore:
                       "" if exclude_recall else note, ts, inserted.lastrowid) for key, body, note in refs if key],
                 )
 
-    def recent_turns(self, scope_key: str, limit: int = 12) -> list[TurnRecord]:
+    def recent_turns(self, scope_key: str, limit: int = 12, *, through_id: int | None = None) -> list[TurnRecord]:
         with closing(self._connect()) as db:
             rows = db.execute(
                 """
                 SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
                        content, image_note, media_files, sticker, created_at, exclude_recall
                 FROM turns
-                WHERE scope_key = ?
+                WHERE scope_key = ? AND id <= ?
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (scope_key, limit),
+                (scope_key, through_id if through_id is not None else 2**63 - 1, limit),
             ).fetchall()
         return [
             TurnRecord(
@@ -1505,6 +1505,18 @@ class LiteStore:
             )
             updated = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             return self._row_to_memory(updated) if updated else None
+
+    def impression_candidates(self, scope_key: str) -> list[MemoryRecord]:
+        """只取有限候选，给近期更新的普通细节留位置，避免常驻档案占满手账。"""
+        with closing(self._connect()) as db:
+            where = """SELECT * FROM memories WHERE scope_key = ? AND status = 'active'
+                       AND (expires_at <= 0 OR expires_at > ?) """
+            args = (scope_key, time.time())
+            ranked = db.execute(where + "ORDER BY tier, importance DESC, updated_at DESC, id DESC LIMIT 48",
+                                args).fetchall()
+            recent = db.execute(where + "ORDER BY updated_at DESC, id DESC LIMIT 24", args).fetchall()
+        rows = [r for r in ranked if r["pinned"] or r["tier"] == 1][:12] + recent[:6] + ranked + recent[6:]
+        return [self._row_to_memory(r) for r in {r["id"]: r for r in rows}.values()]
 
     def list_pinned_memories(self, scope_key: str, *, limit: int = 12) -> list[MemoryRecord]:
         """列出指定作用域的 Mythos 核心常驻记忆（tier = 1 / pinned = 1）。"""

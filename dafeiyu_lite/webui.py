@@ -1500,8 +1500,10 @@ class WebUIServer:
         try:
             res = await self.hub.refresh_cognition_impression()
             return web.json_response({**res, "status": self.hub.get_status_snapshot()})
-        except Exception as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except Exception:
+            return web.json_response({"ok": False, "error": "手账刷新失败，请稍后重试"}, status=500)
 
     async def _handle_get_life(self, _request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "life": self.hub.get_life_snapshot()})

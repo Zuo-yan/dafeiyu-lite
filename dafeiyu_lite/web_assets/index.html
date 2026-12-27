@@ -876,7 +876,7 @@
                 <div class="row" style="gap:8px; flex-wrap:wrap;">
                   <label class="mem-pin-check" title="锁定后后台定期任务不会覆盖当前手账印象">
                     <input id="cog-imp-locked" type="checkbox" />
-                    <span>锁定印象</span>
+                    <span>锁定自动重写</span>
                   </label>
                   <select id="cog-imp-auto-hours" class="select cog-compact-select" aria-label="自动刷新印象周期">
                     <option value="24">每 24 小时自动刷新</option>
@@ -907,6 +907,13 @@
               <div>
                 <label class="field-label" for="cog-imp-manual-note">主人永久补充备注（选填 · 仅私聊生效，刷新印象时不覆盖）</label>
                 <input id="cog-imp-manual-note" class="input" type="text" maxlength="300" placeholder="仅填长期记忆之外的特别约定；日常习惯建议直接靠聊天沉淀进长期记忆" />
+              </div>
+              <div class="row-between" style="gap:10px; flex-wrap:wrap;">
+                <label class="mem-pin-check" title="仅在原素材仍有效时供主人私聊参考，默认关闭">
+                  <input id="cog-imp-inject" type="checkbox" />
+                  <span>主人私聊时参考手账</span>
+                </label>
+                <button id="btn-cog-save-imp" class="btn btn-secondary btn-sm" type="button">保存印象设置</button>
               </div>
             </div>
           </div>
@@ -1343,7 +1350,7 @@
 
               <div class="row-between" style="margin-top:6px; gap:10px; flex-wrap:wrap;">
                 <button id="btn-cog-tune-reset" class="btn btn-secondary btn-sm" type="button">全部恢复跟随人设卡</button>
-                <button id="btn-cog-save-all" class="btn btn-primary" type="button">保存住址与微调</button>
+                <button id="btn-cog-save-all" class="btn btn-primary" type="button">保存档案、印象与微调</button>
               </div>
             </div>
           </div>

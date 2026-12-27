@@ -4417,6 +4417,7 @@ class CoreTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    @patch.dict(os.environ, {"QQ_OWNER_PRIVATE_OPENID": "owner_1"})
     def test_owner_cognition_maps_privacy_weather_sync_and_impression(self) -> None:
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
@@ -4721,7 +4722,8 @@ class CoreTests(unittest.TestCase):
                         d_imp = await r_imp.json()
                         self.assertTrue(d_imp["ok"])
                         self.assertEqual(d_imp["snapshot"]["profile"]["impression"]["bond_title"], "深夜频道头号搭档")
-                        self.assertEqual(d_imp["status"]["cognition_mood"], "开心贴贴中")
+                        self.assertEqual(d_imp["status"]["cognition_mood"], d_imp["snapshot"]["life"]["mood_label"])
+                        self.assertEqual(d_imp["snapshot"]["profile"]["impression"]["mood"], "开心贴贴中")
 
                         # 区域级联数据端点可用
                         r_reg = await client.get("/api/cognition/regions")
