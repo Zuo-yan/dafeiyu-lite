@@ -310,7 +310,12 @@ class LiteStore:
                     scope_key TEXT PRIMARY KEY,
                     revision TEXT NOT NULL,
                     words_enabled INTEGER NOT NULL DEFAULT 1,
-                    diary_enabled INTEGER NOT NULL DEFAULT 1
+                    diary_enabled INTEGER NOT NULL DEFAULT 1,
+                    auto_learn_enabled INTEGER NOT NULL DEFAULT 1,
+                    memory_extracted_at REAL NOT NULL DEFAULT 0,
+                    memory_extracted_count INTEGER NOT NULL DEFAULT 0,
+                    last_auto_learn_turn_id INTEGER NOT NULL DEFAULT 0,
+                    last_auto_learn_at REAL NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS notebook_words (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -319,7 +324,15 @@ class LiteStore:
                     norm TEXT NOT NULL,
                     term TEXT NOT NULL,
                     meaning TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'manual',
                     UNIQUE (scope_key,kind,norm)
+                );
+                CREATE TABLE IF NOT EXISTS notebook_word_dismissed (
+                    scope_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    norm TEXT NOT NULL,
+                    dismissed_at REAL NOT NULL,
+                    PRIMARY KEY (scope_key, kind, norm)
                 );
                 CREATE TABLE IF NOT EXISTS notebook_diary (
                     turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
@@ -602,6 +615,20 @@ class LiteStore:
                 db.execute("ALTER TABLE turns ADD COLUMN media_files TEXT NOT NULL DEFAULT ''")
             if "exclude_recall" not in turn_cols:
                 db.execute("ALTER TABLE turns ADD COLUMN exclude_recall INTEGER NOT NULL DEFAULT 0")
+            nb_opt_cols = {row["name"] for row in db.execute("PRAGMA table_info(notebook_options)").fetchall()}
+            if "auto_learn_enabled" not in nb_opt_cols:
+                db.execute("ALTER TABLE notebook_options ADD COLUMN auto_learn_enabled INTEGER NOT NULL DEFAULT 1")
+            if "memory_extracted_at" not in nb_opt_cols:
+                db.execute("ALTER TABLE notebook_options ADD COLUMN memory_extracted_at REAL NOT NULL DEFAULT 0")
+            if "memory_extracted_count" not in nb_opt_cols:
+                db.execute("ALTER TABLE notebook_options ADD COLUMN memory_extracted_count INTEGER NOT NULL DEFAULT 0")
+            if "last_auto_learn_turn_id" not in nb_opt_cols:
+                db.execute("ALTER TABLE notebook_options ADD COLUMN last_auto_learn_turn_id INTEGER NOT NULL DEFAULT 0")
+            if "last_auto_learn_at" not in nb_opt_cols:
+                db.execute("ALTER TABLE notebook_options ADD COLUMN last_auto_learn_at REAL NOT NULL DEFAULT 0")
+            nb_word_cols = {row["name"] for row in db.execute("PRAGMA table_info(notebook_words)").fetchall()}
+            if "source" not in nb_word_cols:
+                db.execute("ALTER TABLE notebook_words ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
 
     # ---------- 绑定与简单键值状态 ----------
 

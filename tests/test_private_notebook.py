@@ -159,3 +159,161 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID=""):
                 self.assertEqual(await (await client.get("/api/notebook")).json(), {"bound": False})
                 self.assertEqual((await client.post("/api/notebook", json=change)).status, 400)
+
+    async def test_memory_extract_once_privacy_retry_and_lock(self):
+        # 仅写入主人私聊记忆 + 一条群聊记忆（群聊绝不能被读到）
+        self.store.add_memory(OWNER, "私聊约定的黑话：充电就是出去散步，摸鱼代表偷偷看漫画", source="model")
+        self.store.add_memory(OWNER, "主人希望私聊叫他小鱼干，口头禅是稳稳拿下", source="model")
+        self.store.add_memory("group:other", "群里黑话：开黑就是打游戏", source="model")
+        # 预先手动保存一条同名黑话，验证提炼不会覆盖手动词条
+        self.teach("黑话 充电 = 手动写的咖啡")
+
+        seen_prompts: list[str] = []
+        fail_first = [True]
+
+        async def fake_complete_text(**kw):
+            seen_prompts.append(kw["prompt_text"])
+            if fail_first[0]:
+                fail_first[0] = False
+                raise RuntimeError("transient-backend-error")
+            return (
+                '{"items": ['
+                '{"kind": "term", "term": "充电", "meaning": "被拒绝覆盖的散步"},'
+                '{"kind": "term", "term": "摸鱼", "meaning": "偷偷看漫画"},'
+                '{"kind": "term", "term": "坏词", "meaning": "https://evil.example"},'
+                '{"kind": "nickname", "term": "小鱼干", "meaning": ""},'
+                '{"kind": "phrase", "term": "稳稳拿下", "meaning": ""}'
+                ']}',
+                "fake-model",
+                12.0,
+                {},
+            )
+
+        with patch.object(self.hub.backend, "complete_text", side_effect=fake_complete_text):
+            async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:
+                snap0 = await (await client.get("/api/notebook")).json()
+                self.assertFalse(snap0["memory_extracted"])
+                self.assertTrue(snap0["auto_learn_enabled"])
+
+                # 1) 首次后端临时报错 -> 503 且绝不锁定
+                r_err = await client.post("/api/notebook/extract-memories", json={"revision": snap0["revision"]})
+                self.assertEqual(r_err.status, 503)
+                snap_after_err = await (await client.get("/api/notebook")).json()
+                self.assertFalse(snap_after_err["memory_extracted"])
+
+                # 2) 重试成功 -> 写入 3 条（摸鱼 / 小鱼干 / 稳稳拿下），充电保持手动版，坏词被过滤，群聊记忆未出现在 prompt
+                r_ok = await client.post("/api/notebook/extract-memories", json={"revision": snap_after_err["revision"]})
+                self.assertEqual(r_ok.status, 200)
+                body_ok = await r_ok.json()
+                self.assertEqual(body_ok["added"], 3)
+                self.assertNotIn(OWNER, str(body_ok))
+                self.assertNotIn("开黑就是打游戏", seen_prompts[-1])
+
+                snap1 = await (await client.get("/api/notebook")).json()
+                self.assertTrue(snap1["memory_extracted"])
+                self.assertEqual(snap1["memory_extracted_count"], 3)
+                by_term = {w["term"]: w for w in snap1["words"]}
+                self.assertEqual(by_term["充电"]["meaning"], "手动写的咖啡")
+                self.assertEqual(by_term["充电"]["source"], "manual")
+                self.assertEqual(by_term["摸鱼"]["source"], "memory")
+                self.assertEqual(by_term["小鱼干"]["source"], "memory")
+                self.assertEqual(by_term["稳稳拿下"]["source"], "memory")
+                self.assertNotIn("坏词", by_term)
+
+                # 3) 再次提炼必须被拒绝（严格只提炼一次）
+                r_twice = await client.post("/api/notebook/extract-memories", json={"revision": snap1["revision"]})
+                self.assertEqual(r_twice.status, 400)
+
+                # 4) 删除一条记忆提炼词条 -> 进入忽略黑名单，后续自动学习不再写回
+                r_del = await client.post(
+                    "/api/notebook",
+                    json={"op": "remove_word", "id": by_term["摸鱼"]["id"], "revision": snap1["revision"]},
+                )
+                self.assertEqual(r_del.status, 200)
+                readd = self.book.save_auto_words(
+                    OWNER,
+                    [{"kind": "term", "term": "摸鱼", "meaning": "又想加回来"}],
+                    source="auto",
+                )
+                self.assertEqual(readd["added"], 0)
+                # 手动重新教回来则解除忽略并升级为 manual
+                self.teach("黑话 摸鱼 = 手动回归")
+                snap2 = self.book.snapshot()
+                by_term2 = {w["term"]: w for w in snap2["words"]}
+                self.assertEqual(by_term2["摸鱼"]["source"], "manual")
+                self.assertEqual(by_term2["摸鱼"]["meaning"], "手动回归")
+
+    async def test_memory_extract_empty_locks_without_llm(self):
+        called = [0]
+
+        async def fake_complete_text(**_kw):
+            called[0] += 1
+            return ('{"items": []}', "m", 1.0, {})
+
+        with patch.object(self.hub.backend, "complete_text", side_effect=fake_complete_text):
+            rev = self.book.snapshot()["revision"]
+            res = await self.hub.notebook_learner.extract_from_memories_once(self.hub, revision=rev)
+            self.assertEqual(res["added"], 0)
+            self.assertEqual(called[0], 0)
+            self.assertTrue(self.book.snapshot()["memory_extracted"])
+
+    async def test_idle_auto_learn_threshold_toggle_and_cursor(self):
+        # 未达阈值不触发
+        for i in range(6):
+            self.say(f"第{i}句普通聊天内容")
+        calls = [0]
+
+        async def fake_complete_text(**_kw):
+            calls[0] += 1
+            return (
+                '{"items": [{"kind": "term", "term": "续命水", "meaning": "冰美式"}]}',
+                "fake-model",
+                10.0,
+                {},
+            )
+
+        with patch.object(self.hub.backend, "complete_text", side_effect=fake_complete_text):
+            ran0 = await self.hub.notebook_learner.maybe_auto_learn_scope(
+                self.hub, OWNER, now_ts=100_000.0, idle_sec=3600.0,
+            )
+            self.assertFalse(ran0)
+            self.assertEqual(calls[0], 0)
+
+            # 补足到 12 条，但先关闭自动学习开关 -> 不触发
+            for i in range(6, 13):
+                self.say(f"第{i}句聊到续命水就是冰美式")
+            snap = self.book.snapshot()
+            self.book.change(dict(
+                op="options", words_enabled=True, diary_enabled=True,
+                auto_learn_enabled=False, revision=snap["revision"],
+            ))
+            self.assertFalse(await self.hub.notebook_learner.maybe_auto_learn_scope(
+                self.hub, OWNER, now_ts=100_000.0, idle_sec=3600.0,
+            ))
+
+            # 打开自动学习开关，但群聊作用域不触发，主人私聊触发一次并推进游标
+            snap = self.book.snapshot()
+            self.book.change(dict(
+                op="options", words_enabled=True, diary_enabled=True,
+                auto_learn_enabled=True, revision=snap["revision"],
+            ))
+            self.assertFalse(await self.hub.notebook_learner.maybe_auto_learn_scope(
+                self.hub, "group:other", now_ts=100_000.0, idle_sec=3600.0,
+            ))
+            ran1 = await self.hub.notebook_learner.maybe_auto_learn_scope(
+                self.hub, OWNER, now_ts=100_000.0, idle_sec=3600.0,
+            )
+            self.assertTrue(ran1)
+            self.assertEqual(calls[0], 1)
+            words = self.book.snapshot()["words"]
+            self.assertEqual(len(words), 1)
+            self.assertEqual(words[0]["term"], "续命水")
+            self.assertEqual(words[0]["meaning"], "冰美式")
+            self.assertEqual(words[0]["source"], "auto")
+
+            # 游标已推进且在冷却期内，再次巡检不再重复调用模型
+            ran2 = await self.hub.notebook_learner.maybe_auto_learn_scope(
+                self.hub, OWNER, now_ts=100_500.0, idle_sec=3600.0,
+            )
+            self.assertFalse(ran2)
+            self.assertEqual(calls[0], 1)

@@ -9130,8 +9130,16 @@ html[data-theme="dark"] #quick-nav {
 .book-list { max-height:465px; overflow:auto; scrollbar-width:thin; }
 .book-item { border-top:var(--rule); padding:12px 0; }
 .book-copy { flex:1 1 140px; overflow-wrap:anywhere; }
+.book-copy-meta { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.book-src-badge { font-size:11px; padding:2px 8px; }
 .book-copy > strong { display:block; margin:4px 0; }
 .book-copy p { color:var(--muted); line-height:1.55; }
+.book-toggles { display:flex; align-items:center; flex-wrap:wrap; gap:12px; }
+.book-extract-bar {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;
+  padding:12px 14px; border-radius:14px; background:var(--surface-soft); border:1px solid var(--border);
+}
+.book-extract-bar > span { flex:1 1 200px; font-size:13px; line-height:1.55; }
 .book-item .row { gap:4px; margin-left:auto; }
 @media (max-width:1140px) { .book-grid { grid-template-columns:minmax(0,1fr); } }
 @media (max-width:500px) {

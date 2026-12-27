@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -201,6 +202,7 @@ class WebUIServer:
         app.router.add_post("/api/reminders", self._handle_update_reminders)
         app.router.add_get("/api/notebook", self._handle_notebook)
         app.router.add_post("/api/notebook", self._handle_update_notebook)
+        app.router.add_post("/api/notebook/extract-memories", self._handle_extract_notebook_memories)
         app.router.add_get("/api/cognition", self._handle_get_cognition)
         app.router.add_get("/api/cognition/regions", self._handle_get_cognition_regions)
         app.router.add_post("/api/cognition/profile", self._handle_save_cognition_profile)
@@ -1452,6 +1454,24 @@ class WebUIServer:
         except ValueError as err:
             return web.json_response({"error": str(err)}, status=400)
         return web.json_response({"ok": True, "message": message}, headers={"Cache-Control": "no-store"})
+
+    async def _handle_extract_notebook_memories(self, request: web.Request) -> web.Response:
+        if request.content_type != "application/json":
+            return web.json_response({"error": "需要 JSON 请求。"}, status=415)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请检查提炼参数。")
+            revision = str(body.get("revision") or "")
+            result = await self.hub.notebook_learner.extract_from_memories_once(self.hub, revision=revision)
+        except (json.JSONDecodeError, UnicodeError):
+            return web.json_response({"error": "手账请求格式不正确。"}, status=400)
+        except ValueError as err:
+            return web.json_response({"error": str(err)}, status=400)
+        except Exception as err:
+            logging.getLogger(__name__).warning("一次性记忆提炼失败: %s", type(err).__name__)
+            return web.json_response({"error": f"记忆提炼失败（{type(err).__name__}），本次未锁定，可稍后重试。"}, status=503)
+        return web.json_response({"ok": True, **result}, headers={"Cache-Control": "no-store"})
 
     async def _handle_get_cognition(self, _request: web.Request) -> web.Response:
         return web.json_response(self.hub.get_cognition_snapshot())

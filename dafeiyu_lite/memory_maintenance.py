@@ -66,6 +66,13 @@ class MemoryMaintenance:
             stage = "classify"
             if ready(stage) and await hub._maybe_auto_classify_scope(sk, now_ts=now, latest_turn_ts=last):
                 hub._prompt_scopes.pop(sk, None)
+                return
+
+            stage = "notebook_learn"
+            if ready(stage) and await hub.notebook_learner.maybe_auto_learn_scope(
+                hub, sk, now_ts=now, idle_sec=idle,
+            ):
+                return
         except Exception as err:
             # 模型忙或返回无效数据时留到下次，不能每两分钟反复消耗额度。
             self._retry_at[sk, stage] = now + 1800

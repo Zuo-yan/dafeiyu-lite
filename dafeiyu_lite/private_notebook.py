@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import sqlite3
+import time
 import unicodedata
 
 from .companionship import bound_scopes
@@ -147,7 +148,7 @@ class PrivateNotebook:
     @staticmethod
     def _words(db: sqlite3.Connection, scope: str) -> list[dict]:
         return [dict(r) for r in db.execute(
-            "SELECT id, kind, term, meaning FROM notebook_words WHERE scope_key=? ORDER BY id DESC", (scope,),
+            "SELECT id, kind, term, meaning, source FROM notebook_words WHERE scope_key=? ORDER BY id DESC", (scope,),
         )]
 
     def vocabulary(self, scope: str, text: str) -> Vocabulary:
@@ -205,6 +206,10 @@ class PrivateNotebook:
             suggestions = self._suggestions(db, scope, words) if settings["diary_enabled"] and settings["words_enabled"] else []
         return {"bound": True, "words": words, "revision": settings["revision"], "days": days,
                 "words_enabled": bool(settings["words_enabled"]), "diary_enabled": bool(settings["diary_enabled"]),
+                "auto_learn_enabled": bool(settings["auto_learn_enabled"]),
+                "memory_extracted": bool(float(settings["memory_extracted_at"] or 0) > 0),
+                "memory_extracted_at": float(settings["memory_extracted_at"] or 0),
+                "memory_extracted_count": int(settings["memory_extracted_count"] or 0),
                 "page": page, "suggestions": suggestions}
 
     @staticmethod
@@ -237,8 +242,16 @@ class PrivateNotebook:
                 words, diary = payload.get("words_enabled"), payload.get("diary_enabled")
                 if type(words) is not bool or type(diary) is not bool:
                     raise ValueError("请检查私聊手账开关。")
-                db.execute("UPDATE notebook_options SET words_enabled=?,diary_enabled=? WHERE scope_key=?",
-                           (words, diary, scope))
+                if "auto_learn_enabled" in payload:
+                    auto_learn = payload.get("auto_learn_enabled")
+                    if type(auto_learn) is not bool:
+                        raise ValueError("请检查自动学习开关。")
+                else:
+                    auto_learn = bool(settings["auto_learn_enabled"])
+                db.execute(
+                    "UPDATE notebook_options SET words_enabled=?,diary_enabled=?,auto_learn_enabled=? WHERE scope_key=?",
+                    (words, diary, auto_learn, scope),
+                )
                 result = "已保存手账设置。"
             elif op == "remove_entry":
                 tid = payload.get("id")
@@ -249,10 +262,20 @@ class PrivateNotebook:
                 result = "已从日记移除，聊天记录不变。"
             elif op == "remove_word":
                 wid = payload.get("id")
-                if type(wid) is not int or not db.execute(
-                    "DELETE FROM notebook_words WHERE scope_key=? AND id=?", (scope, wid),
-                ).rowcount:
+                if type(wid) is not int:
                     raise ValueError("词条已变化，请刷新。")
+                row = db.execute(
+                    "SELECT id, kind, norm, source FROM notebook_words WHERE scope_key=? AND id=?",
+                    (scope, wid),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("词条已变化，请刷新。")
+                db.execute("DELETE FROM notebook_words WHERE scope_key=? AND id=?", (scope, wid))
+                if row["source"] != "manual":
+                    db.execute(
+                        "INSERT OR REPLACE INTO notebook_word_dismissed(scope_key,kind,norm,dismissed_at) VALUES(?,?,?,?)",
+                        (scope, row["kind"], row["norm"], time.time()),
+                    )
                 result = "已删除词条。"
             elif op in ("save", "forget"):
                 if from_chat and not settings["words_enabled"]:
@@ -275,14 +298,24 @@ class PrivateNotebook:
             if not prev or (kind == "nickname" and prev["term"] != term):
                 return "词典里没找到这个说法。"
             db.execute("DELETE FROM notebook_words WHERE scope_key=? AND id=?", (scope, prev["id"]))
+            if prev["source"] != "manual":
+                db.execute(
+                    "INSERT OR REPLACE INTO notebook_word_dismissed(scope_key,kind,norm,dismissed_at) VALUES(?,?,?,?)",
+                    (scope, kind, prev["norm"], time.time()),
+                )
             return f"好啦，已经从私聊词典里删掉「{term}」。"
         meaning = _word(data.get("meaning"), 80) if kind == "term" else ""
         if not prev and len(self._words(db, scope)) >= MAX_WORDS:
             raise ValueError("词典里已经有 100 条了，先整理一下吧。")
         db.execute(
-            """INSERT INTO notebook_words(scope_key,kind,norm,term,meaning) VALUES(?,?,?,?,?)
-               ON CONFLICT(scope_key,kind,norm) DO UPDATE SET term=excluded.term,meaning=excluded.meaning""",
+            """INSERT INTO notebook_words(scope_key,kind,norm,term,meaning,source) VALUES(?,?,?,?,?,'manual')
+               ON CONFLICT(scope_key,kind,norm) DO UPDATE
+               SET term=excluded.term,meaning=excluded.meaning,source='manual'""",
             (scope, kind, key, term, meaning),
+        )
+        db.execute(
+            "DELETE FROM notebook_word_dismissed WHERE scope_key=? AND kind=? AND norm=?",
+            (scope, kind, key),
         )
         if kind == "nickname":
             return f"好呀，以后私聊就叫你「{term}」。"
@@ -316,3 +349,101 @@ class PrivateNotebook:
         lines.extend(f'{e["time"]} 你说「{e["text"]}」' for e in page["entries"])
         lines.append(page["closing"])
         return "\n".join(lines)
+
+    def get_learning_state(self, scope: str) -> dict:
+        """读取指定主人私聊作用域的词典学习状态、现有词条与已忽略黑名单。"""
+        with closing(self.store._connect()) as db, db:
+            settings = self._settings(db, scope)
+            words = self._words(db, scope)
+            dismissed = {
+                (r["kind"], r["norm"])
+                for r in db.execute(
+                    "SELECT kind, norm FROM notebook_word_dismissed WHERE scope_key=?", (scope,),
+                ).fetchall()
+            }
+            return {
+                "revision": str(settings["revision"]),
+                "words_enabled": bool(settings["words_enabled"]),
+                "auto_learn_enabled": bool(settings["auto_learn_enabled"]),
+                "memory_extracted_at": float(settings["memory_extracted_at"] or 0),
+                "memory_extracted_count": int(settings["memory_extracted_count"] or 0),
+                "last_auto_learn_turn_id": int(settings["last_auto_learn_turn_id"] or 0),
+                "last_auto_learn_at": float(settings["last_auto_learn_at"] or 0),
+                "words": words,
+                "dismissed": dismissed,
+            }
+
+    def save_auto_words(
+        self,
+        scope: str,
+        items: list[dict],
+        *,
+        source: str,
+        mark_memory_extracted: bool = False,
+        auto_learn_cursor: int | None = None,
+        auto_learn_ts: float | None = None,
+    ) -> dict:
+        """原子写入自动学习/一次性记忆提炼的词条，不覆盖已有词条且严格遵守删除黑名单。"""
+        if source not in ("memory", "auto"):
+            raise ValueError("非法的词条来源。")
+        now = time.time()
+        with closing(self.store._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            settings = self._settings(db, scope)
+            if mark_memory_extracted and float(settings["memory_extracted_at"] or 0) > 0:
+                raise ValueError("历史记忆提炼已完成，仅支持提炼一次。")
+            existing_rows = db.execute(
+                "SELECT kind, norm FROM notebook_words WHERE scope_key=?", (scope,),
+            ).fetchall()
+            existing_keys = {(r["kind"], r["norm"]) for r in existing_rows}
+            total = len(existing_rows)
+            dismissed = {
+                (r["kind"], r["norm"])
+                for r in db.execute(
+                    "SELECT kind, norm FROM notebook_word_dismissed WHERE scope_key=?", (scope,),
+                ).fetchall()
+            }
+            saved: list[dict] = []
+            for raw in items:
+                if total >= MAX_WORDS:
+                    break
+                kind = raw.get("kind")
+                if not isinstance(kind, str) or kind not in KINDS:
+                    continue
+                try:
+                    term = _word(raw.get("term"), 20 if kind == "nickname" else 30, minimum=1 if kind == "nickname" else 2)
+                    meaning = _word(raw.get("meaning"), 80) if kind == "term" else ""
+                except ValueError:
+                    continue
+                if kind == "term" and _plain(term).casefold() == _plain(meaning).casefold():
+                    continue
+                if kind == "phrase" and (_DATED_PHRASE.search(term) or is_trivial_chitchat(term)):
+                    continue
+                key = "_" if kind == "nickname" else _plain(term).casefold()
+                if (kind, key) in dismissed or (kind, key) in existing_keys:
+                    continue
+                db.execute(
+                    "INSERT OR IGNORE INTO notebook_words(scope_key,kind,norm,term,meaning,source) VALUES(?,?,?,?,?,?)",
+                    (scope, kind, key, term, meaning, source),
+                )
+                existing_keys.add((kind, key))
+                total += 1
+                saved.append({"kind": kind, "term": term, "meaning": meaning, "source": source})
+            if mark_memory_extracted:
+                db.execute(
+                    "UPDATE notebook_options SET memory_extracted_at=?,memory_extracted_count=? WHERE scope_key=?",
+                    (now, len(saved), scope),
+                )
+            if auto_learn_cursor is not None or auto_learn_ts is not None:
+                new_cursor = max(int(settings["last_auto_learn_turn_id"] or 0), int(auto_learn_cursor or 0))
+                new_ts = float(auto_learn_ts if auto_learn_ts is not None else now)
+                db.execute(
+                    "UPDATE notebook_options SET last_auto_learn_turn_id=?,last_auto_learn_at=? WHERE scope_key=?",
+                    (new_cursor, new_ts, scope),
+                )
+            if saved or mark_memory_extracted:
+                db.execute(
+                    "UPDATE notebook_options SET revision=? WHERE scope_key=?",
+                    (secrets.token_hex(12), scope),
+                )
+            return {"added": len(saved), "items": saved, "total": total}

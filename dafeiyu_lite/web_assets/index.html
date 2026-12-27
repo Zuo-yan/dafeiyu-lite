@@ -1434,9 +1434,12 @@
             <section class="card book-dictionary">
               <div class="book-row">
                 <h2 class="card-title">我们的小词典 <span id="book-count" class="badge tabular"></span></h2>
-                <label class="mem-pin-check"><input type="checkbox" id="book-words-enabled" />聊天时使用</label>
+                <div class="book-toggles">
+                  <label class="mem-pin-check"><input type="checkbox" id="book-words-enabled" />聊天时使用</label>
+                  <label class="mem-pin-check"><input type="checkbox" id="book-auto-learn-enabled" />自动学习</label>
+                </div>
               </div>
-              <p class="card-desc">在私聊里直接教我「以后我说充电就是出去散步」，也可以在这里写下专属称呼和口头禅。</p>
+              <p class="card-desc">在私聊里直接教我「以后我说充电就是出去散步」，开启自动学习后大肥鱼也会在闲时悄悄记住新黑话、称呼和口头禅。</p>
               <form id="book-form" class="book-form">
                 <div class="book-fields">
                   <select id="book-kind" class="select" aria-label="词条类型">
@@ -1450,6 +1453,10 @@
                   <button class="btn btn-primary btn-sm" type="submit" id="book-submit">保存词条</button>
                 </div>
               </form>
+              <div id="book-extract-bar" class="book-extract-bar">
+                <span id="book-extract-desc" class="muted"></span>
+                <button class="btn btn-secondary btn-sm" type="button" id="book-extract-btn">从记忆提炼（仅一次）</button>
+              </div>
               <div id="book-suggestions" class="book-chips"></div>
               <div id="book-words" class="book-list"></div>
             </section>

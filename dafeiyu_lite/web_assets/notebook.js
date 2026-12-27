@@ -60,6 +60,7 @@ window.FishNotebook = (() => {
     }
     $('book-diary-enabled').checked = data.diary_enabled;
     $('book-words-enabled').checked = data.words_enabled;
+    $('book-auto-learn-enabled').checked = Boolean(data.auto_learn_enabled);
     $('book-day').value = data.page?.day || '';
     for (const day of data.days.slice(0, 7)) {
       const btn = action(day.slice(5).replace('-', '/'), () => load(day), 'filter-pill');
@@ -85,16 +86,35 @@ window.FishNotebook = (() => {
     }
 
     $('book-count').textContent = data.words.length + ' / 100';
+    const extractBtn = $('book-extract-btn');
+    const extractDesc = $('book-extract-desc');
+    if (data.memory_extracted) {
+      const cnt = Number(data.memory_extracted_count || 0);
+      extractDesc.textContent = `已完成一次性历史记忆提炼（共写入 ${cnt} 条，已锁定不再重复消耗额度）。`;
+      extractBtn.hidden = true;
+      extractBtn.disabled = true;
+    } else {
+      extractDesc.textContent = '想把老记忆里的专属黑话、称呼和口头禅补进来？可从私聊长期记忆一次性提炼（仅支持一次）。';
+      extractBtn.hidden = false;
+      extractBtn.disabled = false;
+      extractBtn.textContent = '从记忆提炼（仅一次）';
+    }
     if (data.suggestions.length) {
       $('book-suggestions').append(node('span', 'muted', '常说的短句，点选后保存为口头禅'));
       for (const phrase of data.suggestions) {
         $('book-suggestions').append(action(phrase, () => fill('phrase', phrase), 'filter-pill'));
       }
     }
+    const sourceLabels = { memory: '记忆提炼', auto: '自动学习' };
     for (const word of data.words) {
       const row = node('div', 'book-item', '');
       const copy = node('div', 'book-copy', '');
-      copy.append(node('small', 'muted', labels[word.kind]), node('strong', '', word.term));
+      const meta = node('div', 'book-copy-meta', '');
+      meta.append(node('small', 'muted', labels[word.kind]));
+      if (sourceLabels[word.source]) {
+        meta.append(node('span', 'badge book-src-badge', sourceLabels[word.source]));
+      }
+      copy.append(meta, node('strong', '', word.term));
       if (word.meaning) copy.append(node('p', '', word.meaning));
       const buttons = node('div', 'row', '');
       if (word.kind !== 'phrase') {
@@ -138,6 +158,36 @@ window.FishNotebook = (() => {
         draftVersion = '';
         updateForm();
       }
+      showToast(response.message, 'ok');
+    } catch (e) {
+      showToast(e.message, 'err');
+    } finally {
+      await load();
+      pending = false;
+      $('book-content').inert = false;
+    }
+  }
+
+  async function extractFromMemories() {
+    if (pending || !snapshot?.bound || snapshot.memory_extracted) return;
+    const version = snapshot.revision;
+    const sure = await askConfirm({
+      title: '从历史私聊记忆提炼词条（仅一次）？',
+      desc: '只读取你已绑定私聊的长期记忆，提炼出的黑话、称呼和口头禅会直接写入词典并标明「记忆提炼」，不满意可随时删改。提炼完成后将永久锁定，不再重复执行。',
+      okText: '开始提炼',
+    });
+    if (!sure) return;
+    pending = true;
+    ++requestId;
+    const btn = $('book-extract-btn');
+    btn.disabled = true;
+    btn.textContent = '提炼中…';
+    $('book-content').inert = true;
+    try {
+      const response = await api('/api/notebook/extract-memories', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({revision: version}),
+      });
       showToast(response.message, 'ok');
     } catch (e) {
       showToast(e.message, 'err');
@@ -192,11 +242,15 @@ window.FishNotebook = (() => {
     $('book-latest').addEventListener('click', () => load(''));
     $('book-day').addEventListener('change', () => load());
     $('book-kind').addEventListener('change', updateForm);
-    for (const id of ['book-words-enabled', 'book-diary-enabled']) {
+    for (const id of ['book-words-enabled', 'book-auto-learn-enabled', 'book-diary-enabled']) {
       $(id).addEventListener('change', () => change({
-        op: 'options', words_enabled: $('book-words-enabled').checked, diary_enabled: $('book-diary-enabled').checked,
+        op: 'options',
+        words_enabled: $('book-words-enabled').checked,
+        auto_learn_enabled: $('book-auto-learn-enabled').checked,
+        diary_enabled: $('book-diary-enabled').checked,
       }));
     }
+    $('book-extract-btn').addEventListener('click', extractFromMemories);
     $('book-form').addEventListener('input', () => { draftVersion = snapshot?.revision; });
     $('book-form').addEventListener('submit', e => {
       e.preventDefault();

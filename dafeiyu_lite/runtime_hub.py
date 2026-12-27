@@ -75,6 +75,7 @@ from .persona import (
 )
 from .backends.base import ReplyResult
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
+from .notebook_learner import NotebookLearner
 from .private_notebook import PrivateNotebook, Vocabulary, diary_material
 from .qq_health import QQHealth
 from .reminders import Reminders
@@ -141,6 +142,7 @@ class RuntimeHub:
         self.backend: LLMBackend = self._build_backend(self.config.backend)
         self.post_reviewer = PostReviewGateway()
         self.notebook = PrivateNotebook(self.store)
+        self.notebook_learner = NotebookLearner()
         self.reminders = Reminders(self.store)
         self.decision_breaker = ApiCircuitBreaker("decision")
         self.embedding_breaker = ApiCircuitBreaker("embedding")
