@@ -138,7 +138,7 @@ async def exercise(browser, server, hub, output=None):
     await page.close()
 
 
-async def main(output=None):
+async def main(output=None, *, exercise=exercise):
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"QQ_OWNER_PRIVATE_OPENID": "fixture", "PATH": os.environ["PATH"], "HOME": tmp}, clear=True):
         root = Path(tmp)
         hub = RuntimeHub(AppConfig(

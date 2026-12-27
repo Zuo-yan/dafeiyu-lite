@@ -1338,9 +1338,8 @@ code {
   font-size: 12.5px;
   font-weight: 740;
   color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
 }
 
 .rh-v.ok { color: var(--md-ext-color-on-success-container); }
@@ -1764,7 +1763,7 @@ code {
 }
 
 .route-node.claude {
-  border-color: var(--text);
+  border-color: color-mix(in srgb, var(--claude) 42%, var(--border));
   background: var(--tint-lemon);
 }
 
@@ -3236,8 +3235,8 @@ tbody tr:hover td {
 }
 
 .changelog-card.is-latest {
-  background: var(--md-ext-color-success-container);
-  border-color: rgba(30, 168, 137, 0.38);
+  background: var(--release-surface);
+  border-color: color-mix(in srgb, var(--green) 38%, var(--border));
 }
 
 .changelog-card-head {
@@ -5187,9 +5186,8 @@ body[data-page=sandbox] .cover,body[data-page=stickers] .cover { --cover-tint: v
 .postcard-spacetime { padding:0; }
 .postcard-inner { background:transparent; border:0; }
 .duty-item { border:1px solid #b7b5c2; }
-.changelog-card.is-latest { background:#dbf7ed; }
 .drawer { border-left:var(--rule); background:var(--paper); }
-.drawer-head { background:#eae5ff; }
+.drawer-head { background:var(--surface-2); }
 .toast-item { border:var(--rule); box-shadow:var(--hard-shadow); }
 .drawer.open ~ .toast-stack { bottom: calc(96px + env(safe-area-inset-bottom)); }
 .shelf { justify-content:space-between; gap:12px; flex-wrap:wrap; border-bottom:var(--rule); padding-bottom:16px; }
@@ -5291,7 +5289,7 @@ body[data-page=sandbox] .cover,body[data-page=stickers] .cover { --cover-tint: v
     transition:transform 240ms var(--ease-drawer), visibility 0s linear 240ms;
   }
   .nav-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:10px; }
-  .nav-item { border-radius:14px; flex-direction:column; gap:7px; padding:15px 0; background:#eeeaff; }
+  .nav-item { border-radius:14px; flex-direction:column; gap:7px; padding:15px 0; background:var(--surface-2); }
   .nav-item svg { display:block; width:22px; height:22px; }
   .dock-stool { bottom:calc(77px + env(safe-area-inset-bottom)); }
   .toast-stack { bottom:calc(84px + env(safe-area-inset-bottom)); }
@@ -5398,8 +5396,8 @@ select:disabled,.input:disabled,.textarea:disabled {
 :is(.input,select,.textarea):enabled:hover { border-color: var(--accent); }
 :is(.field-label,.card-desc) { color: var(--text-soft); }
 input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--accent); }
-.toggle-slider { border:var(--control-border); background:#e1dfec; }
-.toggle-switch input:checked + .toggle-slider { background:#79e3bf; border-color:var(--text); }
+.toggle-slider { border:var(--control-border); background:var(--surface-3); }
+.toggle-switch input:checked + .toggle-slider { background:var(--accent); border-color:var(--text); }
 .toggle-slider::before { background:var(--text); box-shadow:none; }
 .toggle-switch input:focus-visible + .toggle-slider { box-shadow:var(--focus-ring); }
 .segmented-tabs,.filter-pills,.int-drawer-tabs {
@@ -7398,7 +7396,7 @@ select:disabled,
 }
 
 select::picker(select) {
-  background: var(--md-sys-color-surface-container-high);
+  background: var(--bg-cream);
   border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: var(--md-sys-shape-corner-large);
   box-shadow: var(--md-sys-elevation-level3);
@@ -9182,8 +9180,7 @@ html[data-theme="dark"] #quick-nav {
 /* ==========================================================================
    肥鱼海屿手账 + 海边毛玻璃视觉主题覆写（保留 v0.43.0 全量布局与功能）
    ========================================================================== */
-:root,
-html[data-theme="light"] {
+html:not([data-theme="dark"]) {
   --g-shell-bg: transparent;
   --md-sys-color-primary: #2e6fb3;
   --md-sys-color-primary-container: rgba(46, 111, 179, 0.14);
@@ -9213,13 +9210,13 @@ html[data-theme="light"] {
   --border-strong: rgba(46, 111, 179, 0.28);
   --text: #1b324b;
   --text-soft: #486481;
-  --muted: #6f89a4;
+  --muted: #506880;
+  --release-surface: #e2f6ee;
   --accent: #2e6fb3;
   --accent-hover: #225a96;
   --accent-soft: rgba(46, 111, 179, 0.12);
 }
 
-html[data-theme="light"] body,
 html:not([data-theme="dark"]) body {
   background-color: #fbf8f3 !important;
   background-image:
@@ -9233,7 +9230,22 @@ html:not([data-theme="dark"]) body {
 
 html[data-theme="dark"] {
   --g-shell-bg: transparent;
+  /* 沿用文件顶部的语义变量映射，让旧组件与新组件共享深色表面和前景。 */
   --md-sys-color-primary: #8bd4e4;
+  --md-sys-color-on-primary: #072f43;
+  --md-sys-color-primary-container: #164359;
+  --md-sys-color-on-primary-container: #d3f5ff;
+  --md-sys-color-secondary: #9cdcec;
+  --md-sys-color-on-secondary-container: #e1f9ff;
+  --md-sys-color-surface: #0e1e30;
+  --md-sys-color-surface-dim: #0b1622;
+  --md-sys-color-surface-bright: #304b66;
+  --md-sys-color-surface-container-highest: #263e56;
+  --md-sys-color-on-surface: #edf6ff;
+  --md-sys-color-on-surface-variant: #bdcfe1;
+  --md-sys-color-outline: #86a3bd;
+  --accent-hover: #b3eeff;
+  --release-surface: #12352f;
   --md-sys-color-secondary-container: rgba(124, 202, 214, 0.18);
   --md-sys-color-surface-container-lowest: rgba(14, 26, 40, 0.68);
   --md-sys-color-surface-container-low: rgba(16, 30, 46, 0.66);
