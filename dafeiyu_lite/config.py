@@ -112,6 +112,7 @@ PERSISTED_FIELDS = (
     "compact_idle_minutes",
     "compact_min_new_turns",
     "consolidation_enabled",
+    "memory_auto_reconcile_enabled",
     "consolidate_min_memories",
     "consolidate_min_chars",
     "consolidate_min_delta",

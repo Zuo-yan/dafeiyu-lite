@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import array
+import datetime
 import logging
 import time
 from typing import TYPE_CHECKING, Mapping, Sequence
 
 from .context_budget import head_tail
 from .embedding_client import content_sha1, cosine_dot
-from .memory_cues import clean_tags, detect_conflict_update, has_new_detail, memory_document, safe_detail
+from .memory_cues import clean_tags, detect_conflict_update, has_new_detail, infer_expiry_days, memory_document, safe_detail
 from .persona import _extract_json_object
 from .storage import (
     MAX_MYTHOS_PER_SCOPE,
@@ -26,6 +27,21 @@ if TYPE_CHECKING:
     from .runtime_hub import RuntimeHub
 
 logger = logging.getLogger(__name__)
+
+
+async def _index_merged_memory(hub: RuntimeHub, scope_key: str, memory_id: int) -> None:
+    """合并时可能继承多条旧触发词，按实际入库内容计算向量，避免重复补算。"""
+    if not hub.embedding_client.is_available():
+        return
+    rec = hub.store.get_memory_by_id(scope_key, memory_id)
+    if not rec or rec.status != "active":
+        return
+    doc = hub.store.memory_embed_text(rec)
+    model = hub.embedding_client.model
+    emb = await hub.embedding_client.embed_content(text=doc, task_type="RETRIEVAL_DOCUMENT", timeout_sec=5.0)
+    if emb.used and emb.vector is not None:
+        hub.store.upsert_memory_vector(memory_id, model=model, dim=len(emb.vector),
+                                       content_hash=content_sha1(doc), vec=emb.vector)
 
 
 def pick_compaction_model(primary_model: str, catalog: Mapping[str, str]) -> str:
@@ -173,6 +189,9 @@ class ContextCompactor:
                 timeout_sec=35.0,
             )
             summary, ops = self.parse_compaction_output(raw_text)
+            if not summary and not ops:
+                return {"ok": False, "skipped": True, "new_turns": len(new_turns),
+                        "error": "未生成有效摘要或记忆，已保留待整理的对话"}
 
         emb_model = hub.embedding_client.model
         editable_ids = {m.id for m in related_mems if not m.pinned and not m.tier_locked}
@@ -254,12 +273,17 @@ class ContextCompactor:
                     raw_tier = TIER_OPUS
                     imp_val = max(8, imp_val)
                     pending_mythos = True
+            days = infer_expiry_days(content)
+            expires_at = new_turns[-1][1].created_at + days * 86400 if days else None
+            if expires_at and expires_at <= time.time():
+                continue  # 历史积压不能重新激活已过去的临时安排
             if act == "add":
                 mid = hub.store.add_memory(
                     scope_key,
                     content,
                     source="learned",
                     category="compacted",
+                    expires_at=expires_at or 0,
                     trigger_tags=op.get("trigger_tags", ""),
                     tier=raw_tier,
                     importance=imp_val,
@@ -268,6 +292,8 @@ class ContextCompactor:
                 )
                 if mid is not None:
                     mem_added += 1
+                    if scope_type == "private" and scope_key != "private:sandbox":
+                        hub.schedule_memory_reconcile(scope_key, mid)
                     if vec is not None:
                         hub.store.upsert_memory_vector(
                             mid,
@@ -287,6 +313,8 @@ class ContextCompactor:
                     subject=raw_subject or None,
                     trigger_tags=op.get("trigger_tags"),
                     pending_mythos=True if pending_mythos else None,
+                    respect_lock=True,
+                    expires_at=expires_at,
                 )
                 if new_id is not None:
                     mem_updated += 1
@@ -327,6 +355,8 @@ class ContextCompactor:
     async def cold_rollover_scope(self, hub: RuntimeHub, scope_key: str) -> dict:
         """48 小时空闲大换窗：先压缩残余新对话，再降温旧短期摘要并切新窗口。"""
         compact_res = await self.compact_scope(hub, scope_key, force=True, reason="cold_rollover_48h")
+        if not compact_res["ok"]:
+            return compact_res
         hub.store.mark_session_summary_cooled(scope_key)
         await hub.backend.reset_scope(scope_key)
         return {"ok": True, "action": "cold_rollover", "compact": compact_res}
@@ -380,11 +410,11 @@ class MemoryConsolidator:
         return clusters
 
     @staticmethod
-    def build_consolidation_prompt(cluster: Sequence[MemoryRecord], *, now_label: str) -> str:
+    def build_consolidation_prompt(cluster: Sequence[MemoryRecord], *, now_label: str, tz: datetime.tzinfo = datetime.timezone.utc) -> str:
         def _fmt_date(ts: float) -> str:
             if not ts or ts <= 0:
                 return "未知日期"
-            return time.strftime("%Y-%m-%d", time.localtime(ts))
+            return datetime.datetime.fromtimestamp(ts, tz).date().isoformat()
 
         lines = "\n".join(
             f"- [#{m.id} | {m.tier_name}★{m.importance} | 更新:{_fmt_date(m.updated_at or m.created_at)} | 回忆{m.recall_count}次 | {m.source}] {m.content}"
@@ -416,7 +446,7 @@ class MemoryConsolidator:
                 sids = [x for x in (item.get("source_ids") or []) if isinstance(x, int) and not isinstance(x, bool)]
                 content = str(item.get("content") or "").strip()
                 reason = str(item.get("reason") or "合并重复/碎片记忆").strip()
-                if len(set(sids)) >= 2 and 4 <= len(content) <= 220:
+                if len(set(sids)) >= 2 and 4 <= len(content) <= 220 and safe_detail(content):
                     merges.append({"source_ids": list(dict.fromkeys(sids)), "content": content, "reason": reason})
         raw_archives = data.get("archives")
         if isinstance(raw_archives, list):
@@ -456,15 +486,17 @@ class MemoryConsolidator:
         items = hub.store.list_active_memories_with_vectors(
             scope_key, model=emb_model, dim=emb_dim, exclude_pinned=True
         )
+        items = [(m, vec) for m, vec in items if not m.tier_locked and not m.expires_at and safe_detail(m.content)]
         if len(items) < 2:
-            return {"ok": True, "skipped": True, "reason": "非置顶活跃记忆不足 2 条", "volume": vol}
+            return {"ok": True, "skipped": True, "reason": "可自动整理的长期记忆不足 2 条", "volume": vol}
 
+        scan_started = time.time()
         clusters = self.cluster_memories(items, sim_threshold=0.62, max_cluster=12)[:2]
         primary = hub.config.agy_model if hub.config.backend == "agy_acp" else hub.current_model_label()
         target_model = (hub.config.consolidation_model or "").strip() or (
             primary if hub.config.backend == "agy_acp" else ""
         )
-        now_label = time.strftime("%Y-%m-%d %H:%M")
+        local_now = hub.get_user_now()[0]
 
         merges_done = 0
         archives_done = 0
@@ -473,7 +505,7 @@ class MemoryConsolidator:
 
         for cluster in clusters:
             allowed_ids = {m.id for m in cluster}
-            prompt = self.build_consolidation_prompt(cluster, now_label=now_label)
+            prompt = self.build_consolidation_prompt(cluster, now_label=local_now.strftime("%Y-%m-%d %H:%M"), tz=local_now.tzinfo)
             raw_text, ret_model, _lat, _usage = await hub.backend.complete_text(
                 scope_key=f"consolidate:{scope_key}",
                 prompt_text=prompt,
@@ -487,13 +519,14 @@ class MemoryConsolidator:
 
             for m_op in merges:
                 valid_src = [sid for sid in m_op["source_ids"] if sid in allowed_ids]
-                if len(valid_src) < 2:
+                if len(valid_src) < 2 or len(valid_src) != len(m_op["source_ids"]):
                     continue
                 res = hub.store.apply_consolidation_merge(
                     scope_key,
                     valid_src,
                     m_op["content"],
                     reason=m_op["reason"],
+                    respect_lock=True,
                 )
                 if res is None:
                     continue
@@ -501,31 +534,20 @@ class MemoryConsolidator:
                 merges_done += 1
                 logs_created += 1
                 allowed_ids.difference_update(valid_src)
-                if hub.embedding_client.is_available():
-                    emb = await hub.embedding_client.embed_content(
-                        text=m_op["content"],
-                        task_type="RETRIEVAL_DOCUMENT",
-                        timeout_sec=5.0,
-                    )
-                    if emb.used and emb.vector is not None:
-                        hub.store.upsert_memory_vector(
-                            new_mid,
-                            model=emb_model,
-                            dim=len(emb.vector),
-                            content_hash=content_sha1(m_op["content"]),
-                            vec=emb.vector,
-                        )
+                await _index_merged_memory(hub, scope_key, new_mid)
 
             for a_op in archives:
                 mid = a_op["id"]
                 if mid not in allowed_ids:
                     continue
-                log_id = hub.store.apply_consolidation_archive(scope_key, mid, reason=a_op["reason"])
+                log_id = hub.store.apply_consolidation_archive(scope_key, mid, reason=a_op["reason"], respect_lock=True)
                 if log_id is not None:
                     archives_done += 1
                     logs_created += 1
                     allowed_ids.discard(mid)
 
+        if logs_created:
+            hub.store.set_kv(f"memory_bulk_scan_at:{scope_key}", str(scan_started))
         return {
             "ok": True,
             "skipped": False,
@@ -537,9 +559,9 @@ class MemoryConsolidator:
         }
 
     @staticmethod
-    def build_entity_dossier_prompt(subject: str, memories: Sequence[MemoryRecord], *, now_label: str) -> str:
+    def build_entity_dossier_prompt(subject: str, memories: Sequence[MemoryRecord], *, now_label: str, tz: datetime.tzinfo = datetime.timezone.utc) -> str:
         def _fmt_date(ts: float) -> str:
-            return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts and ts > 0 else "未知日期"
+            return datetime.datetime.fromtimestamp(ts, tz).date().isoformat() if ts and ts > 0 else "未知日期"
 
         lines = "\n".join(
             f"- [#{m.id} | {m.category} | 更新:{_fmt_date(m.updated_at or m.created_at)}] {m.content}"
@@ -596,15 +618,14 @@ class MemoryConsolidator:
             (hub.config.consolidation_model or "").strip()
             or (pick_compaction_model(primary, hub.agy_model_catalog) if hub.config.backend == "agy_acp" else "")
         )
-        now_label = time.strftime("%Y-%m-%d %H:%M")
-        emb_model = hub.embedding_client.model
+        local_now = hub.get_user_now()[0]
         dossiers_created = 0
         absorbed_count = 0
         used_model = target_model or primary
 
         for subject, items in groups:
             allowed_ids = {m.id for m in items}
-            prompt = self.build_entity_dossier_prompt(subject, items, now_label=now_label)
+            prompt = self.build_entity_dossier_prompt(subject, items, now_label=local_now.strftime("%Y-%m-%d %H:%M"), tz=local_now.tzinfo)
             raw_text, ret_model, _lat, _usage = await hub.backend.complete_text(
                 scope_key=f"dossier:{scope_key}",
                 prompt_text=prompt,
@@ -618,7 +639,7 @@ class MemoryConsolidator:
             if not parsed:
                 continue
             valid_src = [sid for sid in parsed["source_ids"] if sid in allowed_ids]
-            if len(valid_src) < 3:
+            if len(valid_src) < 3 or len(valid_src) != len(parsed["source_ids"]):
                 continue
             merged_res = hub.store.apply_consolidation_merge(
                 scope_key,
@@ -626,6 +647,7 @@ class MemoryConsolidator:
                 parsed["content"],
                 reason=parsed["reason"] or f"蒸馏「{subject}」实体档案卡",
                 category="entity_dossier",
+                respect_lock=True,
                 subject=subject,
                 trigger_tags=parsed["trigger_tags"],
                 importance=max(6, max((m.importance for m in items if m.id in valid_src), default=6)),
@@ -635,21 +657,7 @@ class MemoryConsolidator:
             new_mid, _log_id = merged_res
             dossiers_created += 1
             absorbed_count += len(valid_src)
-            if hub.embedding_client.is_available():
-                doc = memory_document(parsed["content"], parsed["trigger_tags"])
-                emb = await hub.embedding_client.embed_content(
-                    text=doc,
-                    task_type="RETRIEVAL_DOCUMENT",
-                    timeout_sec=5.0,
-                )
-                if emb.used and emb.vector is not None:
-                    hub.store.upsert_memory_vector(
-                        new_mid,
-                        model=emb_model,
-                        dim=len(emb.vector),
-                        content_hash=content_sha1(doc),
-                        vec=emb.vector,
-                    )
+            await _index_merged_memory(hub, scope_key, new_mid)
 
         return {
             "ok": True,
@@ -689,7 +697,9 @@ class MemoryConsolidator:
             mid = elem.get("id")
             if isinstance(mid, bool) or not isinstance(mid, int):
                 continue
-            tier = normalize_tier(elem.get("tier"), default=TIER_OPUS)
+            tier = normalize_tier(elem.get("tier"), default=0)
+            if not tier:
+                continue
             raw_imp = elem.get("importance")
             if isinstance(raw_imp, int) and not isinstance(raw_imp, bool):
                 imp = max(1, min(10, raw_imp))
@@ -709,8 +719,8 @@ class MemoryConsolidator:
         """全自动 AI 智能分级当前作用域内所有未手动锁定的记忆（Mythos 直通生效并严守 12 槽上限，绝不覆写手动锁定条目与原文）。"""
         t0 = time.perf_counter()
         all_active = hub.store.list_memories(scope_key, status="active")
-        locked_items = [m for m in all_active if m.tier_locked]
-        targets = [m for m in all_active if not m.tier_locked]
+        locked_items = [m for m in all_active if m.tier_locked or m.pinned]
+        targets = [m for m in all_active if not m.tier_locked and not m.pinned]
         if not targets:
             now_ts = time.time()
             hub.store.set_tier_classified_at(scope_key, now_ts)
@@ -753,15 +763,26 @@ class MemoryConsolidator:
             )
             if ret_model:
                 used_model = ret_model
+            before = len(classified_items)
             for item in self.parse_tier_classification_output(raw_text):
                 mid = item["id"]
                 if mid not in allowed:
                     continue
                 allowed.discard(mid)
                 classified_items.append(item)
+            if len(classified_items) == before:
+                raise ValueError("分级结果未命中本批记忆，保留上次巡检时间")
 
         # 按重要度从高到低分配剩余 Mythos 槽位（锁定 Mythos 优先占槽，剩余名额直通生效，超 12 槽转 Opus★8+pending_mythos）
-        mythos_used = sum(1 for m in locked_items if m.tier == TIER_MYTHOS)
+        # 等待模型期间主人可能手动锁定、置顶、删除或修改，不用旧结果覆盖新选择。
+        current = {m.id: m for m in hub.store.list_memories(scope_key, status="active")}
+        classified_items = [it for it in classified_items if (rec := current.get(it["id"]))
+                            and not rec.pinned and not rec.tier_locked]
+        mythos_used = sum(1 for m in current.values() if m.pinned)
+        # 有限时效的安排不能因自动分级变成永不过期的核心记忆。
+        for item in classified_items:
+            if current[item["id"]].expires_at and item["tier"] == TIER_MYTHOS:
+                item.update(tier=TIER_OPUS, importance=min(7, item["importance"]))
         mythos_proposals = sorted(
             [it for it in classified_items if it["tier"] == TIER_MYTHOS],
             key=lambda x: (-x["importance"], x["id"]),
@@ -783,7 +804,7 @@ class MemoryConsolidator:
                     importance=max(9, item["importance"]),
                     subject=item["subject"] if item["subject"] else None,
                     pending_mythos=False,
-                    tier_locked=False,
+                    respect_lock=True,
                 )
                 if res is not None:
                     updated += 1
@@ -797,7 +818,7 @@ class MemoryConsolidator:
                     importance=max(8, item["importance"]),
                     subject=item["subject"] if item["subject"] else None,
                     pending_mythos=True,
-                    tier_locked=False,
+                    respect_lock=True,
                 )
                 if res is not None:
                     updated += 1
@@ -811,7 +832,7 @@ class MemoryConsolidator:
                 importance=item["importance"],
                 subject=item["subject"] if item["subject"] else None,
                 pending_mythos=False,
-                tier_locked=False,
+                respect_lock=True,
             )
             if res is not None:
                 updated += 1
@@ -847,9 +868,10 @@ class MemoryReconciler:
         candidates: Sequence[tuple[MemoryRecord, float]],
         *,
         now_label: str,
+        tz: datetime.tzinfo = datetime.timezone.utc,
     ) -> str:
         def _fmt_date(ts: float) -> str:
-            return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts and ts > 0 else "未知"
+            return datetime.datetime.fromtimestamp(ts, tz).date().isoformat() if ts and ts > 0 else "未知"
 
         cand_lines = "\n".join(
             f"- [#{m.id} | 更新:{_fmt_date(m.updated_at or m.created_at)} | 相似度:{sc:.2f}] {m.content}"
@@ -872,9 +894,9 @@ class MemoryReconciler:
     @staticmethod
     def parse_reconcile_output(raw_text: str) -> dict:
         data = _extract_json_object(raw_text)
-        decision = str(data.get("decision") or "keep").strip().lower()
+        decision = str(data.get("decision") or "").strip().lower()
         if decision not in ("keep", "update", "archive_old"):
-            decision = "keep"
+            raise ValueError("未返回有效记忆对账决策")
         merge_ids = list(
             dict.fromkeys(
                 int(x)
@@ -911,28 +933,26 @@ class MemoryReconciler:
             or new_mem.pinned
             or new_mem.tier_locked
             or new_mem.category == "entity_dossier"
+            or not safe_detail(new_mem.content)
         ):
             return {"ok": True, "skipped": True, "reason": "目标记忆不参与后台对账"}
 
         emb_model = hub.embedding_client.model
         emb_dim = hub.embedding_client.dim
+        doc = memory_document(new_mem.content, new_mem.trigger_tags)
+        doc_hash = content_sha1(doc)
         q_vec = None
         if hub.embedding_client.is_available():
-            doc = memory_document(new_mem.content, new_mem.trigger_tags)
-            emb = await hub.embedding_client.embed_content(
-                text=doc,
-                task_type="RETRIEVAL_DOCUMENT",
-                timeout_sec=5.0,
-            )
-            if emb.used and emb.vector is not None:
-                q_vec = emb.vector
-                hub.store.upsert_memory_vector(
-                    new_mem.id,
-                    model=emb_model,
-                    dim=len(q_vec),
-                    content_hash=content_sha1(doc),
-                    vec=q_vec,
+            q_vec = hub.store.cached_memory_vector(memory_id, model=emb_model, dim=emb_dim, content_hash=doc_hash)
+            if q_vec is None:
+                emb = await hub.embedding_client.embed_content(
+                    text=doc, task_type="RETRIEVAL_DOCUMENT", timeout_sec=5.0,
                 )
+                if emb.used and emb.vector is not None:
+                    q_vec = emb.vector
+                    hub.store.upsert_memory_vector(
+                        new_mem.id, model=emb_model, dim=len(q_vec), content_hash=doc_hash, vec=q_vec,
+                    )
 
         candidates = hub.store.find_similar_memories_for_reconcile(
             scope_key,
@@ -940,12 +960,13 @@ class MemoryReconciler:
             q_vec,
             model=emb_model,
             dim=len(q_vec) if q_vec is not None else emb_dim,
-            exclude_ids=(new_mem.id,),
+            before_id=new_mem.id,  # 延迟任务不能把更新的事实当作过期旧值
             subject=new_mem.subject,
             min_vec_score=0.64,
             min_token_jaccard=0.36,
             limit=5,
         )
+        candidates = [(m, score) for m, score in candidates if safe_detail(m.content)]
         if not candidates:
             return {"ok": True, "skipped": True, "reason": "无高相似旧记忆"}
 
@@ -954,8 +975,8 @@ class MemoryReconciler:
             (hub.config.consolidation_model or "").strip()
             or (pick_compaction_model(primary, hub.agy_model_catalog) if hub.config.backend == "agy_acp" else "")
         )
-        now_label = time.strftime("%Y-%m-%d %H:%M")
-        prompt = self.build_reconcile_prompt(new_mem, candidates, now_label=now_label)
+        local_now = hub.get_user_now()[0]
+        prompt = self.build_reconcile_prompt(new_mem, candidates, now_label=local_now.strftime("%Y-%m-%d %H:%M"), tz=local_now.tzinfo)
         raw_text, ret_model, _lat, _usage = await hub.backend.complete_text(
             scope_key=f"reconcile:{scope_key}",
             prompt_text=prompt,
@@ -964,13 +985,17 @@ class MemoryReconciler:
             timeout_sec=25.0,
         )
         parsed = self.parse_reconcile_output(raw_text)
+        # 排队或等待模型时这条新记忆可能已被撤销，不能再据此归档旧值。
+        latest = hub.store.get_memory_by_id(scope_key, memory_id)
+        if not latest or latest.status != "active" or latest.pinned or latest.tier_locked:
+            return {"ok": True, "skipped": True, "reason": "目标记忆已变更"}
         allowed_old = {m.id for m, _ in candidates}
         decision = parsed["decision"]
         used_model = ret_model or target_model or primary
 
         if decision == "update" and parsed["content"]:
             valid_old = [mid for mid in parsed["merge_ids"] if mid in allowed_old]
-            if valid_old:
+            if valid_old and len(valid_old) == len(parsed["merge_ids"]):
                 res = hub.store.apply_memory_reconcile_update(
                     scope_key,
                     [*valid_old, new_mem.id],
@@ -982,21 +1007,7 @@ class MemoryReconciler:
                 )
                 if res is not None:
                     new_mid, log_id = res
-                    if hub.embedding_client.is_available():
-                        doc = memory_document(parsed["content"], parsed["trigger_tags"] or new_mem.trigger_tags)
-                        emb2 = await hub.embedding_client.embed_content(
-                            text=doc,
-                            task_type="RETRIEVAL_DOCUMENT",
-                            timeout_sec=5.0,
-                        )
-                        if emb2.used and emb2.vector is not None:
-                            hub.store.upsert_memory_vector(
-                                new_mid,
-                                model=emb_model,
-                                dim=len(emb2.vector),
-                                content_hash=content_sha1(doc),
-                                vec=emb2.vector,
-                            )
+                    await _index_merged_memory(hub, scope_key, new_mid)
                     return {
                         "ok": True,
                         "skipped": False,
@@ -1075,14 +1086,14 @@ class MemoryReconciler:
             (hub.config.consolidation_model or "").strip()
             or (pick_compaction_model(primary, hub.agy_model_catalog) if hub.config.backend == "agy_acp" else "")
         )
-        now_label = time.strftime("%Y-%m-%d %H:%M")
+        local_now = hub.get_user_now()[0]
         merges_done = 0
         archives_done = 0
         used_model = target_model or primary
 
         for cluster in groups:
             allowed_ids = {m.id for m in cluster}
-            prompt = MemoryConsolidator.build_consolidation_prompt(cluster, now_label=now_label)
+            prompt = MemoryConsolidator.build_consolidation_prompt(cluster, now_label=local_now.strftime("%Y-%m-%d %H:%M"), tz=local_now.tzinfo)
             raw_text, ret_model, _lat, _usage = await hub.backend.complete_text(
                 scope_key=f"reconcile:{scope_key}",
                 prompt_text=prompt,
@@ -1095,7 +1106,7 @@ class MemoryReconciler:
             merges, archives = MemoryConsolidator.parse_consolidation_output(raw_text)
             for m_op in merges:
                 valid_src = [sid for sid in m_op["source_ids"] if sid in allowed_ids]
-                if len(valid_src) < 2:
+                if len(valid_src) < 2 or len(valid_src) != len(m_op["source_ids"]):
                     continue
                 res = hub.store.apply_memory_reconcile_update(
                     scope_key,
@@ -1110,20 +1121,7 @@ class MemoryReconciler:
                 new_mid, _log_id = res
                 merges_done += 1
                 allowed_ids.difference_update(valid_src)
-                if hub.embedding_client.is_available():
-                    emb = await hub.embedding_client.embed_content(
-                        text=m_op["content"],
-                        task_type="RETRIEVAL_DOCUMENT",
-                        timeout_sec=5.0,
-                    )
-                    if emb.used and emb.vector is not None:
-                        hub.store.upsert_memory_vector(
-                            new_mid,
-                            model=emb_model,
-                            dim=len(emb.vector),
-                            content_hash=content_sha1(m_op["content"]),
-                            vec=emb.vector,
-                        )
+                await _index_merged_memory(hub, scope_key, new_mid)
             for a_op in archives:
                 mid = a_op["id"]
                 if mid not in allowed_ids:

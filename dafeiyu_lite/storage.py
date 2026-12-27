@@ -327,6 +327,17 @@ class LiteStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_scope_active_content
                     ON memories(scope_key, content) WHERE status = 'active';
 
+                CREATE TABLE IF NOT EXISTS memory_reconcile_queue (
+                    memory_id INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                    retry_at REAL NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TRIGGER IF NOT EXISTS cancel_inactive_reconcile AFTER UPDATE OF status ON memories
+                WHEN NEW.status != 'active'
+                BEGIN
+                    DELETE FROM memory_reconcile_queue WHERE memory_id = NEW.id;
+                END;
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                     memory_id UNINDEXED,
                     scope_key UNINDEXED,
@@ -1326,6 +1337,7 @@ class LiteStore:
         pending_mythos: bool | None = None,
         tier_locked: bool | None = None,
         expires_at: float | None = None,
+        respect_lock: bool = False,
     ) -> int | None:
         """将旧记忆标记为 superseded 并写入更正后的新记忆，绝不跨作用域修改。"""
         text = new_content.strip()
@@ -1341,7 +1353,7 @@ class LiteStore:
                 """,
                 (target_id, scope_key),
             ).fetchone()
-            if not old:
+            if not old or (respect_lock and (old["pinned"] or old["tier_locked"])):
                 return None
             if db.execute("SELECT 1 FROM memories WHERE scope_key=? AND status='active' AND content=? AND id<>?",
                           (scope_key, text, target_id)).fetchone():
@@ -1427,6 +1439,7 @@ class LiteStore:
         pending_mythos: bool | None = None,
         tier_locked: bool | None = None,
         expires_at: float | None = None,
+        respect_lock: bool = False,
     ) -> MemoryRecord | None:
         """原地更新活跃记忆的层级（Mythos/Opus/Sonnet）、评分、主语、置顶、手动锁、有效期或触发词，不产生 superseded 历史版本。"""
         with closing(self._connect()) as db, db:
@@ -1434,7 +1447,7 @@ class LiteStore:
                 "SELECT * FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
                 (memory_id, scope_key),
             ).fetchone()
-            if not row:
+            if not row or (respect_lock and (row["pinned"] or row["tier_locked"])):
                 return None
             old_tier = int(row["tier"]) if row["tier"] in (1, 2, 3) else (TIER_MYTHOS if row["pinned"] else TIER_OPUS)
             if tier is not None:
@@ -1466,7 +1479,8 @@ class LiteStore:
                 else trigger_tags.strip()[:160]
             )
             toks = _tokenize_zh(f"{row['content']} {next_subject} {next_tags}".strip())
-            ts = time.time()
+            # 自动调整重要度不会让几个月前的事实变成「今天刚更新」。
+            ts = float(row["updated_at"]) if respect_lock else time.time()
             db.execute(
                 """
                 UPDATE memories
@@ -1554,7 +1568,7 @@ class LiteStore:
         """统计指定作用域可参与自动分级的未锁定活跃记忆条数。"""
         with closing(self._connect()) as db:
             row = db.execute(
-                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = 'active' AND tier_locked = 0",
+                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = 'active' AND tier_locked = 0 AND pinned = 0",
                 (scope_key,),
             ).fetchone()
         return int(row["cnt"] or 0) if row else 0
@@ -2066,6 +2080,45 @@ class LiteStore:
                 })
         return swept
 
+    def enqueue_memory_reconcile(self, scope_key: str, memory_id: int) -> bool:
+        """队列只存本地行号和重试信息。取消、覆盖还原或删除原记忆时同步移除。"""
+        with closing(self._connect()) as db, db:
+            return db.execute(
+                """INSERT OR IGNORE INTO memory_reconcile_queue(memory_id)
+                   SELECT id FROM memories WHERE scope_key=? AND id=? AND status='active'
+                   AND pinned=0 AND tier_locked=0 AND category!='entity_dossier'""",
+                (scope_key, memory_id),
+            ).rowcount > 0
+
+    def due_memory_reconciles(self, scope_key: str, *, now: float, limit: int = 3) -> list[tuple[str, int]]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT m.scope_key, m.id FROM memory_reconcile_queue q JOIN memories m ON m.id=q.memory_id
+                   WHERE q.retry_at<=? AND (?='' OR m.scope_key=?)
+                   ORDER BY q.retry_at, q.memory_id LIMIT ?""", (now, scope_key, scope_key, limit),
+            )
+            return [(r[0], r[1]) for r in rows]
+
+    def finish_memory_reconcile(self, memory_id: int, *, failed_at: float | None = None) -> None:
+        with closing(self._connect()) as db, db:
+            if failed_at is None:
+                db.execute("DELETE FROM memory_reconcile_queue WHERE memory_id=?", (memory_id,))
+            else:
+                # 失败延后 15 分钟起重试，最长 6 小时，不阻塞其他条目。
+                db.execute(
+                    """UPDATE memory_reconcile_queue SET retry_at=? + MIN(21600, 900 * (1 << MIN(attempts, 5))),
+                       attempts=attempts+1 WHERE memory_id=?""", (failed_at, memory_id),
+                )
+
+    def pending_memory_reconciles(self, scope_key: str, *, now: float) -> tuple[int, int]:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                """SELECT COUNT(*), COUNT(CASE WHEN q.retry_at>? THEN 1 END)
+                   FROM memory_reconcile_queue q JOIN memories m ON m.id=q.memory_id
+                   WHERE m.scope_key=?""", (now, scope_key),
+            ).fetchone()
+            return row[0], row[1]
+
     def find_similar_memories_for_reconcile(
         self,
         scope_key: str,
@@ -2075,6 +2128,7 @@ class LiteStore:
         model: str = "",
         dim: int = 0,
         exclude_ids: Iterable[int] = (),
+        before_id: int | None = None,
         subject: str = "",
         min_vec_score: float = 0.62,
         min_token_jaccard: float = 0.34,
@@ -2099,11 +2153,11 @@ class LiteStore:
                 FROM memories m
                 LEFT JOIN memory_vectors v
                   ON v.memory_id = m.id AND v.model = ? AND v.dim = ?
-                WHERE m.scope_key = ? AND m.status = 'active'{lock_clause}
+                WHERE m.scope_key = ? AND m.status = 'active'{lock_clause} AND (? IS NULL OR m.id < ?)
                 ORDER BY m.updated_at DESC, m.id DESC
                 LIMIT 260
                 """,
-                (model, int(dim), scope_key),
+                (model, int(dim), scope_key, before_id, before_id),
             ).fetchall()
             for r in rows:
                 mid = int(r["id"])
@@ -2534,6 +2588,14 @@ class LiteStore:
             parts.append(f"描述：{rec.description}")
         return "；".join(parts)
 
+    def cached_memory_vector(self, memory_id: int, *, model: str, dim: int, content_hash: str) -> array.array | None:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT vec FROM memory_vectors WHERE memory_id=? AND model=? AND dim=? AND content_hash=?",
+                (memory_id, model, dim, content_hash),
+            ).fetchone()
+        return unpack_vector(row[0]) if row else None
+
     def upsert_memory_vector(
         self,
         memory_id: int,
@@ -2690,7 +2752,7 @@ class LiteStore:
                 """
                 SELECT * FROM memories
                 WHERE scope_key = ? AND status = 'active'
-                  AND pinned = 0 AND tier_locked = 0
+                  AND pinned = 0 AND tier_locked = 0 AND expires_at = 0
                   AND TRIM(COALESCE(subject, '')) != ''
                 ORDER BY
                   CASE WHEN category = 'entity_dossier' THEN 0 ELSE 1 END,
@@ -3616,9 +3678,10 @@ class LiteStore:
                 f"SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM memories WHERE scope_key = ? AND status = 'active'{pin_clause}",
                 (scope_key,),
             ).fetchone()
+            # 单条更正、过期清理和档案卡也写撤销日志，不能用它们重置整库整理进度。
             last_row = db.execute(
-                "SELECT MAX(created_at) FROM consolidation_logs WHERE scope_key = ? AND reverted = 0",
-                (scope_key,),
+                "SELECT CAST(value AS REAL) FROM kv_state WHERE key=?",
+                (f"memory_bulk_scan_at:{scope_key}",),
             ).fetchone()
             latest_at = float(last_row[0] or 0.0) if last_row else 0.0
             new_row = db.execute(
@@ -3690,7 +3753,7 @@ class LiteStore:
                 (scope_key, *uniq_ids),
             ).fetchall()
             valid_ids = sorted(int(r["id"]) for r in rows)
-            if len(valid_ids) < 2:
+            if len(valid_ids) < 2 or (respect_lock and len(valid_ids) != len(uniq_ids)):
                 return None
 
             max_imp = max((int(r["importance"] or 5) for r in rows), default=5)
@@ -3778,7 +3841,7 @@ class LiteStore:
                 (scope_key, *uniq_ids),
             ).fetchall()
             valid_ids = [int(r["id"]) for r in rows]
-            if not valid_ids:
+            if not valid_ids or (respect_lock and len(valid_ids) != len(uniq_ids)):
                 return None
             # 防止与其它未被替换的活跃记忆完全撞车
             vp = ",".join("?" for _ in valid_ids)

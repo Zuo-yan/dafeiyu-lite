@@ -27,6 +27,7 @@ from .companionship import (
     BRIDGE_KEYS, bound_scopes, calendar_note, calendar_snapshot, confirm_deployed, confirm_meeting, group_pair, initialize_dates,
     owner_in_scope, peer_context, peer_route, qq_push_authorized, record_meeting, update_dates, validate_settings_dates,
 )
+from .memory_maintenance import MemoryMaintenance
 from .memory_cues import (
     clean_tags,
     detect_conflict_update,
@@ -143,7 +144,9 @@ class RuntimeHub:
         self._startup_quota_retry_task: asyncio.Task[None] | None = None
         self._vector_sync_task: asyncio.Task[None] | None = None
         self._vector_sync_lock = asyncio.Lock()
+        self._last_memory_vector_check = 0.0
         self.compactor = ContextCompactor()
+        self._memory_maintenance = MemoryMaintenance()
         self.consolidator = MemoryConsolidator()
         self.reconciler = MemoryReconciler()
         self.cognition = OwnerCognitionManager(
@@ -193,7 +196,6 @@ class RuntimeHub:
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._compact_pending_tasks: dict[str, asyncio.Task[None]] = {}
         self._reconcile_tasks: dict[str, asyncio.Task[None]] = {}
-        self._pending_reconcile_ids: dict[str, list[int]] = {}
 
     def _build_backend(self, name: str) -> LLMBackend:
         if name == "agy_acp":
@@ -340,7 +342,6 @@ class RuntimeHub:
             if not task.done():
                 task.cancel()
         self._reconcile_tasks.clear()
-        self._pending_reconcile_ids.clear()
         await self.backend.close()
 
     # ---------- 长寿命窗口生命周期、自动压缩与定期记忆整理 ----------
@@ -393,71 +394,25 @@ class RuntimeHub:
                         self.agy_model_catalog = filter_and_sort_models(refreshed)
                 except Exception as err:
                     logger.debug("后台刷新 ACP 模型目录跳过: %s", err)
-        max_age_sec = max(1, int(self.config.window_max_age_hours)) * 3600.0
-        idle_sec = max(1, int(self.config.compact_idle_minutes)) * 60.0
         async with self._lifecycle_lock:
             if not self._started or self.limiter.lock.locked():
                 return
             await asyncio.to_thread(self.store.backfill_turn_details)
-            await asyncio.to_thread(self.store.sweep_expired_memories)
-            # 跨后端通用任务不依赖 ACP 的窗口、额度和压缩策略。
-            scopes = self.store.list_scopes() if self.config.backend == "agy_acp" else ()
-            for sc in scopes:
+            expired = await asyncio.to_thread(self.store.sweep_expired_memories, now=ts)
+            for item in expired:
+                self._prompt_scopes.pop(item["scope_key"], None)
+            await self._drain_memory_reconciles(now=ts)
+            # 两种后端均支持独立的文本补全。仅 ACP 的长窗口需要到期换窗。
+            for sc in self.store.list_scopes():
                 if not self._started or self.limiter.lock.locked():
-                    return
-                sk = str(sc.get("scope_key") or "").strip()
-                if not sk:
-                    continue
-                latest_turn_ts = self.store.latest_turn_time(sk)
-                summary = self.store.get_session_summary(sk)
-                idle_elapsed = (ts - latest_turn_ts) if latest_turn_ts > 0 else 0.0
-                win_start = summary.window_started_at if (summary and summary.window_started_at > 0) else 0.0
-                win_age = (ts - win_start) if win_start > 0 else 0.0
+                    break
+                await self._memory_maintenance.run_scope(self, sc, ts)
 
-                try:
-                    # 1) 48h 空闲大换窗
-                    if (
-                        summary is not None
-                        and not summary.cooled
-                        and win_start > 0
-                        and win_age >= max_age_sec
-                        and idle_elapsed >= idle_sec
-                    ):
-                        await self.compactor.cold_rollover_scope(self, sk)
-                        continue
-
-                    # 2) 定时闲时热压缩（有足够新对话且静默超过 compact_idle_minutes）
-                    last_tid = summary.last_turn_id if summary is not None else 0
-                    new_cnt = self.store.count_turns_since(sk, last_tid)
-                    if (
-                        new_cnt >= int(self.config.compact_min_new_turns)
-                        and idle_elapsed >= idle_sec
-                    ):
-                        await self.compactor.compact_scope(self, sk, force=False, reason="idle")
-                        continue
-
-                    # 3) 容量限额触发定期记忆整理归纳
-                    if self.config.consolidation_enabled:
-                        vol = self.store.scope_memory_volume(sk, exclude_pinned=True)
-                        over_cap = (
-                            vol["count"] >= int(self.config.consolidate_min_memories)
-                            or vol["total_chars"] >= int(self.config.consolidate_min_chars)
-                        )
-                        if over_cap and vol["new_since_last"] >= int(self.config.consolidate_min_delta) and idle_elapsed >= 300.0:
-                            await self.consolidator.consolidate_scope(self, sk, force=False)
-                            continue
-                        # 3.5) 闲时离线实体档案卡蒸馏（同 subject 积累 ≥ entity_dossier_min_items 条碎片自动压缩为 1 张高密度实体卡）
-                        if idle_elapsed >= 300.0 and self.store.list_subject_groups_for_dossier(
-                            sk, min_items=int(self.config.entity_dossier_min_items)
-                        ):
-                            await self.consolidator.distill_entity_dossiers(self, sk, force=False, max_groups=1)
-                            continue
-
-                    # 4) 72 小时周期全自动三级记忆巡检（从未分类或距上次巡检 ≥ 72h 且存在未锁定活跃记忆）
-                    if await self._maybe_auto_classify_scope(sk, now_ts=ts, latest_turn_ts=latest_turn_ts):
-                        continue
-                except Exception as err:
-                    logger.warning("会话生命周期维护跳过: %s", type(err).__name__)
+            # 补齐重启或连发打断的向量任务。空闲补算不触发表情包图片上传。
+            if (self._started and not self.limiter.lock.locked() and ts - self._last_memory_vector_check >= 900
+                    and self.embedding_client.is_available() and self.embedding_breaker.allow_request()):
+                if self.schedule_vector_sync(delay_sec=1.0, memory_only=True):
+                    self._last_memory_vector_check = ts
 
             # 5) 定期空闲自动刷新「大肥鱼对你的印象」手账
             if self._started and not self.limiter.lock.locked() and self.cognition.is_impression_due(now=ts):
@@ -607,8 +562,6 @@ class RuntimeHub:
             return False
         unlocked_cnt = self.store.count_unlocked_memories(scope_key)
         if unlocked_cnt <= 0:
-            if last_cls_at <= 0:
-                self.store.set_tier_classified_at(scope_key, ts)
             return False
         lt = self.store.latest_turn_time(scope_key) if latest_turn_ts is None else float(latest_turn_ts)
         idle_elapsed = (ts - lt) if lt > 0 else 999999.0
@@ -617,8 +570,7 @@ class RuntimeHub:
             return False
         res = await self.consolidator.classify_scope_memories(self, scope_key)
         logger.info(
-            "自动三级记忆巡检完成 (%s): updated=%s mythos=%s overflow=%s opus=%s sonnet=%s locked=%s",
-            scope_key,
+            "自动三级记忆巡检完成: updated=%s mythos=%s overflow=%s opus=%s sonnet=%s locked=%s",
             res.get("updated"),
             res.get("mythos"),
             res.get("mythos_overflow"),
@@ -760,6 +712,7 @@ class RuntimeHub:
         if restore_turns and res.get("turns_imported"):
             initialize_dates(self.store, self.get_user_now()[0])
         self._prompt_scopes.clear()
+        self._memory_maintenance = MemoryMaintenance()
         if res["mode"] == "replace" and set(bound_scopes()).intersection(res["scopes_touched"]):
             self.life.clear_group_hurt()
         res["pre_restore_backup"] = pre_snap.get("name", "")
@@ -823,6 +776,7 @@ class RuntimeHub:
         logs = self.store.list_consolidation_logs(scope_key, limit=25)
         last_tid = summary.last_turn_id if summary is not None else 0
         pending_turns = self.store.count_turns_since(scope_key, last_tid)
+        pending, retrying = self.store.pending_memory_reconciles(scope_key, now=time.time())
         sess_snap = self.backend.get_session_snapshot(scope_key)
         last_cls_at = self.store.get_tier_classified_at(scope_key)
         interval_h = max(1, int(self.config.tier_classify_interval_hours))
@@ -833,6 +787,8 @@ class RuntimeHub:
         )
         return {
             "scope_key": scope_key,
+            "reconcile": {"enabled": self.config.memory_auto_reconcile_enabled,
+                          "pending": pending, "retrying": retrying},
             "tier_classification": {
                 "last_classified_at": last_cls_at,
                 "interval_hours": interval_h,
@@ -916,52 +872,49 @@ class RuntimeHub:
             ),
         }
 
+    async def _drain_memory_reconciles(self, scope_key: str = "", *, now: float) -> None:
+        """在生命周期锁内分批处理。只在成功后出队，聊天抢占、关机或失败都能续做。"""
+        if not self.config.memory_auto_reconcile_enabled:
+            return
+        for sk, mid in self.store.due_memory_reconciles(scope_key, now=now):
+            if self.limiter.lock.locked() or not self.config.memory_auto_reconcile_enabled:
+                return
+            try:
+                res = await self.reconciler.reconcile_new_memory(self, sk, mid)
+            except Exception as err:
+                self.store.finish_memory_reconcile(mid, failed_at=now)
+                logger.warning("记忆对账稍后重试: %s", type(err).__name__)
+                continue
+            if res.get("decision") in ("update", "archive_old"):
+                self._prompt_scopes.pop(sk, None)
+            self.store.finish_memory_reconcile(mid)
+
     def schedule_memory_reconcile(self, scope_key: str, memory_id: int, *, delay_sec: float = 6.0) -> bool:
-        """发完回复后在后台防抖合并队列执行 Mem0 式相似对账，遇主聊锁繁忙延后重试，绝不阻塞回复。"""
+        """新记忆优先在回复后处理，未完成的留给下一轮后台巡检。"""
         if not self.config.memory_auto_reconcile_enabled or not scope_key or memory_id <= 0:
             return False
-        queue = self._pending_reconcile_ids.setdefault(scope_key, [])
-        if memory_id not in queue:
-            queue.append(int(memory_id))
-            if len(queue) > 8:
-                del queue[:-8]
+        if not self.store.enqueue_memory_reconcile(scope_key, memory_id):
+            return False
         existing = self._reconcile_tasks.get(scope_key)
         if existing is not None and not existing.done():
             return True
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return False
+            return True  # 已入库，稍后由巡检接手
 
         async def _runner() -> None:
             try:
                 if delay_sec > 0:
                     await asyncio.sleep(delay_sec)
                 if self.limiter.lock.locked() or self._lifecycle_lock.locked():
-                    await asyncio.sleep(10.0)
-                if self.limiter.lock.locked() or self._lifecycle_lock.locked():
                     return
                 async with self._lifecycle_lock:
-                    processed = 0
-                    while processed < 3:
-                        if self.limiter.lock.locked():
-                            return
-                        pending = self._pending_reconcile_ids.get(scope_key) or []
-                        if not pending:
-                            break
-                        mid = pending.pop(0)
-                        res = await self.reconciler.reconcile_new_memory(self, scope_key, mid)
-                        processed += 1
-                        if res.get("decision") in ("update", "archive_old"):
-                            self._prompt_scopes.pop(scope_key, None)
-            except asyncio.CancelledError:
-                raise
+                    await self._drain_memory_reconciles(scope_key, now=time.time())
             except Exception as err:
-                logger.debug("后台记忆相似对账跳过 (%s): %s", scope_key, type(err).__name__)
+                logger.warning("后台记忆对账跳过: %s", type(err).__name__)
             finally:
                 self._reconcile_tasks.pop(scope_key, None)
-                if not self._pending_reconcile_ids.get(scope_key):
-                    self._pending_reconcile_ids.pop(scope_key, None)
 
         self._reconcile_tasks[scope_key] = loop.create_task(_runner())
         return True
@@ -1131,7 +1084,7 @@ class RuntimeHub:
                             mem_done += 1
 
                 # 2) 补算历史情景切片向量
-                if self.embedding_breaker.allow_request():
+                if self.config.episode_recall_enabled and self.embedding_breaker.allow_request():
                     missing_eps = self.store.list_episodes_missing_vector(
                         model=model, dim=dim, limit=max_episodes, force=force
                     )
@@ -1151,7 +1104,7 @@ class RuntimeHub:
                                 ep_done += 1
 
                 # 3) 补算表情包多模态（图+文）向量；单张文件超限或异常自动降级纯文本
-                if self.embedding_breaker.allow_request():
+                if max_stickers > 0 and self.config.sticker_vector_enabled and self.embedding_breaker.allow_request():
                     missing_stks = self.store.list_stickers_missing_vector(
                         model=model, dim=dim, limit=max_stickers, force=force
                     )
@@ -1197,7 +1150,7 @@ class RuntimeHub:
                 "status": self.get_vector_status(),
             }
 
-    def schedule_vector_sync(self, *, delay_sec: float = 3.0) -> bool:
+    def schedule_vector_sync(self, *, delay_sec: float = 3.0, memory_only: bool = False) -> bool:
         """在推理空档期防抖调度后台向量补算，绝不阻塞当前对话回复。"""
         if self._vector_sync_task is not None and not self._vector_sync_task.done():
             return False
@@ -1212,11 +1165,12 @@ class RuntimeHub:
                     await asyncio.sleep(delay_sec)
                 if self.limiter.lock.locked():
                     return
-                await self.sync_vectors_once(force=False, max_memories=40, max_episodes=40, max_stickers=15)
+                await self.sync_vectors_once(force=False, max_memories=40, max_episodes=40,
+                                             max_stickers=0 if memory_only else 15)
             except asyncio.CancelledError:
                 raise
             except Exception as err:
-                logger.warning("后台向量增量同步失败（已忽略）: %s", err)
+                logger.warning("后台向量增量同步失败: %s", type(err).__name__)
             finally:
                 self._vector_sync_task = None
 
@@ -1457,6 +1411,8 @@ class RuntimeHub:
             self.config.compact_idle_minutes = clamp_setting("compact_idle_minutes", int(payload["compact_idle_minutes"]))
         if "compact_min_new_turns" in payload:
             self.config.compact_min_new_turns = clamp_setting("compact_min_new_turns", int(payload["compact_min_new_turns"]))
+        if "memory_auto_reconcile_enabled" in payload:
+            self.config.memory_auto_reconcile_enabled = bool(payload["memory_auto_reconcile_enabled"])
         if "consolidation_enabled" in payload:
             self.config.consolidation_enabled = bool(payload["consolidation_enabled"])
         if "consolidate_min_memories" in payload:
@@ -2178,6 +2134,7 @@ class RuntimeHub:
             "compact_idle_minutes": self.config.compact_idle_minutes,
             "compact_min_new_turns": self.config.compact_min_new_turns,
             "consolidation_enabled": self.config.consolidation_enabled,
+            "memory_auto_reconcile_enabled": self.config.memory_auto_reconcile_enabled,
             "consolidate_min_memories": self.config.consolidate_min_memories,
             "consolidate_min_chars": self.config.consolidate_min_chars,
             "consolidate_min_delta": self.config.consolidate_min_delta,

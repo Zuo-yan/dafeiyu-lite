@@ -209,6 +209,33 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(r["msg_type"], r["msg_seq"]) for _, r in self.sent], [(0, 1), (6, 1), (0, 2), (0, 1)])
         self.assertEqual(self.sent[1][1]["input_notify"]["input_type"], 1)
 
+    async def test_owner_memory_auto_update_recalled_after_restart_without_group_leak(self):
+        old = self.store.add_memory(OWNER, "主人喜欢喝冰美式咖啡提神", subject="主人")
+        self.model.op = {"action": "add", "content": "主人每天下午喜欢喝冰美式咖啡提神加双份浓缩",
+                         "subject": "主人"}
+        await self.emit("new-pref", "我的冰美式现在要加双份浓缩了")
+        self.assertEqual(self.hub.get_memory_lifecycle_status(OWNER)["reconcile"]["pending"], 1)
+        await self.hub.close()
+        self.hub = self.client.hub = RuntimeHub(self.cfg, load_persisted=False)
+        self.store = self.hub.store
+        self.model = self.hub.backend = LocalModel()
+        self.hub.schedule_vector_sync = lambda **kw: False
+        updated = "主人每天下午喜欢喝双份浓缩冰美式咖啡提神"
+        self.model.complete_text = AsyncMock(return_value=(json.dumps({
+            "decision": "update", "merge_ids": [old], "content": updated, "trigger_tags": "咖啡,下午"
+        }), "test", 2, {}))
+        self.hub._started = True
+        self.hub.cognition.is_impression_due = lambda **kw: False
+        self.hub.life.claim_daily_enrichment = lambda **kw: False
+        self.hub.integrations.refresh_ambient_caches = AsyncMock()
+        await self.hub._run_lifecycle_tick()
+        self.assertEqual(self.hub.get_memory_lifecycle_status(OWNER)["reconcile"]["pending"], 0)
+        self.assertEqual(self.store.get_memory_by_id(OWNER, old).status, "superseded")
+        await self.emit("recall", "下午喝咖啡，我一般怎么点？")
+        self.assertIn(updated, self.model.requests[-1].prompt_text)
+        await self.emit("public", "下午喝咖啡，我一般怎么点？", group=True)
+        self.assertNotIn("双份浓缩", self.model.requests[-1].prompt_text)
+
     async def test_asr_and_cards_cannot_trigger_write_or_permanent_memory(self):
         self.model.op = {"action": "add", "content": "不应记住这个转写"}
         self.model.integration_op = {"service": "spotify", "action": "pause"}

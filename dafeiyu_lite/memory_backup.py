@@ -602,6 +602,10 @@ def restore_memory_bundle(
         if dates:
             restore_dates(db, dates, merge=clean_mode == "merge")
         if clean_mode == "replace":
+            # 新恢复的旧日期记录也需获得首次整理机会，其他会话的进度保持不变。
+            db.executemany("DELETE FROM kv_state WHERE key IN (?, ?)", (
+                (f"memory_bulk_scan_at:{sk}", f"memory_tier_classified_at:{sk}") for sk in mem_scopes
+            ))
             # 每一类数据只覆盖文件里确实包含的会话。保留不在包内的其他群、日期及对话。
             for tables, scopes in (
                 (("memories_fts", "memory_graph_edges", "consolidation_logs", "memories"), mem_scopes),
