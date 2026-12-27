@@ -19,6 +19,7 @@ from .base import (
     PERMISSION_OWNER_WRITE,
     PERMISSION_PERSONAL_READ,
 )
+from .plugins import BUILTIN_UPDATER_ID
 from .plugins import (
     DEFAULT_CATALOG_URL,
     PluginError,
@@ -39,7 +40,6 @@ _SHORT_SERVICE_NAMES: dict[str, str] = {
     "steam": "Steam",
     "now_playing": "正在播放",
     "owner_maps": "地图",
-    "repo_auto_updater": "仓库自更新",
     "x_watcher": "X 盯梢",
 }
 
@@ -253,7 +253,7 @@ class IntegrationManager:
             if not isinstance(p, dict):
                 continue
             pid = str(p.get("plugin_id") or "").strip()
-            if not pid:
+            if not pid or pid == BUILTIN_UPDATER_ID:
                 continue
             latest_ver = str(p.get("version") or "").strip()
             if latest_ver:
@@ -327,6 +327,24 @@ class IntegrationManager:
         catalog = await self.fetch_catalog(force_remote=False)
         return {"summary": self.list_summary(), "catalog": catalog}
 
+    def save_updater_config(self, config: dict[str, Any], *, token: str | None = None) -> None:
+        """仍用原配置文件和密钥库，避免版本迁移时丢失主动关闭的选项或复制凭据。"""
+        previous = self._configs.get(BUILTIN_UPDATER_ID)
+        previous_token = self.secret_store.get_service(BUILTIN_UPDATER_ID).get("github_token")
+        if token is not None:
+            self.secret_store.update_service(BUILTIN_UPDATER_ID, {"github_token": token})
+        self._configs[BUILTIN_UPDATER_ID] = dict(config)
+        try:
+            self._save_configs()
+        except OSError:
+            if previous is None:
+                self._configs.pop(BUILTIN_UPDATER_ID, None)
+            else:
+                self._configs[BUILTIN_UPDATER_ID] = previous
+            if token is not None:
+                self.secret_store.update_service(BUILTIN_UPDATER_ID, {"github_token": previous_token or ""})
+            raise
+
     def get_config(self, service_id: str) -> dict[str, Any]:
         return dict(self._configs.get(service_id, {}))
 
@@ -356,7 +374,9 @@ class IntegrationManager:
         if config_updates:
             for k, v in config_updates.items():
                 if k in ("enabled", "allow_in_group"):
-                    cur[k] = bool(v)
+                    if type(v) is not bool:
+                        raise ValueError("启用和群聊权限必须为布尔值")
+                    cur[k] = v
                 elif isinstance(v, (str, int, float, bool)):
                     cur[k] = v.strip() if isinstance(v, str) else v
         if hasattr(svc, "bind_oauth") and cur.get("client_id") != self.get_config(service_id).get("client_id"):

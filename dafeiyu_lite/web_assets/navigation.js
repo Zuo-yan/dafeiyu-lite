@@ -8,7 +8,7 @@
     notebook: '日记 黑话 词典 口头禅 称呼 提醒 待办 任务 关心 问候',
     cognition: '地图 地址 位置', persona: '性格 设定', stickers: '表情 图片',
     memories: '记忆 消息 历史', integrations: '插件 拓展 Spotify Steam B站 天气 百科',
-    guardrails: '安全 限流', sandbox: '对话 测试 聊天', changelog: '版本 更新',
+    guardrails: '安全 限流', sandbox: '对话 测试 聊天', changelog: '版本 更新 GitHub 仓库同步 自动部署 回滚',
   };
   const entries = Object.entries(TAB_TITLES).map(([tab, title]) => ({
     tab, title, icon: document.querySelector(`.nav-item[data-tab="${tab}"] svg`),

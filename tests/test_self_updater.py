@@ -9,7 +9,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dafeiyu_lite.integrations import IntegrationContext, IntegrationHost, IntegrationManager
+import os
+import sys
+from unittest.mock import AsyncMock, patch
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from dafeiyu_lite.config import AppConfig
+from dafeiyu_lite.runtime_hub import RuntimeHub
+from dafeiyu_lite.webui import WebUIServer
+from dafeiyu_lite.integrations.plugins import PluginError
 from dafeiyu_lite.self_updater import (
     SelfUpdateError,
     SelfUpdater,
@@ -290,45 +299,162 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             self.assertIn("local_only", merged_live)
             self.assertIn("new_feat", merged_live)
 
-    def test_plugin_catalog_install_and_owner_permission(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="dfy-upd-plugin-") as td:
-            base = Path(td)
-            bare_repo, _author_repo, live_dir = _init_sample_upstream_and_live(base)
-            updater = SelfUpdater(
-                app_root=live_dir,
-                runtime_dir=live_dir / "runtime",
-                allow_local_repos=True,
-            )
-            mgr = IntegrationManager(
-                base / "integrations.json",
-                base / "integration_secrets.json",
-                plugins_dir=base / "plugins",
-                extensions_local_dir=REPO_ROOT / "extensions",
-                catalog_url="",
-                host=IntegrationHost(get_self_updater=lambda: updater),
-            )
-            res = asyncio.run(mgr.install_catalog_plugin("repo_auto_updater"))
-            self.assertEqual(res["item"]["service_id"], "repo_auto_updater")
-            self.assertTrue(res["item"]["enabled"])
+    def test_checked_commit_same_version_and_rollback_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live/"runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False)
+            for name in ("first", "second"):
+                (author / "dafeiyu_lite" / (name + ".py")).write_text("a = 1\n")
+                _git(["add", "-A"], author)
+                _git(["commit", "-m", name], author)
+                _git(["push", "origin", "main"], author)
+                if name == "first":
+                    checked = asyncio.run(updater.check_updates(settings))
+                    self.assertTrue(checked["has_update"], checked)
+                    sha = updater.get_snapshot()["last_remote_sha"]
+            stale = asyncio.run(updater.run_update(settings, expected_sha=sha))
+            self.assertFalse(stale["ok"])
+            self.assertFalse((live/"dafeiyu_lite/first.py").exists())
+            self.assertTrue(asyncio.run(updater.run_update(settings))["ok"])
+            self.assertTrue((live/"dafeiyu_lite/second.py").exists())
+            self.assertTrue(asyncio.run(updater.rollback(settings))["ok"])
+            self.assertFalse((live/"dafeiyu_lite/second.py").exists())
+            self.assertTrue(asyncio.run(updater.check_updates(settings))["has_update"])
+            status = updater.get_snapshot()
+            self.assertEqual(status["skipped_sha"], status["last_remote_sha"])
 
-            mgr.update_service(
-                "repo_auto_updater",
-                config_updates={"repo_url": str(bare_repo), "branch": "main", "auto_restart": "false"},
-            )
+    def test_partial_write_failure_and_scheduled_conflict_preserve_live(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            llm = AsyncMock()
+            updater = SelfUpdater(app_root=live, runtime_dir=live/"runtime", allow_local_repos=True,
+                                  llm_complete=llm)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False)
+            (author/"VERSION").write_text("1.1.0\n")
+            (author/"dafeiyu_lite/__init__.py").write_text('__version__ = "1.1.0"\n')
+            (author/"dafeiyu_lite/feature_mod.py").write_text("def greet(): return 42\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "release"], author)
+            _git(["push", "origin", "main"], author)
+            original = (live/"dafeiyu_lite/feature_mod.py").read_text()
+            with patch("dafeiyu_lite.self_updater._sync_file_atomic", side_effect=[None, OSError("disk full")]):
+                failed = asyncio.run(updater.run_update(settings, trigger="webui"))
+            self.assertFalse(failed["ok"])
+            self.assertIn("disk full", failed["error"])
+            self.assertEqual((live/"VERSION").read_text(), "1.0.0\n")
+            self.assertEqual((live/"dafeiyu_lite/feature_mod.py").read_text(), original)
+            (live/"dafeiyu_lite/feature_mod.py").write_text("def greet(): return 12\n")
+            failed = asyncio.run(updater.run_update(settings, apply_deploy=False, trigger="auto_schedule"))
+            self.assertFalse(failed["ok"])
+            self.assertIn("冲突", failed["error"])
+            self.assertIn("12", (live/"dafeiyu_lite/feature_mod.py").read_text())
+            llm.assert_not_awaited()
 
-            # 非主人禁止触发 check_updates / sync_and_deploy
-            guest_ctx = IntegrationContext(scope_type="group", scope_key="group:g1", is_owner=False, sender_label="群友")
-            denied = asyncio.run(mgr.execute_op({"service": "repo_auto_updater", "action": "check_updates", "params": {}}, guest_ctx))
-            self.assertIsNotNone(denied)
-            self.assertFalse(denied.ok)
-            self.assertEqual(denied.error, "owner_only")
+    def test_environment_and_managed_file_boundary(self):
+        for path in ("data/persona_v2.md", "runtime/x", "outside.py", "extensions/.env", "data/stickers/x.jpg"):
+            self.assertTrue(is_protected_rel_path(path))
+        self.assertFalse(is_protected_rel_path("data/stickers_manifest.json"))
+        for url in ("https://github.com/o/x?auth=secret", "https://other.invalid/a/b", "a/..",
+                    "https://github.com/owner/repo/tree/main", "https://github.com/owner/repo#main"):
+            with self.assertRaises(SelfUpdateError):
+                normalize_repo_url(url)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            updater = SelfUpdater(app_root=root, runtime_dir=root/"runtime")
+            with patch.dict(os.environ, {"QQ_APP_SECRET":"example-only"}):
+                code = "import os;print('QQ_APP_SECRET' in os.environ)"
+                _, out, _ = asyncio.run(updater._run_cmd([sys.executable, "-c", code]))
+                self.assertEqual(out.strip(), "False")
+            (root/"dafeiyu_lite").mkdir()
+            (root/"dafeiyu_lite/link").symlink_to(root)
+            with self.assertRaises(SelfUpdateError):
+                updater._create_live_backup()
 
-            # 主人可以正常触发检查
-            owner_ctx = IntegrationContext(scope_type="private", scope_key="private:me", is_owner=True, sender_label="主人")
-            allowed = asyncio.run(mgr.execute_op({"service": "repo_auto_updater", "action": "check_updates", "params": {}}, owner_ctx))
-            self.assertIsNotNone(allowed)
-            self.assertTrue(allowed.ok, allowed)
-            self.assertIn("已是最新", allowed.summary)
+
+class BuiltinUpdaterTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = AppConfig(runtime_dir=self.root, db_path=self.root/"test.db",
+                                settings_path=self.root/"settings.json", stickers_dir=self.root/"empty",
+                                stickers_manifest_path=self.root/"empty.json", embedding_enabled=False,
+                                decision_enabled=False, extensions_local_dir=REPO_ROOT/"extensions",
+                                plugins_dir=self.root/"plugins", extensions_catalog_url="")
+
+    def make_hub(self):
+        hub = RuntimeHub(self.config, load_persisted=False)
+        self.addAsyncCleanup(hub.close)
+        return hub
+
+    async def test_native_switch_and_legacy_catalog(self):
+        legacy = self.config.plugins_dir / "repo_auto_updater"
+        legacy.mkdir(parents=True)
+        (legacy/"plugin.json").write_text('{"plugin_id":"repo_auto_updater"}')
+        hub = self.make_hub()
+        mgr = hub.integrations
+        self.assertTrue(hub.get_self_updater_status()["enabled"])
+        self.assertTrue(hub.get_self_updater_status()["builtin"])
+        self.assertEqual(mgr.list_summary()["installed_count"], 0)
+        with patch.object(mgr.plugin_store, "fetch_catalog", new=AsyncMock(return_value={
+            "plugins":[{"plugin_id":"repo_auto_updater","version":"1.0.0"}],
+        })):
+            self.assertNotIn("repo_auto_updater", str(await mgr.fetch_catalog()))
+        for op in (mgr.install_catalog_plugin, mgr.uninstall_plugin):
+            with self.assertRaises(PluginError):
+                await op("repo_auto_updater")
+        hub.save_updater_settings({"enabled": False, "github_token": "private-test-key"})
+        self.assertFalse(await hub._maybe_auto_check_repo_update(now_ts=10_000))
+        self.assertNotIn("private-test-key", self.config.integrations_config_path.read_text())
+        other = self.make_hub()
+        self.assertFalse(other.get_self_updater_status()["enabled"])
+        self.assertTrue(other.get_self_updater_status()["settings"]["token_configured"])
+        self.assertNotIn("private-test-key", str(other.get_self_updater_status()))
+
+    async def test_web_rejects_ambiguous_requests_and_migrates_config(self):
+        self.config.integrations_config_path.write_text(json.dumps({
+            "repo_auto_updater": {"enabled": False, "branch":"release", "check_interval_hours":"12",
+                                  "auto_restart":"false", "allow_web_auth_update":"true"},
+        }))
+        hub = self.make_hub()
+        route = "/api/self-updater/"
+        self.assertFalse(hub._updater_settings().allow_web_auth_update)
+        async with TestClient(TestServer(WebUIServer(hub).app)) as client:
+            status = await (await client.get(route+"status")).json()
+            self.assertFalse(status["enabled"])
+            self.assertEqual(status["settings"]["branch"], "release")
+            self.assertEqual(status["settings"]["check_interval_hours"], 12)
+            self.assertFalse(status["settings"]["auto_restart"])
+            for op in ("run", "rollback", "settings"):
+                self.assertEqual((await client.post(route+op)).status, 400)
+            for body in ({"enabled":"false"}, {"check_interval_hours":0}, {"github_token":False},
+                         {"restart_command":"unused"}, {"repo_url":"https://other.invalid/o/r"}):
+                self.assertEqual((await client.post(route+"settings", json=body)).status, 400)
+            self.assertEqual((await client.post(route+"run", json={"apply_deploy":"false","expected_sha":"a"})).status, 400)
+            self.assertFalse((await (await client.post(route+"check")).json())["ok"])
+            resp = await client.post(route+"settings", json={"enabled":True, "sync_mode":"manual"})
+            self.assertTrue((await resp.json())["status"]["enabled"])
+            self.assertFalse(await hub._maybe_auto_check_repo_update(now_ts=5000))
+
+    async def test_schedule_respects_idle_mode_and_restart_checks(self):
+        hub = self.make_hub()
+        updater = hub.self_updater
+        updater._state.update(last_remote_sha="sample", behind_count=1)
+        with patch.object(updater, "check_updates", new=AsyncMock(return_value={"ok":True, "has_update":True})) as check, \
+                patch.object(updater, "start_background_update") as start:
+            async with hub.limiter.lock:
+                self.assertFalse(await hub._maybe_auto_check_repo_update(now_ts=7000))
+            check.assert_not_awaited()
+            with patch.object(updater, "_auto_deploy_blocker", return_value="no service"):
+                self.assertTrue(await hub._maybe_auto_check_repo_update(now_ts=8000))
+                start.assert_not_called()
+            hub.save_updater_settings({"sync_mode":"confirm"})
+            self.assertTrue(await hub._maybe_auto_check_repo_update(now_ts=9000))
+            self.assertFalse(start.call_args.kwargs["apply_deploy"])
+            hub.save_updater_settings({"sync_mode":"auto"})
+            with patch.object(updater, "_auto_deploy_blocker", return_value=""):
+                self.assertTrue(await hub._maybe_auto_check_repo_update(now_ts=10000))
+                self.assertTrue(start.call_args.kwargs["apply_deploy"])
+                self.assertEqual(start.call_args.kwargs["expected_sha"], "sample")
 
 
 if __name__ == "__main__":

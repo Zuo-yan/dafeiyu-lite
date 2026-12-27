@@ -4,7 +4,7 @@
 1. 隔离工作区：所有 git 操作与测试均在 `runtime/updater/repo` 内进行，不要求生产目录有 `.git`，也绝不污染正在运行的服务。
 2. 零额外模型进程：遇到代码冲突或门禁报错时，复用宿主已连接的 LLM 后端逐文件融合与自修，适配 952 MiB 轻量服务器。
 3. 数据绝对保护：永不覆写 `runtime/`、`.venv/`、`.env`、`data/stickers/`、`data/persona_v2.md` 及（默认保护的）`web_auth.py`。
-4. 自愈回滚：部署前自动快照备份（默认保留最近 2 份）；Linux systemd 下通过独立 transient unit 拉起看门狗重启并轮询健康检查，启动异常自动还原备份并拉起服务。
+4. 自愈回滚：部署前自动快照备份（默认保留最近 2 份）；Linux systemd 下通过独立的固定单元重启并轮询健康检查，启动异常自动还原备份并拉起服务。
 """
 
 from __future__ import annotations
@@ -12,25 +12,23 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
-import ipaddress
+import filecmp
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
-import subprocess
 import sys
 import tarfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlparse
 
-import aiohttp
-
-from . import __version__
+from . import __version__, update_recovery
+from .update_recovery import (MANAGED_TOP_ITEMS, WEB_AUTH_REL_PATH, _sync_file_atomic, file_hash,
+                              is_protected_rel_path, restore_backup, write_json)
 from .integrations.plugins import is_newer_version, parse_version_tuple
 
 logger = logging.getLogger(__name__)
@@ -38,39 +36,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_REPO_URL = "https://github.com/lijial74-sudo/-"
 DEFAULT_BRANCH = "main"
 DEFAULT_RESTART_COMMAND = "sudo -n systemctl restart dafeiyu-lite.service"
-
-MANAGED_TOP_ITEMS: tuple[str, ...] = (
-    "VERSION",
-    "README.md",
-    "DEPLOY.md",
-    "dafeiyu_lite",
-    "extensions",
-    "scripts",
-    "tests",
-    "docs",
-    "deploy",
-)
-
-ALWAYS_PROTECTED_TOP: frozenset[str] = frozenset({
-    "runtime",
-    ".venv",
-    "venv",
-    ".git",
-    ".env",
-    "__pycache__",
-})
-
-ALWAYS_PROTECTED_PREFIXES: tuple[str, ...] = (
-    "runtime/",
-    ".venv/",
-    "venv/",
-    ".git/",
-    "data/stickers/",
-    "data/persona_v2.md",
-    "data/persona.md",
-)
-
-WEB_AUTH_REL_PATH = "dafeiyu_lite/web_auth.py"
 
 BINARY_EXTS: frozenset[str] = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
@@ -97,76 +62,24 @@ def normalize_repo_url(raw_repo: str, *, allow_local: bool = False) -> tuple[str
     """标准化仓库地址，返回 `(git_url, github_slug)`。
 
     - 支持 `owner/repo` 简写（如 `lijial74-sudo/-`）
-    - 支持 `https://github.com/owner/repo[.git]` 及通用 HTTPS Git 仓库
-    - 禁止内网/回环地址（SSRF 防护），单元测试时可通过 `allow_local=True` 放行本地路径/`file://`
+    - 仅允许 GitHub 直接仓库地址，测试显式允许本地仓库。
     """
     raw = str(raw_repo or "").strip() or DEFAULT_REPO_URL
-    if allow_local and (raw.startswith("file://") or Path(raw).exists()):
+    if allow_local and (raw.startswith("file://") or Path(raw).is_dir()):
         return raw, ""
-
-    if _REPO_SLUG_RE.fullmatch(raw):
-        slug = raw[:-4] if raw.endswith(".git") else raw
-        return f"https://github.com/{slug}.git", slug
-
-    parsed = urlparse(raw)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").strip().lower()
-    if scheme != "https" or not host:
-        raise SelfUpdateError("仓库地址格式无效：请填写 `owner/repo` 或 `https://...` Git 仓库地址")
-    if parsed.username or parsed.password:
-        raise SelfUpdateError("请勿在仓库地址中明文拼接账号或 Token，请使用「GitHub Token」密钥栏")
-
-    if not allow_local:
-        if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
-            raise SelfUpdateError("出于安全限制，禁止绑定本地或内网仓库地址")
-        try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                raise SelfUpdateError("出于安全限制，禁止绑定内网或回环 IP 仓库地址")
-        except ValueError:
-            pass
-
-    path = (parsed.path or "").strip("/")
-    if not path:
-        raise SelfUpdateError("仓库地址缺少仓库路径")
-    clean_url = f"https://{host}" + (f":{parsed.port}" if parsed.port else "") + f"/{path}"
-    if not clean_url.endswith(".git"):
-        clean_url += ".git"
-
-    slug = ""
-    if host == "github.com":
-        parts = path[:-4].split("/") if path.endswith(".git") else path.split("/")
-        if len(parts) >= 2 and parts[0] and parts[1]:
-            slug = f"{parts[0]}/{parts[1]}"
-    return clean_url, slug
+    slug = re.sub(r"^https://github\.com/", "", raw, flags=re.IGNORECASE).rstrip("/").removesuffix(".git")
+    if (not _REPO_SLUG_RE.fullmatch(slug) or len(slug) > 160
+            or any(part in (".", "..") for part in slug.split("/"))):
+        raise SelfUpdateError("请填写 GitHub 仓库地址或 owner/repo，不能包含凭据、参数或子目录")
+    return f"https://github.com/{slug}.git", slug
 
 
 def normalize_branch(raw_branch: str) -> str:
     br = str(raw_branch or "").strip() or DEFAULT_BRANCH
-    if not _BRANCH_RE.fullmatch(br) or ".." in br or br.startswith("/") or br.endswith("/") or br.startswith("-"):
+    if (not _BRANCH_RE.fullmatch(br) or ".." in br or br.startswith("-") or br == "HEAD"
+            or any(not part or part.startswith(".") or part.endswith((".", ".lock")) for part in br.split("/"))):
         raise SelfUpdateError(f"非法的分支名称：{br}")
     return br
-
-
-def is_protected_rel_path(rel_path: str, *, allow_web_auth_update: bool = False) -> bool:
-    norm = str(rel_path or "").replace("\\", "/").strip()
-    while norm.startswith("./"):
-        norm = norm[2:]
-    if not norm or norm.startswith("/"):
-        return True
-    parts = norm.split("/")
-    if any(p in ("", ".", "..", "__pycache__") for p in parts):
-        return True
-    if parts[0] in ALWAYS_PROTECTED_TOP or parts[0].startswith(".env"):
-        return True
-    for pref in ALWAYS_PROTECTED_PREFIXES:
-        if norm == pref.rstrip("/") or norm.startswith(pref):
-            return True
-    if not allow_web_auth_update and norm == WEB_AUTH_REL_PATH:
-        return True
-    if norm.endswith((".pyc", ".pyo")):
-        return True
-    return False
 
 
 def _redact_token(text: str, token: str) -> str:
@@ -284,6 +197,8 @@ def _iter_managed_files(root: Path, *, allow_web_auth_update: bool = False) -> d
     found: dict[str, Path] = {}
     for top in MANAGED_TOP_ITEMS:
         target = root / top
+        if target.is_symlink() or any(p.is_symlink() for p in target.parents if p != root and root in p.parents):
+            raise SelfUpdateError(f"受管路径不允许符号链接：{top}")
         if not target.exists():
             continue
         if target.is_file():
@@ -291,6 +206,8 @@ def _iter_managed_files(root: Path, *, allow_web_auth_update: bool = False) -> d
                 found[top] = target
         elif target.is_dir():
             for p in target.rglob("*"):
+                if p.is_symlink():
+                    raise SelfUpdateError(f"受管路径不允许符号链接：{p.relative_to(root)}")
                 if not p.is_file():
                     continue
                 rel = p.relative_to(root).as_posix()
@@ -298,167 +215,6 @@ def _iter_managed_files(root: Path, *, allow_web_auth_update: bool = False) -> d
                     continue
                 found[rel] = p
     return found
-
-
-def _sync_file_atomic(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.parent / f".{dst.name}.upd-{secrets.token_hex(4)}"
-    try:
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-
-def _build_watchdog_script() -> str:
-    """生成脱离主进程 cgroup 运行的轻量重启与崩溃自动回滚看门狗脚本（纯标准库）。"""
-    return '''#!/usr/bin/env python3
-"""dafeiyu-lite 自更新重启与崩溃自动回滚看门狗（由 self_updater 自动生成）。"""
-from __future__ import annotations
-
-import json
-import os
-import shlex
-import subprocess
-import sys
-import tarfile
-import time
-import urllib.request
-from pathlib import Path
-
-
-def _update_state(state_path: Path, updates: dict) -> None:
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
-        data = {}
-    data.update(updates)
-    data["updated_at"] = time.time()
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
-    os.replace(tmp, state_path)
-
-
-def _poll_health(status_url: str, timeout_sec: float) -> tuple[bool, str]:
-    deadline = time.time() + max(10.0, timeout_sec)
-    last_err = "超时未就绪"
-    while time.time() < deadline:
-        try:
-            req = urllib.request.Request(status_url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                if resp.status == 200:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    if isinstance(payload, dict) and payload.get("version"):
-                        return True, str(payload.get("version"))
-        except Exception as err:
-            last_err = f"{type(err).__name__}: {err}"
-        time.sleep(2.0)
-    return False, last_err
-
-
-def _restore_backup(backup_path: Path, app_root: Path) -> None:
-    if not backup_path.is_file():
-        raise FileNotFoundError(f"备份文件不存在: {backup_path}")
-    with tarfile.open(backup_path, "r:gz") as tf:
-        for member in tf.getmembers():
-            rel = member.name.replace("\\\\", "/")
-            while rel.startswith("./"):
-                rel = rel[2:]
-            if not rel or rel.startswith("/") or ".." in rel.split("/"):
-                continue
-            if rel.startswith(("runtime/", ".venv/", "venv/", ".git/", "data/stickers/", ".env")):
-                continue
-            dst = (app_root / rel).resolve()
-            try:
-                dst.relative_to(app_root.resolve())
-            except ValueError:
-                continue
-            if member.isdir():
-                dst.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                src_f = tf.extractfile(member)
-                if src_f is not None:
-                    tmp = dst.parent / f".{dst.name}.rbk"
-                    tmp.write_bytes(src_f.read())
-                    os.replace(tmp, dst)
-
-
-def _run_restart(cmd_str: str) -> tuple[bool, str]:
-    cmd = shlex.split(cmd_str)
-    if not cmd:
-        return False, "重启命令为空"
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if proc.returncode == 0:
-        return True, (proc.stdout or "").strip()
-    return False, ((proc.stderr or proc.stdout or "").strip() or f"exit={proc.returncode}")
-
-
-def main() -> int:
-    if len(sys.argv) < 6:
-        return 2
-    app_root = Path(sys.argv[1]).resolve()
-    state_path = Path(sys.argv[2]).resolve()
-    backup_path = Path(sys.argv[3]).resolve()
-    status_url = sys.argv[4]
-    restart_cmd = sys.argv[5]
-    timeout_sec = float(sys.argv[6]) if len(sys.argv) > 6 else 65.0
-
-    # 预留 1.5 秒让 WebUI/QQ 返回触发成功响应
-    time.sleep(1.5)
-    ok_cmd, msg_cmd = _run_restart(restart_cmd)
-    if not ok_cmd:
-        _update_state(state_path, {
-            "status": "restart_failed",
-            "last_error": f"执行重启命令失败：{msg_cmd[:300]}",
-            "running": False,
-        })
-        return 1
-
-    healthy, info = _poll_health(status_url, timeout_sec)
-    if healthy:
-        _update_state(state_path, {
-            "status": "deployed",
-            "local_version": info,
-            "last_error": "",
-            "last_deployed_at": time.time(),
-            "running": False,
-            "stage": "done",
-            "stage_message": f"新版本 v{info} 已重启并通过健康检查",
-        })
-        return 0
-
-    # 健康检查未通过：自动还原备份并重新拉起旧版本
-    try:
-        _restore_backup(backup_path, app_root)
-        _run_restart(restart_cmd)
-        rb_ok, rb_ver = _poll_health(status_url, 45.0)
-        _update_state(state_path, {
-            "status": "rolled_back",
-            "last_error": f"新版本启动健康检查失败（{info[:180]}），已自动回滚至备份（恢复状态：{'成功 v' + rb_ver if rb_ok else '请人工检查'}）",
-            "running": False,
-            "stage": "rolled_back",
-            "stage_message": "新版本启动异常，已触发自动回滚",
-        })
-    except Exception as rb_err:
-        _update_state(state_path, {
-            "status": "rollback_failed",
-            "last_error": f"新版本启动失败且自动回滚异常：{rb_err}",
-            "running": False,
-            "stage": "failed",
-        })
-    return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
 
 
 @dataclass(slots=True)
@@ -472,15 +228,16 @@ class UpdateSettings:
     run_unit_tests: bool = True
     allow_web_auth_update: bool = False
     max_backups: int = 2
-    github_token: str = ""
+    github_token: str = field(default="", repr=False)
+    enabled: bool = True
 
     @classmethod
-    def from_plugin(cls, cfg: dict[str, Any] | None, secrets_map: dict[str, str] | None = None) -> "UpdateSettings":
+    def from_config(cls, cfg: dict[str, Any] | None, secrets_map: dict[str, str] | None = None) -> "UpdateSettings":
         c = cfg if isinstance(cfg, dict) else {}
         s = secrets_map if isinstance(secrets_map, dict) else {}
         mode = str(c.get("sync_mode") or "auto").strip().lower()
         if mode not in ("auto", "confirm", "manual"):
-            mode = "auto"
+            mode = "manual"
         try:
             interval = max(1, min(168, int(c.get("check_interval_hours") or 6)))
         except (TypeError, ValueError):
@@ -503,7 +260,47 @@ class UpdateSettings:
             allow_web_auth_update=allow_auth,
             max_backups=2,
             github_token=str(s.get("github_token") or "").strip(),
+            enabled=str(c.get("enabled", True)).strip().lower() in ("true", "1", "yes", "on"),
         )
+
+
+    def public_config(self) -> dict[str, Any]:
+        try:
+            url, _ = normalize_repo_url(self.repo_url)
+        except SelfUpdateError:
+            url = ""
+        return {
+            "enabled": self.enabled, "repo_url": url, "branch": self.branch, "sync_mode": self.sync_mode,
+            "check_interval_hours": self.check_interval_hours, "run_unit_tests": self.run_unit_tests,
+            "auto_restart": self.auto_restart, "token_configured": bool(self.github_token),
+        }
+
+    def validated_changes(self, body: dict) -> tuple[dict, str | None]:
+        allowed = {"enabled", "repo_url", "branch", "sync_mode", "check_interval_hours",
+                   "run_unit_tests", "auto_restart", "github_token"}
+        if not isinstance(body, dict) or not body or set(body) - allowed:
+            raise ValueError("请检查仓库同步设置项")
+        for key in ("enabled", "run_unit_tests", "auto_restart"):
+            if key in body and type(body[key]) is not bool:
+                raise ValueError("开关必须是布尔值")
+        for key in ("repo_url", "branch", "sync_mode"):
+            if key in body and (not isinstance(body[key], str) or not body[key].strip()):
+                raise ValueError("请填写仓库、分支和更新模式")
+        if "sync_mode" in body and body["sync_mode"] not in ("auto", "confirm", "manual"):
+            raise ValueError("请选择有效的同步模式")
+        hours = body.get("check_interval_hours", self.check_interval_hours)
+        if type(hours) is not int or not 1 <= hours <= 168:
+            raise ValueError("检查间隔应为 1 到 168 的整数小时")
+        changes = dict(body)
+        token = changes.pop("github_token", None)
+        if "github_token" in body and (not isinstance(token, str) or len(token) > 512 or
+                                      any(ch.isspace() for ch in token)):
+            raise ValueError("请检查 GitHub 凭据")
+        if "repo_url" in changes:
+            changes["repo_url"] = normalize_repo_url(changes["repo_url"])[0]
+        if "branch" in changes:
+            changes["branch"] = normalize_branch(changes["branch"])
+        return changes, token
 
 
 LLMCompleteFn = Callable[[str, str], Awaitable[tuple[str, str]]]
@@ -537,6 +334,8 @@ class SelfUpdater:
         self.unit_test_args = list(unit_test_args) if unit_test_args is not None else None
         self._lock = asyncio.Lock()
         self._bg_task: asyncio.Task | None = None
+        self.boot_id = secrets.token_hex(12)
+        self._started_at = time.time()
         self._state: dict[str, Any] = self._load_state()
 
     def _default_state(self) -> dict[str, Any]:
@@ -606,6 +405,8 @@ class SelfUpdater:
         items: list[dict[str, Any]] = []
         for p in sorted(self.backups_dir.glob("backup-*.tar.gz"), key=lambda x: x.stat().st_mtime, reverse=True):
             try:
+                if p.is_symlink() or not p.is_file():
+                    continue
                 st = p.stat()
                 items.append({
                     "name": p.name,
@@ -615,6 +416,28 @@ class SelfUpdater:
             except OSError:
                 continue
         return items
+
+    def reset_source(self) -> None:
+        """仓库或分支切换后立即清掉旧提交和确认状态，保留历史及备份。"""
+        self._state.update(last_remote_sha="", last_applied_sha="", last_checked_at=0, behind_count=0,
+                           ready_to_deploy=False, skipped_sha="", remote_version="", pending_commits=[],
+                           last_error="", last_verify_report={}, last_run_summary="", needs_reclone=True)
+        self._set_stage("idle", "更新来源已变更，请重新检查", status="idle")
+
+    def _auto_deploy_blocker(self, settings: UpdateSettings) -> str:
+        if not settings.run_unit_tests:
+            return "自动部署需要开启单元测试，当前仅检查更新。"
+        if not settings.auto_restart:
+            return "自动重启已关闭，检查后请手动确认部署。"
+        if not shutil.which("node"):
+            return "缺少 Node.js，无法校验页面脚本，当前仅检查更新。"
+        if not self._restart_supported(settings.restart_command):
+            return "未检测到可独立运行的重启与回滚服务，当前仅检查更新。"
+        return ""
+
+    def _busy(self) -> bool:
+        return self._lock.locked() or (self._bg_task is not None and not self._bg_task.done()
+                                      and self._bg_task != asyncio.current_task())
 
     def get_snapshot(self, settings: UpdateSettings | None = None) -> dict[str, Any]:
         # 重新读取一次磁盘状态以捕获看门狗异步写入的重启/回滚结果
@@ -627,6 +450,15 @@ class SelfUpdater:
                 pass
         snap = dict(self._state)
         snap["running"] = bool(self._lock.locked() or (self._bg_task is not None and not self._bg_task.done()))
+        if snap["status"] == "restarting" and not snap["running"]:
+            if time.time() - snap["updated_at"] < 280:
+                snap["running"] = True
+            else:
+                snap.update(status="restart_failed", stage="failed", stage_message="未收到重启结果，请检查服务日志")
+        if snap["status"] == "deployed_need_restart" and snap["last_deployed_at"] <= self._started_at and snap["local_version"] == __version__:
+            snap.update(status="deployed", stage="deployed", stage_message="已加载更新后的代码")
+        snap["restart_pending"] = (snap.get("last_deployed_at", 0) > self._started_at
+                                   or snap["status"] in ("restart_failed", "rollback_failed"))
         snap["local_version"] = _read_version_file(self.app_root)
         snap["git_available"] = bool(shutil.which("git"))
         snap["node_available"] = bool(shutil.which("node"))
@@ -637,12 +469,14 @@ class SelfUpdater:
                 snap["configured_repo_url"] = git_url
                 snap["configured_repo_slug"] = slug
             except SelfUpdateError:
-                snap["configured_repo_url"] = settings.repo_url
+                snap["configured_repo_url"] = ""
                 snap["configured_repo_slug"] = ""
             snap["configured_branch"] = settings.branch
             snap["sync_mode"] = settings.sync_mode
             snap["check_interval_hours"] = settings.check_interval_hours
             snap["auto_restart"] = settings.auto_restart
+            snap["auto_deploy_blocker"] = self._auto_deploy_blocker(settings)
+            snap["restart_supported"] = self._restart_supported(settings.restart_command)
         return snap
 
     async def _run_cmd(
@@ -654,8 +488,11 @@ class SelfUpdater:
         env_extra: dict[str, str] | None = None,
         token: str = "",
     ) -> tuple[int, str, str]:
-        env = dict(os.environ)
-        env["GIT_TERMINAL_PROMPT"] = "0"
+        # 不向暂存仓库中的测试、钩子或其他子进程传递机器人密钥和个人 Git 配置。
+        env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "SSL_CERT_FILE",
+                "SSL_CERT_DIR") if k in os.environ}
+        env.update(HOME=str(self.updater_dir), GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL=os.devnull)
         if env_extra:
             env.update(env_extra)
         proc = await asyncio.create_subprocess_exec(
@@ -667,12 +504,14 @@ class SelfUpdater:
         )
         try:
             out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as err:
             try:
                 proc.kill()
             except ProcessLookupError:
                 pass
             await proc.wait()
+            if isinstance(err, asyncio.CancelledError):
+                raise
             raise SelfUpdateError(f"命令执行超时（>{int(timeout_sec)}s）：{args[0]}")
         out = _redact_token(out_b.decode("utf-8", errors="replace"), token)
         err = _redact_token(err_b.decode("utf-8", errors="replace"), token)
@@ -690,18 +529,19 @@ class SelfUpdater:
         git_bin = shutil.which("git")
         if not git_bin:
             raise SelfUpdateError("服务器未安装 git 命令，无法执行仓库同步")
-        cmd = [git_bin]
+        cmd = [git_bin, "-c", f"core.hooksPath={os.devnull}", "-c", "http.followRedirects=false", *git_args]
+        extra = {"GIT_ALLOW_PROTOCOL": "https:file" if self.allow_local_repos else "https"}
         if token:
-            basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
-            cmd.extend(["-c", f"http.extraheader=AUTHORIZATION: basic {basic}"])
-        cmd.extend(git_args)
-        rc, out, err = await self._run_cmd(cmd, cwd=cwd, timeout_sec=timeout_sec, token=token)
+            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+            extra = {**extra, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                     "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
+        rc, out, err = await self._run_cmd(cmd, cwd=cwd, timeout_sec=timeout_sec, token=token, env_extra=extra)
         if check and rc != 0:
             detail = (err.strip() or out.strip() or f"exit={rc}")[:400]
             raise SelfUpdateError(f"git {' '.join(git_args[:2])} 失败：{detail}")
         return rc, out, err
 
-    async def _sync_live_into_staging_branch(self, *, allow_web_auth_update: bool) -> bool:
+    def _copy_live_files(self, allow_web_auth_update: bool) -> None:
         """将当前生产目录受管文件快照进 staging 的 local-live 分支，返回是否产生了新的本地差异提交。"""
         live_files = _iter_managed_files(self.app_root, allow_web_auth_update=allow_web_auth_update)
         staging_files = _iter_managed_files(self.repo_dir, allow_web_auth_update=allow_web_auth_update)
@@ -709,23 +549,22 @@ class SelfUpdater:
         # 删除 live 中不存在但 staging 中存在的受管文件（仅针对本机确实删除过的文件）
         for rel, st_path in staging_files.items():
             if rel not in live_files:
-                try:
-                    st_path.unlink()
-                except OSError:
-                    pass
+                st_path.unlink()
 
         # 写入/覆盖所有 live 受管文件
         for rel, live_path in live_files.items():
             dst = self.repo_dir / rel
             if dst.is_file():
                 try:
-                    if dst.read_bytes() == live_path.read_bytes():
+                    if filecmp.cmp(dst, live_path, shallow=False):
                         continue
                 except OSError:
                     pass
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(live_path, dst)
 
+    async def _sync_live_into_staging_branch(self, *, allow_web_auth_update: bool) -> bool:
+        await asyncio.to_thread(self._copy_live_files, allow_web_auth_update)
         _rc, status_out, _err = await self._run_git(["status", "--porcelain"], cwd=self.repo_dir)
         if not status_out.strip():
             return False
@@ -738,28 +577,26 @@ class SelfUpdater:
 
     async def _find_best_ancestor_commit(self, branch: str, local_ver: str) -> str:
         """在上游提交历史中寻找最匹配当前线上 VERSION 的共同祖先提交，避免无谓冲突。"""
-        _rc, rev_out, _err = await self._run_git(
-            ["rev-list", "-n", "60", f"origin/{branch}"],
-            cwd=self.repo_dir,
+        # 同一版本可能有多次补丁提交，不能把最近一条同版本提交当作已部署的基线。
+        # 有真实工作树时优先使用它的提交，否则先找到引入该版 VERSION 的提交。
+        if (self.app_root / ".git").exists():
+            rc, head, _ = await self._run_git(["rev-parse", "HEAD"], cwd=self.app_root, check=False)
+            if not rc:
+                sha = head.strip()
+                rc, _, _ = await self._run_git(["merge-base", "--is-ancestor", sha, f"origin/{branch}"],
+                                               cwd=self.repo_dir, check=False)
+                if not rc:
+                    _, version, _ = await self._run_git(["show", f"{sha}:VERSION"], cwd=self.repo_dir, check=False)
+                    if version.strip() == local_ver:
+                        return sha
+        _, revs, _ = await self._run_git(
+            ["rev-list", "--first-parent", "-n", "60", f"origin/{branch}", "--", "VERSION"], cwd=self.repo_dir,
         )
-        commits = [line.strip() for line in rev_out.splitlines() if line.strip()]
-        if not commits:
-            raise SelfUpdateError(f"上游分支 origin/{branch} 没有任何提交")
-
-        matched: list[str] = []
-        for sha in commits:
-            rc_v, v_out, _ = await self._run_git(["show", f"{sha}:VERSION"], cwd=self.repo_dir, check=False)
-            if rc_v == 0 and v_out.strip() == local_ver:
-                matched.append(sha)
-                if len(matched) >= 3:
-                    break
-        if matched:
-            return matched[0]
-        # 未找到精确同版本提交时，回退取最新 commit 作为基线（若版本低于上游则取最旧可用提交以保留新功能差量）
-        rc_head_v, head_v, _ = await self._run_git(["show", f"{commits[0]}:VERSION"], cwd=self.repo_dir, check=False)
-        if rc_head_v == 0 and head_v.strip() and is_newer_version(head_v.strip(), local_ver):
-            return commits[-1]
-        return commits[0]
+        for sha in revs.splitlines():
+            rc, version, _ = await self._run_git(["show", f"{sha}:VERSION"], cwd=self.repo_dir, check=False)
+            if not rc and version.strip() == local_ver:
+                return sha
+        raise SelfUpdateError("未找到与本地版本匹配的上游基线，请核对仓库、分支与版本，未修改运行目录")
 
     async def _ensure_staging_repo(self, settings: UpdateSettings) -> tuple[str, str, str]:
         """初始化或刷新隔离暂存 Git 仓库，返回 `(git_url, slug, branch)`。"""
@@ -767,19 +604,24 @@ class SelfUpdater:
         branch = normalize_branch(settings.branch)
         self.updater_dir.mkdir(parents=True, exist_ok=True)
 
-        need_reclone = not (self.repo_dir / ".git").is_dir()
+        need_reclone = (not (self.repo_dir / ".git").is_dir() or self._state.get("needs_reclone")
+                        or self._state.get("branch") != branch)
         if not need_reclone:
             rc_r, cur_url, _ = await self._run_git(
                 ["remote", "get-url", "origin"], cwd=self.repo_dir, check=False
             )
-            if rc_r != 0 or cur_url.strip() != git_url:
+            local_ref, _, _ = await self._run_git(
+                ["show-ref", "--verify", "--quiet", "refs/heads/local-live"], cwd=self.repo_dir, check=False)
+            if local_ref or rc_r != 0 or cur_url.strip() != git_url:
                 need_reclone = True
 
         if need_reclone:
+            if self.repo_dir.is_symlink():
+                raise SelfUpdateError("暂存目录不能为符号链接")
             if self.repo_dir.exists():
-                shutil.rmtree(self.repo_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, self.repo_dir)
             await self._run_git(
-                ["clone", "--no-tags", "--depth", "60", "--branch", branch, git_url, str(self.repo_dir)],
+                ["clone", "--no-tags", "--depth", "180", "--branch", branch, git_url, str(self.repo_dir)],
                 token=settings.github_token,
                 timeout_sec=120.0,
             )
@@ -796,18 +638,14 @@ class SelfUpdater:
             local_ver = _read_version_file(self.app_root)
             base_sha = await self._find_best_ancestor_commit(branch, local_ver)
             await self._run_git(["checkout", "-B", "local-live", base_sha], cwd=self.repo_dir)
-            had_local_edits = await self._sync_live_into_staging_branch(
-                allow_web_auth_update=settings.allow_web_auth_update
-            )
-            if not had_local_edits:
-                self._state["last_applied_sha"] = base_sha
+            self._state["last_applied_sha"] = base_sha
         else:
             # 清理可能残留的半合并状态
             await self._run_git(["merge", "--abort"], cwd=self.repo_dir, check=False)
-            await self._run_git(["checkout", "-B", "local-live", "local-live"], cwd=self.repo_dir, check=False)
-            await self._run_git(["reset", "--hard", "HEAD"], cwd=self.repo_dir, check=False)
+            await self._run_git(["checkout", "-f", "local-live"], cwd=self.repo_dir)
+            await self._run_git(["reset", "--hard", "HEAD"], cwd=self.repo_dir)
             await self._run_git(
-                ["fetch", "--no-tags", "--depth", "60", "origin", branch],
+                ["fetch", "--no-tags", "origin", f"refs/heads/{branch}"],
                 cwd=self.repo_dir,
                 token=settings.github_token,
                 timeout_sec=90.0,
@@ -815,6 +653,7 @@ class SelfUpdater:
             # 确保 origin/<branch> 指向 FETCH_HEAD
             await self._run_git(["update-ref", f"refs/remotes/origin/{branch}", "FETCH_HEAD"], cwd=self.repo_dir)
 
+        self._state["needs_reclone"] = False
         self._state["repo_url"] = git_url
         self._state["repo_slug"] = slug
         self._state["branch"] = branch
@@ -848,6 +687,8 @@ class SelfUpdater:
 
     async def check_updates(self, settings: UpdateSettings) -> dict[str, Any]:
         """检查绑定 GitHub 仓库是否有新提交（零 Token 消耗，不修改生产目录）。"""
+        if self._busy() or self.get_snapshot(settings)["running"]:
+            return {"ok": False, "error": "已有同步任务正在执行"}
         async with self._lock:
             self._set_stage("checking", "正在拉取 GitHub 远端提交列表…", status="checking")
             try:
@@ -867,13 +708,19 @@ class SelfUpdater:
                 behind_count = int((cnt_out or "0").strip() or "0")
 
                 self._state["last_checked_at"] = time.time()
+                if remote_sha != self._state.get("last_remote_sha"):
+                    self._state.update(ready_to_deploy=False, last_verify_report={}, last_run_summary="",
+                                       last_ai_resolved_files=[], last_ai_model="")
                 self._state["last_remote_sha"] = remote_sha
                 self._state["remote_version"] = remote_ver
                 self._state["local_version"] = _read_version_file(self.app_root)
                 self._state["behind_count"] = behind_count
                 self._state["pending_commits"] = pending
                 self._state["last_error"] = ""
-                if behind_count > 0:
+                if behind_count and self._state.get("ready_to_deploy"):
+                    self._state.update(status="ready_to_deploy", stage="ready_to_deploy",
+                                       stage_message="已验证此提交，等待确认部署")
+                elif behind_count > 0:
                     self._state["status"] = "update_available"
                     self._state["stage"] = "update_available"
                     ver_part = f"（v{remote_ver}）" if remote_ver else ""
@@ -900,8 +747,8 @@ class SelfUpdater:
                 err_msg = _redact_token(str(err), settings.github_token)
                 self._state["last_checked_at"] = time.time()
                 self._state["last_error"] = err_msg
-                self._state["status"] = "error"
-                self._state["stage"] = "error"
+                self._state.update(status="error", stage="error", ready_to_deploy=False,
+                                   last_remote_sha="", behind_count=0, pending_commits=[])
                 self._state["stage_message"] = f"检查更新失败：{err_msg[:180]}"
                 self._save_state()
                 return {"ok": False, "error": err_msg, "has_update": False}
@@ -1070,6 +917,16 @@ class SelfUpdater:
         checks: list[dict[str, Any]] = []
         error_lines: list[str] = []
 
+        # 删除校验目标不能成为通过校验的方式。
+        required = ("VERSION", "dafeiyu_lite/__init__.py", "dafeiyu_lite/bot.py",
+                    "dafeiyu_lite/web_assets/index.html", "dafeiyu_lite/web_assets/styles.css",
+                    "dafeiyu_lite/web_assets/app.js", "dafeiyu_lite/web_assets/changelog.json",
+                    "data/persona_v2.example.md", "data/group_reply_schema.json", "data/stickers_manifest.json")
+        missing = [rel for rel in required if (self.app_root / rel).is_file() and not (self.repo_dir / rel).is_file()]
+        if missing:
+            error_lines.append("缺少必要文件 " + "、".join(missing))
+        if run_unit_tests and (self.app_root / "tests").is_dir() and not any((self.repo_dir / "tests").glob("test_*.py")):
+            error_lines.append("待部署版本缺少测试")
         # 1. Python 字节码全量编译校验
         compile_targets = [
             str(self.repo_dir / p)
@@ -1107,12 +964,14 @@ class SelfUpdater:
                 cl_path = web_dir / "changelog.json"
                 if cl_path.is_file():
                     cl_new = json.loads(cl_path.read_text(encoding="utf-8"))
-                    new_cnt = len(cl_new.get("releases") or [])
+                    new_versions = {entry["version"] for entry in cl_new["releases"]}
+                    if cl_new.get("current_version") != _read_version_file(self.repo_dir):
+                        raise ValueError("更新记录与 VERSION 不一致")
                     live_cl = self.app_root / "dafeiyu_lite" / "web_assets" / "changelog.json"
                     if live_cl.is_file():
-                        old_cnt = len((json.loads(live_cl.read_text(encoding="utf-8"))).get("releases") or [])
-                        if new_cnt < old_cnt:
-                            raise ValueError(f"changelog.json 历史记录丢失（{old_cnt} -> {new_cnt}）")
+                        previous = json.loads(live_cl.read_text(encoding="utf-8"))
+                        if any(entry["version"] not in new_versions for entry in previous["releases"]):
+                            raise ValueError("changelog.json 缺少历史版本")
                 checks.append({"name": "frontend_static", "ok": True, "detail": f"DOM/CSP 静态校验通过（{len(all_ids)} IDs）"})
             except Exception as err:
                 checks.append({"name": "frontend_static", "ok": False, "detail": str(err)})
@@ -1121,11 +980,7 @@ class SelfUpdater:
         # 3. Node JS 语法校验（若系统已安装 node）
         node_bin = shutil.which("node")
         if node_bin and web_dir.is_dir():
-            js_files = [
-                web_dir / fn
-                for fn in ("app.js", "navigation.js", "pet.js", "notebook.js", "reminders.js")
-                if (web_dir / fn).is_file()
-            ]
+            js_files = sorted(web_dir.glob("*.js"))
             js_ok = True
             js_errs: list[str] = []
             for jf in js_files:
@@ -1139,7 +994,7 @@ class SelfUpdater:
                 error_lines.append(f"[node_check] {detail}")
 
         # 4. 自动化单元测试门禁
-        if run_unit_tests and (self.repo_dir / "tests").is_dir():
+        if not error_lines and run_unit_tests and (self.repo_dir / "tests").is_dir():
             if self.unit_test_args is not None:
                 cmd = [sys.executable, *self.unit_test_args]
             else:
@@ -1147,7 +1002,7 @@ class SelfUpdater:
             rc, out, err = await self._run_cmd(
                 cmd,
                 cwd=self.repo_dir,
-                timeout_sec=120.0,
+                timeout_sec=360.0,
                 env_extra={"PYTHONPATH": str(self.repo_dir), "PYTHONDONTWRITEBYTECODE": "1"},
             )
             ok = rc == 0
@@ -1223,13 +1078,14 @@ class SelfUpdater:
         self.backups_dir.mkdir(parents=True, exist_ok=True)
         ver = re.sub(r"[^0-9A-Za-z._-]", "", _read_version_file(self.app_root)) or "unknown"
         ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-        backup_path = self.backups_dir / f"backup-{ts}-v{ver}.tar.gz"
+        backup_path = self.backups_dir / f"backup-{ts}-v{ver}-{secrets.token_hex(4)}.tar.gz"
         live_files = _iter_managed_files(self.app_root, allow_web_auth_update=allow_web_auth_update)
         tmp = backup_path.with_suffix(".tmp")
         try:
             with tarfile.open(tmp, "w:gz") as tf:
                 for rel, abs_p in sorted(live_files.items()):
                     tf.add(abs_p, arcname=rel)
+            tmp.chmod(0o600)
             os.replace(tmp, backup_path)
         finally:
             if tmp.exists():
@@ -1244,106 +1100,59 @@ class SelfUpdater:
                 pass
         return backup_path
 
-    def _sync_staging_to_live(self, *, allow_web_auth_update: bool = False) -> dict[str, int]:
-        staging_files = _iter_managed_files(self.repo_dir, allow_web_auth_update=allow_web_auth_update)
-        old_managed: set[str] = set()
-        if self.manifest_path.is_file():
-            try:
-                raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    old_managed = {str(x) for x in raw}
-            except (OSError, json.JSONDecodeError):
-                pass
-
-        written = 0
+    def _sync_staging_to_live(self, *, backup: Path, removed_paths: list[str]) -> dict[str, int]:
+        """只替换变化的受管文件。失败时按部署前快照恢复，并清理本轮新增文件。"""
+        staging = _iter_managed_files(self.repo_dir)
+        live = _iter_managed_files(self.app_root)
+        fingerprints = {rel: file_hash(src) for rel, src in staging.items()}
+        written = {}
         removed = 0
-        for rel, src_path in staging_files.items():
-            if is_protected_rel_path(rel, allow_web_auth_update=allow_web_auth_update):
-                continue
-            dst = self.app_root / rel
-            if dst.is_file():
-                try:
-                    if dst.read_bytes() == src_path.read_bytes():
-                        continue
-                except OSError:
-                    pass
-            _sync_file_atomic(src_path, dst)
-            written += 1
-
-        # 仅清理先前在受管清单里、但上游合并后已移除的文件（绝不碰非受管用户文件）
-        for old_rel in old_managed:
-            if old_rel not in staging_files and not is_protected_rel_path(
-                old_rel, allow_web_auth_update=allow_web_auth_update
-            ):
-                target = self.app_root / old_rel
-                if target.is_file():
-                    try:
-                        target.unlink()
-                        removed += 1
-                    except OSError:
-                        pass
-
-        self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        self.manifest_path.write_text(
-            json.dumps(sorted(staging_files.keys()), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        return {"written": written, "removed": removed}
-
-    def _spawn_restart_watchdog(self, *, backup_path: Path, restart_command: str) -> tuple[bool, str]:
-        self.watchdog_path.parent.mkdir(parents=True, exist_ok=True)
-        self.watchdog_path.write_text(_build_watchdog_script(), encoding="utf-8")
         try:
-            os.chmod(self.watchdog_path, 0o755)
-        except OSError:
-            pass
+            for rel, src in staging.items():
+                if rel in live and filecmp.cmp(live[rel], src, shallow=False):
+                    continue
+                _sync_file_atomic(src, self.app_root / rel)
+                written[rel] = fingerprints[rel]
+            # 首次更新也按合并结果清理已下线文件，无关的本地路径保持不变。
+            for rel in removed_paths:
+                if rel in live and rel not in staging:
+                    live[rel].unlink()
+                    removed += 1
+            write_json(self.manifest_path, fingerprints)
+        except Exception:
+            restore_backup(self.app_root, backup, self.manifest_path, written=written)
+            raise
+        return {"written": len(written), "removed": removed}
 
-        status_url = f"http://{self.webui_host}:{self.webui_port}/api/status"
-        wd_args = [
-            sys.executable,
-            str(self.watchdog_path),
-            str(self.app_root),
-            str(self.state_path),
-            str(backup_path),
-            status_url,
-            restart_command,
-            "65",
-        ]
-        log_path = self.updater_dir / "watchdog.log"
+    def _restart_supported(self, restart_command: str) -> bool:
+        # 只允许安装器提供的固定 systemd 操作，不执行旧插件曾保存的任意重启命令。
+        return (restart_command == DEFAULT_RESTART_COMMAND and os.environ.get("DAFEIYU_MANAGED_UPDATES") == "1"
+                and self.updater_dir == self.app_root / "runtime" / "updater"
+                and self.webui_host in ("127.0.0.1", "localhost", "0.0.0.0")
+                and Path("/etc/systemd/system/dafeiyu-lite-update.path").is_file()
+                and Path("/etc/systemd/system/dafeiyu-lite-update.service").is_file()
+                and bool(shutil.which("systemctl")))
 
-        # Linux systemd 环境优先通过独立 transient unit 拉起看门狗，防止被主服务重启连带 SIGKILL
-        if sys.platform.startswith("linux") and shutil.which("systemd-run") and shutil.which("sudo"):
-            unit_name = f"dafeiyu-updater-watchdog-{secrets.token_hex(4)}"
-            sd_cmd = [
-                "sudo",
-                "-n",
-                "systemd-run",
-                f"--unit={unit_name}",
-                "--description=Dafeiyu Self-Updater Health Watchdog",
-                "--collect",
-                *wd_args,
-            ]
-            try:
-                proc = subprocess.run(sd_cmd, capture_output=True, text=True, timeout=15)
-                if proc.returncode == 0:
-                    return True, f"systemd transient unit ({unit_name})"
-                logger.warning("systemd-run 拉起看门狗未成功，回退独立子进程: %s", (proc.stderr or "").strip()[:200])
-            except Exception as err:
-                logger.warning("systemd-run 调用异常，回退独立子进程: %s", err)
+    async def _restart_ready(self, settings: UpdateSettings) -> bool:
+        if not settings.auto_restart or not self._restart_supported(settings.restart_command):
+            return False
+        rc, _, _ = await self._run_cmd(["systemctl", "is-active", "--quiet", "dafeiyu-lite-update.path"],
+                                       timeout_sec=8)
+        return rc == 0
 
+    def _spawn_restart_watchdog(self, *, backup_path: Path, restart_command: str,
+                                recovering: bool = False) -> tuple[bool, str]:
+        if not self._restart_supported(restart_command):
+            return False, "当前部署未启用独立的恢复服务，请手动重启"
         try:
-            with log_path.open("ab") as log_f:
-                subprocess.Popen(
-                    wd_args,
-                    cwd=str(self.updater_dir),
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_f,
-                    stderr=log_f,
-                    start_new_session=True,
-                )
-            return True, "detached-subprocess"
-        except Exception as err:
+            write_json(self.updater_dir / "restart.request", {
+                "backup": backup_path.name, "expected": _read_version_file(self.app_root),
+                "port": self.webui_port, "boot": self.boot_id, "recovering": recovering,
+            })
+            return True, "systemd-path"
+        except OSError as err:
             return False, str(err)
+
 
     async def run_update(
         self,
@@ -1351,18 +1160,21 @@ class SelfUpdater:
         *,
         apply_deploy: bool = True,
         trigger: str = "manual",
+        expected_sha: str = "",
     ) -> dict[str, Any]:
         """执行完整更新流水线：检查 -> 三路合并 -> 模型解冲突 -> 门禁校验与自修 -> 备份部署与看门狗重启。"""
         if self._lock.locked():
             return {"ok": False, "error": "已有更新任务正在执行，请稍候查看进度"}
 
+        scheduled = trigger == "auto_schedule"
+        can_ask_model = not scheduled and self.llm_complete is not None and trigger != "webui"
         t0 = time.perf_counter()
         async with self._lock:
-            self._state["running"] = True
-            self._state["last_error"] = ""
+            self._state.update(running=True, last_error="", ready_to_deploy=False, last_verify_report={})
             self._set_stage("checking", "正在连接 GitHub 仓库拉取最新代码…", status="running")
 
             pre_merge_sha = ""
+            deployed = False
             try:
                 git_url, slug, branch = await self._ensure_staging_repo(settings)
                 await self._sync_live_into_staging_branch(
@@ -1374,6 +1186,16 @@ class SelfUpdater:
                 remote_sha = remote_sha.strip()
                 rc_rv, rv_out, _ = await self._run_git(["show", f"origin/{branch}:VERSION"], cwd=self.repo_dir, check=False)
                 remote_ver = rv_out.strip() if rc_rv == 0 else ""
+
+                if expected_sha and remote_sha != expected_sha:
+                    self._state.update(last_remote_sha="", pending_commits=[], behind_count=0)
+                    raise SelfUpdateError("远端提交已变化，请重新检查并确认后再同步")
+                local_ver = _read_version_file(self.app_root)
+                if not _VERSION_RE.fullmatch(remote_ver) or is_newer_version(local_ver, remote_ver):
+                    raise SelfUpdateError("远端版本缺失、无效或低于当前版本，已阻止自动降级")
+                if scheduled and apply_deploy and self._auto_deploy_blocker(settings):
+                    raise SelfUpdateError(self._auto_deploy_blocker(settings))
+                _iter_managed_files(self.repo_dir)
 
                 pending = await self._list_pending_commits(branch, limit=15)
                 _, cnt_out, _ = await self._run_git(
@@ -1399,6 +1221,11 @@ class SelfUpdater:
                         "local_version": _read_version_file(self.app_root),
                     }
 
+                if scheduled and apply_deploy:
+                    rc, _, _ = await self._run_git(["diff", "--quiet", "HEAD", remote_sha, "--", "requirements.txt"],
+                                                   cwd=self.repo_dir, check=False)
+                    if rc:
+                        raise SelfUpdateError("依赖清单有变化，请确认依赖安装后再手动部署")
                 # 阶段 2：在隔离分支 merge-candidate 执行三路合并 + 模型冲突融合（保持 local-live 纯净）
                 await self._run_git(["checkout", "-B", "merge-candidate", "local-live"], cwd=self.repo_dir)
                 self._set_stage("merging", f"正在合并上游 {behind_count} 条提交到隔离暂存区…")
@@ -1412,6 +1239,10 @@ class SelfUpdater:
                 if rc_m == 0:
                     merge_mode = "clean_merge"
                 else:
+                    if not (self.repo_dir / ".git" / "MERGE_HEAD").is_file():
+                        raise SelfUpdateError("Git 合并失败，未修改运行目录：" + (err_m or out_m).strip()[:180])
+                    if not can_ask_model:
+                        raise SelfUpdateError("本地修改与上游冲突，请人工审查后重新同步，未修改运行目录")
                     merge_mode = "ai_conflict_merge"
                     ai_resolved, used_model = await self._resolve_conflicts(
                         commits=pending,
@@ -1426,11 +1257,15 @@ class SelfUpdater:
                         cwd=self.repo_dir,
                     )
 
+                await self._run_git(["merge-base", "--is-ancestor", remote_sha, "HEAD"], cwd=self.repo_dir)
+                _iter_managed_files(self.repo_dir)
+                if _read_version_file(self.repo_dir) != remote_ver:
+                    raise SelfUpdateError("合并后版本与目标提交不一致")
                 # 阶段 3：上线前四重校验门禁（不通过时自动触发模型精准自修最多 2 轮）
                 self._set_stage("verifying", "正在运行语法、前端 DOM/CSP 与自动化单元测试门禁…")
                 verify = await self._verify_staging(run_unit_tests=settings.run_unit_tests)
                 repair_rounds = 0
-                while not verify["ok"] and repair_rounds < MAX_REPAIR_ROUNDS and self.llm_complete is not None:
+                while not verify["ok"] and repair_rounds < MAX_REPAIR_ROUNDS and can_ask_model:
                     repair_rounds += 1
                     candidates = self._guess_broken_files(verify["error_summary"], ai_resolved)
                     if not candidates:
@@ -1478,7 +1313,11 @@ class SelfUpdater:
                     raise SelfUpdateError(f"上线前门禁校验未通过，已拦截本次部署：\n{verify['error_summary'][:1000]}")
 
                 # 生成人性化变更摘要
-                summary_text, sum_model = await self._summarize_changes_with_llm(pending, ai_resolved)
+                if can_ask_model:
+                    summary_text, sum_model = await self._summarize_changes_with_llm(pending, ai_resolved)
+                else:
+                    summary_text = " · ".join(c["subject"] for c in pending[:3])[:240]
+                    sum_model = ""
                 if not used_model and sum_model:
                     used_model = sum_model
                 new_ver = _read_version_file(self.repo_dir)
@@ -1529,13 +1368,21 @@ class SelfUpdater:
                 # 阶段 4：备份 + 原子同步到生产目录 + 推进 local-live + 看门狗重启
                 from_ver = _read_version_file(self.app_root)
                 self._set_stage("deploying", f"校验全部通过，正在备份 v{from_ver} 并热替换新版本 v{new_ver}…")
-                backup_path = self._create_live_backup(
-                    max_backups=settings.max_backups,
-                    allow_web_auth_update=settings.allow_web_auth_update,
+                ready = await self._restart_ready(settings)
+                if scheduled and not ready:
+                    raise SelfUpdateError("独立恢复服务未就绪，已保留当前版本，可在控制台手动确认")
+                if ready:
+                    _sync_file_atomic(Path(update_recovery.__file__), self.watchdog_path)
+                _, deleted, _ = await self._run_git(
+                    ["diff", "--no-renames", "--diff-filter=D", "--name-only", "-z", pre_merge_sha, "HEAD"],
+                    cwd=self.repo_dir,
                 )
-                sync_stats = self._sync_staging_to_live(allow_web_auth_update=settings.allow_web_auth_update)
-                await self._run_git(["checkout", "-B", "local-live", "merge-candidate"], cwd=self.repo_dir, check=False)
-
+                backup_path = await asyncio.to_thread(self._create_live_backup, max_backups=settings.max_backups)
+                sync_stats = await asyncio.to_thread(
+                    self._sync_staging_to_live, backup=backup_path, removed_paths=deleted.split("\0"),
+                )
+                deployed = True
+                await self._run_git(["checkout", "-B", "local-live", "merge-candidate"], cwd=self.repo_dir)
                 self._state["last_applied_sha"] = remote_sha
                 self._state["local_version"] = new_ver
                 self._state["behind_count"] = 0
@@ -1545,7 +1392,7 @@ class SelfUpdater:
 
                 restarting = False
                 wd_mode = ""
-                if settings.auto_restart and settings.restart_command:
+                if ready:
                     self._set_stage("restarting", f"已同步 {sync_stats['written']} 个文件，正在通过看门狗重启并做健康自检…", status="restarting")
                     ok_wd, wd_info = self._spawn_restart_watchdog(
                         backup_path=backup_path,
@@ -1557,7 +1404,7 @@ class SelfUpdater:
                         self._state["last_error"] = f"代码已同步，但拉起重启看门狗失败：{wd_info}"
                         self._state["status"] = "deployed_need_restart"
                 else:
-                    self._set_stage("deployed", f"已同步 v{new_ver}（共更新 {sync_stats['written']} 个文件，未开启自动重启）", status="deployed")
+                    self._set_stage("deployed_need_restart", f"已同步 v{new_ver}，请手动重启服务以生效", status="deployed_need_restart")
 
                 self._append_history({
                     "ts": time.time(),
@@ -1597,8 +1444,14 @@ class SelfUpdater:
                 }
             except Exception as err:
                 err_msg = _redact_token(str(err), settings.github_token)
+                if deployed:
+                    try:
+                        await asyncio.to_thread(restore_backup, self.app_root, backup_path, self.manifest_path)
+                        self._state.update(needs_reclone=True, skipped_sha=remote_sha, last_applied_sha="")
+                    except Exception as recovery_err:
+                        err_msg += f"；恢复失败，请人工检查：{recovery_err}"
                 # 还原 staging 到 local-live 合并前状态，保持干净
-                if (self.repo_dir / ".git").is_dir():
+                if (self.repo_dir / ".git").is_dir() and shutil.which("git"):
                     await self._run_git(["merge", "--abort"], cwd=self.repo_dir, check=False)
                     await self._run_git(["checkout", "local-live"], cwd=self.repo_dir, check=False)
                     if pre_merge_sha:
@@ -1617,19 +1470,28 @@ class SelfUpdater:
                 self._save_state()
                 return {"ok": False, "error": err_msg}
 
+    async def close(self) -> None:
+        task = self._bg_task
+        if task and not task.done():
+            # 不在文件替换和快照恢复中间取消写入。
+            if self._state.get("stage") != "deploying":
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def start_background_update(
         self,
         settings: UpdateSettings,
         *,
         apply_deploy: bool = True,
         trigger: str = "webui",
+        expected_sha: str = "",
     ) -> dict[str, Any]:
         """异步拉起更新任务（供 WebUI 按钮即时返回，前端轮询状态展示实时阶段）。"""
-        if self._lock.locked() or (self._bg_task is not None and not self._bg_task.done()):
+        if self.get_snapshot(settings)["running"]:
             return {"ok": False, "already_running": True, "error": "已有更新任务正在执行，请稍候"}
         loop = asyncio.get_running_loop()
         self._bg_task = loop.create_task(
-            self.run_update(settings, apply_deploy=apply_deploy, trigger=trigger)
+            self.run_update(settings, apply_deploy=apply_deploy, trigger=trigger, expected_sha=expected_sha)
         )
         return {"ok": True, "started": True, "apply_deploy": apply_deploy}
 
@@ -1640,7 +1502,7 @@ class SelfUpdater:
         backup_name: str = "",
     ) -> dict[str, Any]:
         """从最近或指定的代码快照回滚生产目录并触发重启。"""
-        if self._lock.locked():
+        if self.get_snapshot(settings)["running"]:
             return {"ok": False, "error": "当前正在执行更新任务，请稍后再试"}
         async with self._lock:
             backups = self.list_backups()
@@ -1648,39 +1510,18 @@ class SelfUpdater:
                 return {"ok": False, "error": "暂无可用的代码备份快照"}
             target_name = backup_name.strip() if backup_name else backups[0]["name"]
             clean_name = Path(target_name).name
-            if clean_name != target_name or not clean_name.endswith(".tar.gz"):
+            if clean_name != target_name or clean_name not in {b["name"] for b in backups}:
                 return {"ok": False, "error": "非法的备份文件名"}
             backup_path = self.backups_dir / clean_name
             if not backup_path.is_file():
                 return {"ok": False, "error": f"备份文件不存在：{clean_name}"}
 
             self._set_stage("rolling_back", f"正在从备份 {clean_name} 还原代码…", status="rolling_back")
-            restored = 0
             try:
-                with tarfile.open(backup_path, "r:gz") as tf:
-                    for member in tf.getmembers():
-                        rel = member.name.replace("\\", "/")
-                        while rel.startswith("./"):
-                            rel = rel[2:]
-                        if not rel or rel.startswith("/") or ".." in rel.split("/"):
-                            continue
-                        if is_protected_rel_path(rel, allow_web_auth_update=settings.allow_web_auth_update):
-                            continue
-                        dst = (self.app_root / rel).resolve()
-                        try:
-                            dst.relative_to(self.app_root.resolve())
-                        except ValueError:
-                            continue
-                        if member.isdir():
-                            dst.mkdir(parents=True, exist_ok=True)
-                        elif member.isfile():
-                            src_f = tf.extractfile(member)
-                            if src_f is not None:
-                                dst.parent.mkdir(parents=True, exist_ok=True)
-                                tmp = dst.parent / f".{dst.name}.rbk-{secrets.token_hex(3)}"
-                                tmp.write_bytes(src_f.read())
-                                os.replace(tmp, dst)
-                                restored += 1
+                ready = await self._restart_ready(settings)
+                if ready:
+                    _sync_file_atomic(Path(update_recovery.__file__), self.watchdog_path)
+                restored = await asyncio.to_thread(restore_backup, self.app_root, backup_path, self.manifest_path)
             except Exception as err:
                 self._state["last_error"] = f"回滚失败：{err}"
                 self._set_stage("failed", f"回滚失败：{err}", status="error")
@@ -1688,19 +1529,20 @@ class SelfUpdater:
 
             ver_after = _read_version_file(self.app_root)
             restarting = False
-            if settings.auto_restart and settings.restart_command:
-                ok_wd, _ = self._spawn_restart_watchdog(
-                    backup_path=backup_path,
-                    restart_command=settings.restart_command,
+            self._state.update(needs_reclone=True, skipped_sha=self._state.get("last_applied_sha") or
+                               self._state.get("last_remote_sha"), last_applied_sha="", ready_to_deploy=False,
+                               last_remote_sha="", pending_commits=[], behind_count=0, last_checked_at=time.time(),
+                               last_deployed_at=time.time(), last_verify_report={})
+            if ready:
+                restarting, _ = self._spawn_restart_watchdog(
+                    backup_path=backup_path, restart_command=settings.restart_command, recovering=True,
                 )
-                restarting = ok_wd
-
             self._state["local_version"] = ver_after
             self._state["last_error"] = ""
             self._set_stage(
-                "rolled_back",
-                f"已还原备份 {clean_name}（v{ver_after}，共恢复 {restored} 个文件）" + ("，正在重启服务…" if restarting else ""),
-                status="rolled_back",
+                "restarting" if restarting else "rolled_back",
+                f"已还原备份 {clean_name}（v{ver_after}，共恢复 {restored} 个文件）" + ("，正在重启服务…" if restarting else "，请手动重启"),
+                status="restarting" if restarting else "rolled_back",
             )
             self._append_history({
                 "ts": time.time(),

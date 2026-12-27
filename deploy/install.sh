@@ -87,8 +87,19 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 echo "[1/6] 同步代码与资产到 ${INSTALL_DIR}（保留现有 runtime/ 与 data/stickers/）..."
 mkdir -p "$INSTALL_DIR"
-if command -v rsync >/dev/null 2>&1; then
-    rsync -a \
+# Keep local credentials, private persona and existing sticker images on reinstall.
+preserve=(--exclude=data/persona_v2.md --exclude=data/persona.md --exclude=data/stickers)
+if [[ -f "$INSTALL_DIR/dafeiyu_lite/web_auth.py" ]]; then
+    if ! cmp -s "$REPO_ROOT/dafeiyu_lite/web_auth.py" "$INSTALL_DIR/dafeiyu_lite/web_auth.py"; then
+        echo "已有登录鉴权模块与本版不同，请先人工核对。未覆盖现有安装。" >&2
+        exit 1
+    fi
+    preserve+=(--exclude=dafeiyu_lite/web_auth.py)
+fi
+if [[ "$REPO_ROOT" -ef "$INSTALL_DIR" ]]; then
+    echo "当前目录即安装目录，跳过代码复制。"
+elif command -v rsync >/dev/null 2>&1; then
+    rsync -a "${preserve[@]}" \
         --exclude='.git/' \
         --exclude='runtime/' \
         --exclude='.venv/' \
@@ -98,7 +109,7 @@ if command -v rsync >/dev/null 2>&1; then
         --exclude='botpy.log*' \
         "$REPO_ROOT/" "$INSTALL_DIR/"
 else
-    tar -C "$REPO_ROOT" \
+    tar -C "$REPO_ROOT" "${preserve[@]}" \
         --exclude='.git' \
         --exclude='runtime' \
         --exclude='.venv' \
@@ -107,6 +118,10 @@ else
         --exclude='*.pyc' \
         --exclude='botpy.log*' \
         -cf - . | tar -C "$INSTALL_DIR" -xf -
+fi
+if [[ ! "$REPO_ROOT" -ef "$INSTALL_DIR" && -d "$REPO_ROOT/data/stickers" ]]; then
+    mkdir -p "$INSTALL_DIR/data/stickers"
+    cp -an "$REPO_ROOT/data/stickers/." "$INSTALL_DIR/data/stickers/"
 fi
 chown -R "$DAFEIYU_USER:$DAFEIYU_USER" "$INSTALL_DIR"
 
@@ -135,12 +150,13 @@ fi
 
 echo "[4/6] 安装 systemd 服务与内存护栏配置..."
 mkdir -p /etc/systemd/system/dafeiyu-lite.service.d
-python3 - "$INSTALL_DIR/deploy/systemd/dafeiyu-lite.service.template" "/etc/systemd/system/dafeiyu-lite.service" "$DAFEIYU_USER" "$INSTALL_DIR" "$USER_HOME" <<'PY'
+python3 - "$INSTALL_DIR" "$DAFEIYU_USER" "$USER_HOME" <<'PY'
 import pathlib, sys
-src, dst, user, install_dir, home = sys.argv[1:6]
-text = pathlib.Path(src).read_text(encoding="utf-8")
-text = text.replace("__USER__", user).replace("__INSTALL_DIR__", install_dir).replace("__HOME__", home)
-pathlib.Path(dst).write_text(text, encoding="utf-8")
+install_dir, user, home = sys.argv[1:4]
+for unit in ("dafeiyu-lite.service", "dafeiyu-lite-update.path", "dafeiyu-lite-update.service"):
+    text = pathlib.Path(install_dir, "deploy/systemd", unit + ".template").read_text(encoding="utf-8")
+    text = text.replace("__USER__", user).replace("__INSTALL_DIR__", install_dir).replace("__HOME__", home)
+    pathlib.Path("/etc/systemd/system", unit).write_text(text, encoding="utf-8")
 PY
 cp "$INSTALL_DIR/deploy/systemd/50-memory.conf" /etc/systemd/system/dafeiyu-lite.service.d/50-memory.conf
 
@@ -166,6 +182,7 @@ fi
 echo "[6/6] 重载 systemd 并启用服务..."
 systemctl daemon-reload
 systemctl enable dafeiyu-lite.service
+systemctl enable --now dafeiyu-lite-update.path
 if [[ -n "$PUBLIC_SOCKET" ]]; then
     systemctl enable --now dafeiyu-caddy.socket
 fi

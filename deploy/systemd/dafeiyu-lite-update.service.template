@@ -1,0 +1,17 @@
+[Unit]
+Description=Restart Dafeiyu after a verified update and check its health
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+User=__USER__
+Group=__USER__
+WorkingDirectory=/
+# Only the fixed restart operation may run as root. No user-provided arguments.
+ExecStartPre=/usr/bin/mv -T __INSTALL_DIR__/runtime/updater/restart.request __INSTALL_DIR__/runtime/updater/active.json
+ExecStartPre=/usr/bin/sleep 2
+ExecStartPre=-+/usr/bin/systemctl restart dafeiyu-lite.service
+ExecStart=/usr/bin/python3 -I __INSTALL_DIR__/runtime/updater/restart_watchdog.py __INSTALL_DIR__
+TimeoutStartSec=160
+UMask=0077

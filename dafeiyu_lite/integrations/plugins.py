@@ -41,8 +41,14 @@ class PluginError(ValueError):
     """面向控制台可读展示的插件校验/安装异常。"""
 
 
+# 此标识只用于复用旧版配置与独立密钥。旧目录和远程目录均不得再装载同名代码。
+BUILTIN_UPDATER_ID = "repo_auto_updater"
+
+
 def validate_plugin_id(plugin_id: str) -> str:
     pid = str(plugin_id or "").strip()
+    if pid == BUILTIN_UPDATER_ID:
+        raise PluginError("GitHub 仓库同步已内置，请前往「更新」管理。")
     if not PLUGIN_ID_RE.fullmatch(pid):
         raise PluginError(
             f"非法插件 ID「{pid}」：仅允许小写字母开头、字母/数字/下划线，长度 2~32。"
@@ -296,7 +302,7 @@ class PluginStore:
             return []
         found: list[dict[str, Any]] = []
         for entry in sorted(self.plugins_dir.iterdir()):
-            if not entry.is_dir() or entry.name.startswith("."):
+            if entry.name == BUILTIN_UPDATER_ID or not entry.is_dir() or entry.name.startswith("."):
                 continue
             if not (entry / MANIFEST_NAME).is_file():
                 continue

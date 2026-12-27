@@ -80,6 +80,7 @@ from .private_notebook import PrivateNotebook, Vocabulary, diary_material
 from .qq_health import QQHealth
 from .reminders import Reminders
 from .qq_media import image_extension
+from .integrations.plugins import BUILTIN_UPDATER_ID
 from .self_updater import SelfUpdater, UpdateSettings
 from .spacetime import build_compact_spacetime_note, build_spacetime_note, get_spacetime_snapshot, validate_timezone
 from .special_days import (
@@ -200,7 +201,6 @@ class RuntimeHub:
                 get_bot_location=lambda: self.cognition.get_bot_location_label() or self.config.bot_location_label,
                 get_bot_coords=lambda: self.cognition.get_bot_coords_for_weather(),
                 is_bot_weather_enabled=lambda: self.cognition.is_bot_weather_enabled(),
-                get_self_updater=lambda: self.self_updater,
                 get_watch_hub=lambda: self.watch_hub,
                 allow_group_weather=self.cognition.group_weather_allowed,
             ),
@@ -355,6 +355,7 @@ class RuntimeHub:
             if not task.done():
                 task.cancel()
         self._compact_pending_tasks.clear()
+        await self.self_updater.close()
         for task in list(self._reconcile_tasks.values()):
             if not task.done():
                 task.cancel()
@@ -461,7 +462,7 @@ class RuntimeHub:
                 except Exception as err:
                     logger.warning("后台每日自动备份记忆跳过: %s", err)
 
-            # 8) GitHub 仓库自动同步拓展定时巡检（仅在用户主动安装并启用 repo_auto_updater 时执行）
+            # 8) 内置仓库同步，自动任务只在聊天空闲时启动
             if self._started and not self.limiter.lock.locked():
                 try:
                     await self._maybe_auto_check_repo_update(now_ts=ts)
@@ -500,65 +501,86 @@ class RuntimeHub:
         )
         return text, (used_model or model_override or self.current_model_label())
 
-    def _get_self_updater_plugin_context(self) -> tuple[bool, bool, UpdateSettings]:
-        """返回 `(installed, enabled, settings)`。"""
-        installed = "repo_auto_updater" in self.integrations._services
-        cfg = self.integrations.get_config("repo_auto_updater") if installed else {}
-        enabled = bool(installed and cfg.get("enabled", False))
-        secrets_map = self.integrations.secret_store.get_service("repo_auto_updater") if installed else {}
-        return installed, enabled, UpdateSettings.from_plugin(cfg, secrets_map)
+    def _updater_settings(self) -> UpdateSettings:
+        cfg = self.integrations.get_config(BUILTIN_UPDATER_ID)
+        secrets_map = self.integrations.secret_store.get_service(BUILTIN_UPDATER_ID)
+        settings = UpdateSettings.from_config(cfg, secrets_map)
+        # 旧插件的高风险选项不能经由升级绕过内置同步的保护。
+        settings.allow_web_auth_update = False
+        return settings
+
+    def save_updater_settings(self, body: dict) -> dict:
+        current = self._updater_settings()
+        changes, token = current.validated_changes(body)
+        if self.self_updater.get_snapshot(current)["running"]:
+            raise ValueError("同步任务执行中，请等本次任务完成再修改设置")
+        cfg = self.integrations.get_config(BUILTIN_UPDATER_ID)
+        cfg.update(changes)
+        self.integrations.save_updater_config(cfg, token=token)
+        if {"repo_url", "branch"} & changes.keys():
+            new = self._updater_settings()
+            if (current.public_config()["repo_url"], current.branch) != (new.public_config()["repo_url"], new.branch):
+                self.self_updater.reset_source()
+        return {"ok": True, "status": self.get_self_updater_status()}
 
     async def _maybe_auto_check_repo_update(self, *, now_ts: float) -> bool:
-        installed, enabled, settings = self._get_self_updater_plugin_context()
-        if not installed or not enabled or settings.sync_mode == "manual":
+        settings = self._updater_settings()
+        if not settings.enabled or settings.sync_mode == "manual" or self.limiter.lock.locked():
             return False
         snap = self.self_updater.get_snapshot(settings)
-        if snap.get("running"):
+        if snap["running"] or snap.get("restart_pending"):
             return False
-        interval_sec = max(1, int(settings.check_interval_hours)) * 3600.0
-        last_chk = float(snap.get("last_checked_at") or 0.0)
-        if last_chk > 0 and (now_ts - last_chk) < interval_sec:
+        last = float(snap.get("last_checked_at") or 0.0)
+        if 0 <= now_ts - last < settings.check_interval_hours * 3600 and last:
             return False
         res = await self.self_updater.check_updates(settings)
-        if not res.get("ok") or not res.get("has_update"):
+        if not res.get("ok") or not res.get("has_update") or self.limiter.lock.locked():
             return True
-        if settings.sync_mode == "auto":
-            self.self_updater.start_background_update(settings, apply_deploy=True, trigger="auto_schedule")
-        elif settings.sync_mode == "confirm":
-            self.self_updater.start_background_update(settings, apply_deploy=False, trigger="auto_schedule")
+        current = self.self_updater.get_snapshot(settings)
+        target = current["last_remote_sha"]
+        if current.get("skipped_sha") == target:
+            return True
+        if settings.sync_mode == "auto" and current.get("auto_deploy_blocker"):
+            return True
+        deploy = settings.sync_mode == "auto"
+        if deploy or not current.get("ready_to_deploy"):
+            self.self_updater.start_background_update(
+                settings, apply_deploy=deploy, trigger="auto_schedule", expected_sha=target,
+            )
         return True
 
     def get_self_updater_status(self) -> dict:
-        installed, enabled, settings = self._get_self_updater_plugin_context()
+        settings = self._updater_settings()
         snap = self.self_updater.get_snapshot(settings)
-        snap["installed"] = installed
-        snap["enabled"] = enabled
+        snap.update(builtin=True, enabled=settings.enabled, settings=settings.public_config())
         return snap
 
     async def check_self_updates(self) -> dict:
-        installed, _enabled, settings = self._get_self_updater_plugin_context()
-        if not installed:
-            return {"ok": False, "error": "请先安装「GitHub 仓库自动同步与部署」拓展"}
+        settings = self._updater_settings()
+        if not settings.enabled:
+            return {"ok": False, "error": "请先开启 GitHub 仓库同步"}
         res = await self.self_updater.check_updates(settings)
         return {**res, "status": self.get_self_updater_status()}
 
-    def trigger_self_update(self, *, apply_deploy: bool = True) -> dict:
-        installed, _enabled, settings = self._get_self_updater_plugin_context()
-        if not installed:
-            return {"ok": False, "error": "请先安装「GitHub 仓库自动同步与部署」拓展"}
+    def trigger_self_update(self, *, apply_deploy: bool, expected_sha: str) -> dict:
+        settings = self._updater_settings()
+        if not settings.enabled:
+            return {"ok": False, "error": "请先开启 GitHub 仓库同步"}
+        snap = self.self_updater.get_snapshot(settings)
+        if not expected_sha or expected_sha != snap["last_remote_sha"] or not snap["behind_count"]:
+            return {"ok": False, "error": "更新目标已变化，请重新检查远端提交"}
         res = self.self_updater.start_background_update(
-            settings,
-            apply_deploy=bool(apply_deploy),
-            trigger="webui",
+            settings, apply_deploy=apply_deploy, trigger="webui", expected_sha=expected_sha,
         )
         return {**res, "status": self.get_self_updater_status()}
 
-    async def rollback_self_update(self, *, backup_name: str = "") -> dict:
-        installed, _enabled, settings = self._get_self_updater_plugin_context()
-        if not installed:
-            return {"ok": False, "error": "请先安装「GitHub 仓库自动同步与部署」拓展"}
-        res = await self.self_updater.rollback(settings, backup_name=backup_name)
+    async def rollback_self_update(self, *, backup_name: str) -> dict:
+        # 总开关关闭后仍应可以手动恢复本地快照，不访问远端。
+        if not backup_name or backup_name not in {b["name"] for b in self.self_updater.list_backups()}:
+            return {"ok": False, "error": "请选择现有的代码备份"}
+        res = await self.self_updater.rollback(self._updater_settings(), backup_name=backup_name)
         return {**res, "status": self.get_self_updater_status()}
+
 
     async def _maybe_auto_classify_scope(
         self,

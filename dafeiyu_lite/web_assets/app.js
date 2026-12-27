@@ -16,7 +16,7 @@ const TAB_TITLES = {
   integrations: '拓展功能与连接',
   guardrails: '合规与护栏',
   sandbox: '网页试聊沙箱',
-  changelog: '版本更新记录',
+  changelog: '系统更新',
 };
 
 const COVER_COPY = {
@@ -30,7 +30,7 @@ const COVER_COPY = {
   integrations: ['Extensions', '拓展中心', '为大肥鱼接入音乐、游戏、天气与更多日常。'],
   sandbox: ['Playground', '试聊沙箱', '在这里测试新设定，不会向 QQ 发消息。'],
   guardrails: ['Safety', '合规与护栏', '管理访问边界、请求频率和回复策略。'],
-  changelog: ['Changelog', '更新日志', '从第一篇手账开始，回顾每一次变化。'],
+  changelog: ['Updates', '系统更新', '管理 GitHub 同步、恢复备份和查看版本记录。'],
 };
 
 const state = {
@@ -320,7 +320,13 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     loadIntegrationCatalog(false);
   }
   if (tabName === 'guardrails') loadGuardrails();
-  if (tabName === 'changelog') loadChangelog();
+  if (tabName === 'changelog') {
+    loadChangelog();
+    loadSelfUpdaterPanel();
+  } else {
+    updaterRevision++;
+    stopSelfUpdaterPoll();
+  }
 }
 
 /* ==================== 配额时间格式化与双池渲染 ==================== */
@@ -4875,6 +4881,7 @@ function bindEvents() {
     if (btn) revertConsolidationLog(Number(btn.dataset.logRevert));
   });
   $('btn-mem-search').addEventListener('click', loadMemories);
+  bindUpdater();
   $('metric-close').addEventListener('click', () => $('metric-dialog').close());
   $('metric-dialog').addEventListener('click', e => {
     if (e.target !== e.currentTarget) return;
@@ -5053,10 +5060,6 @@ function bindEvents() {
     if (qrStartBtn) { startIntegrationQrLogin(qrStartBtn.dataset.intQrStart); return; }
     const qrCancelBtn = e.target.closest('[data-int-qr-cancel]');
     if (qrCancelBtn) { stopIntegrationQrPoll(qrCancelBtn.dataset.intQrCancel, true); return; }
-    const updActionBtn = e.target.closest('[data-updater-action]');
-    if (updActionBtn) { handleSelfUpdaterAction(updActionBtn.dataset.updaterAction, updActionBtn); return; }
-    const updRollbackBtn = e.target.closest('[data-updater-rollback]');
-    if (updRollbackBtn) { handleSelfUpdaterRollback(updRollbackBtn.dataset.updaterRollback || ''); }
   });
   $('int-drawer-body')?.addEventListener('change', (e) => {
     const wcSel = e.target.closest('select[data-wc-level]');
@@ -5450,13 +5453,6 @@ function formatIntegrationSummary(it) {
   if (it.service_id === 'spotify') {
     return { text: it.configured ? '已授权 · 可查询播放状态与收听记录' : '待绑定 · 打开接入教程，连接 Spotify 账号', cls: '' };
   }
-  if (it.service_id === 'repo_auto_updater') {
-    const repo = String(it.config?.repo_url || 'lijial74-sudo/-').replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
-    const br = String(it.config?.branch || 'main');
-    const modeMap = { auto: '全自动合并部署', confirm: '预合并待确认', manual: '手动触发' };
-    const mTxt = modeMap[String(it.config?.sync_mode || 'auto')] || '全自动合并部署';
-    return { text: `绑定 ${repo} (${br}) · ${mTxt}`, cls: it.enabled ? 'is-live' : '' };
-  }
   if (it.auth_mode === 'qr_cookie') {
     const hasSecrets = Object.keys(it.secrets_masked || {}).length > 0;
     return {
@@ -5815,7 +5811,6 @@ function renderIntegrationDrawer(it) {
   }).join('');
   const cacheLine = it.cached_ambient || (it.last_error ? `最近错误：${it.last_error}` : '保存并启用后将自动刷新缓存（也可点左下角「测试连通」立即查看）');
   const isSpotify = it.service_id === 'spotify' && it.auth_mode === 'oauth2';
-  const isSelfUpdater = it.service_id === 'repo_auto_updater';
   const showAuthSection = isSpotify || isQrAuth || (it.secret_fields || []).length > 0;
 
   body.innerHTML = `
@@ -5843,12 +5838,6 @@ function renderIntegrationDrawer(it) {
           </label>
         ` : ''}
       </div>
-
-      ${isSelfUpdater ? `
-        <div id="int-self-updater-panel" class="int-drawer-section updater-panel">
-          <div class="empty-state">正在读取 GitHub 自动同步引擎状态…</div>
-        </div>
-      ` : ''}
 
       ${cfgInputs ? `
         <div class="int-drawer-section">
@@ -5919,11 +5908,7 @@ function renderIntegrationDrawer(it) {
     ` : ''}
   `;
   hydrateWorldCascaders();
-  if (isSelfUpdater) {
-    loadSelfUpdaterPanel();
-  } else {
-    stopSelfUpdaterPoll();
-  }
+
 }
 
 function openIntegrationDrawer(serviceId, initialTab = 'config') {
@@ -5947,7 +5932,6 @@ function openIntegrationDrawer(serviceId, initialTab = 'config') {
 
 function closeIntegrationDrawer() {
   stopAllQrPolls();
-  stopSelfUpdaterPoll();
   const sid = state.activeIntDrawerId;
   state.activeIntDrawerId = null;
   const opener = state.integrationOpener;
@@ -6168,7 +6152,6 @@ function catalogIcon(id) {
     wiki_moegirl: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
     bilibili: 'M7 3l4 4m6-4-4 4M5 7h14q3 0 3 3v8q0 3-3 3H5q-3 0-3-3v-8q0-3 3-3M8 12v3m8-3v3',
     spotify: 'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4',
-    repo_auto_updater: 'M6 3v12m0 0a3 3 0 1 0 3 3 3 3 0 0 0-3-3m12-9a3 3 0 1 0-3-3 3 3 0 0 0 3 3m0 0v3a4 4 0 0 1-4 4H9',
     x_watcher: 'M4 4l16 16M20 4L4 20',
   };
   return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[id] || 'M4 4h16v13H9l-5 4Z'}"/></svg>`;
@@ -6180,9 +6163,97 @@ const pluginNotes = {
   bilibili: '分享视频链接就能看懂内容，扫码后还可查询历史、点赞和加入稍后再看。',
   weather: '同步两地的天气与空气质量，出门前提醒带伞，也能查全球城市。',
   wiki_moegirl: '从动漫角色到日常冷知识，一次查询萌娘百科和维基百科。',
-  repo_auto_updater: '绑定 GitHub 开源仓库，发现新功能自动三路合并、模型解冲突、跑通门禁测试并热部署重启。',
   x_watcher: '免 Key 读懂聊天中的 X 推文链接；配官方 Token 后可在私聊直接派任务盯着 1~5 个账号，有新帖聊天顺口提一嘴。',
 };
+
+let updaterSnapshot;
+let updaterDirty = false;
+let updaterSaving = false;
+let updaterRevision = 0;
+
+function fillUpdaterSettings(snap) {
+  const cfg = snap.settings;
+  if (!cfg) return;
+  const busy = updaterSaving || !!snap.running;
+  $('updater-enabled').checked = snap.enabled;
+  $('updater-enabled').disabled = busy;
+  $('updater-fields').disabled = busy;
+  const modes = {auto:'自动检查并部署', confirm:'自动验证，确认后部署', manual:'仅手动检查'};
+  const interval = cfg.sync_mode === 'manual' ? '' : ` · 每 ${cfg.check_interval_hours} 小时检查`;
+  const mode = cfg.sync_mode === 'auto' && snap.auto_deploy_blocker ? '仅自动检查' : modes[cfg.sync_mode];
+  $('updater-summary').textContent = snap.enabled
+    ? mode + interval : '同步已关闭，定时检查已停止。可在下方管理本地备份。';
+  if (updaterDirty) return;
+  $('updater-repo').value = cfg.repo_url;
+  $('updater-branch').value = cfg.branch;
+  $('updater-mode').value = cfg.sync_mode;
+  $('updater-hours').value = cfg.check_interval_hours;
+  $('updater-hours').disabled = cfg.sync_mode === 'manual';
+  $('updater-restart').checked = cfg.auto_restart;
+  $('updater-tests').checked = cfg.run_unit_tests;
+  $('updater-token').value = '';
+  $('updater-token').placeholder = cfg.token_configured ? '已保存，留空保留现有凭据' : '公开仓库可留空';
+  $('updater-clear-wrap').hidden = !cfg.token_configured;
+  $('updater-clear').checked = false;
+}
+
+async function saveUpdaterSettings(toggleOnly) {
+  if (!updaterSnapshot || updaterSaving) return;
+  const body = {enabled: $('updater-enabled').checked};
+  if (!toggleOnly) {
+    Object.assign(body, {
+      repo_url: $('updater-repo').value.trim(), branch: $('updater-branch').value.trim(),
+      sync_mode: $('updater-mode').value, check_interval_hours: Number($('updater-hours').value),
+      run_unit_tests: $('updater-tests').checked, auto_restart: $('updater-restart').checked,
+    });
+    if ($('updater-clear').checked) body.github_token = '';
+    else if ($('updater-token').value.trim()) body.github_token = $('updater-token').value.trim();
+  }
+  updaterSaving = true;
+  updaterRevision++;
+  $('updater-enabled').disabled = $('updater-fields').disabled = true;
+  try {
+    const result = await api('/api/self-updater/settings', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
+    });
+    if (!toggleOnly) updaterDirty = false;
+    updaterSnapshot = result.status;
+    showToast(toggleOnly ? (body.enabled ? '已开启仓库同步' : '已关闭仓库同步') : '同步设置已保存', 'ok');
+  } catch (e) {
+    showToast(e.message, 'err');
+  } finally {
+    updaterSaving = false;
+    renderSelfUpdaterPanel(updaterSnapshot);
+  }
+}
+
+function bindUpdater() {
+  $('updater-enabled').addEventListener('change', () => saveUpdaterSettings(true));
+  $('updater-form').addEventListener('input', () => {
+    updaterDirty = true;
+    $('updater-hours').disabled = $('updater-mode').value === 'manual';
+  });
+  $('updater-token').addEventListener('input', () => { $('updater-clear').checked = false; });
+  $('updater-clear').addEventListener('change', () => { $('updater-token').value = ''; });
+  $('updater-form').addEventListener('submit', e => {
+    e.preventDefault();
+    saveUpdaterSettings(false);
+  });
+  $('updater-cancel').addEventListener('click', () => {
+    updaterDirty = false;
+    if (updaterSnapshot) fillUpdaterSettings(updaterSnapshot);
+  });
+  $('updater-panel').addEventListener('click', e => {
+    const btn = e.target.closest('button');
+    if (!btn || updaterSaving) return;
+    if (btn.dataset.updaterRollback) handleSelfUpdaterRollback(btn.dataset.updaterRollback);
+    if (btn.dataset.updaterAction) {
+      if (updaterDirty) return showToast('请先保存同步设置或放弃修改', 'info');
+      handleSelfUpdaterAction(btn.dataset.updaterAction, btn);
+    }
+  });
+}
+
 
 let selfUpdaterPollTimer = null;
 
@@ -6196,18 +6267,18 @@ function stopSelfUpdaterPoll() {
 function formatUpdaterTs(ts) {
   const n = Number(ts || 0);
   if (!n) return '暂无';
-  const d = new Date(n * 1000);
-  if (Number.isNaN(d.getTime())) return '暂无';
-  return d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return formatEpoch(n);
 }
 
 function renderSelfUpdaterPanel(snap) {
-  const panel = $('int-self-updater-panel');
+  const panel = $('updater-panel');
   if (!panel) return;
   if (!snap || typeof snap !== 'object') {
     panel.innerHTML = '<div class="empty-state">暂未获取到自更新引擎状态</div>';
     return;
   }
+  updaterSnapshot = snap;
+  fillUpdaterSettings(snap);
   const st = String(snap.status || 'idle');
   const running = Boolean(snap.running || st === 'restarting');
   const behind = Number(snap.behind_count || 0);
@@ -6221,18 +6292,21 @@ function renderSelfUpdaterPanel(snap) {
     restarting: ['看门狗重启自检中…', 'gemini'],
     deployed: ['已同步上线', 'ok'],
     deployed_need_restart: ['已同步待重启', 'warn'],
-    rolled_back: ['已自动回滚', 'warn'],
+    rolled_back: ['已回滚', 'warn'],
     error: ['执行异常', 'warn'],
     restart_failed: ['重启失败', 'warn'],
     rollback_failed: ['回滚异常', 'warn'],
   };
-  const [stLabel, stCls] = statusMap[st] || [st, ''];
+  const [stLabel, stCls] = snap.enabled ? (statusMap[st] || [st, '']) : ['已关闭', ''];
+  const disabled = running || !snap.enabled || !snap.git_available;
+  const canDeploy = !disabled && behind > 0 && !!snap.last_remote_sha;
+  const reason = snap.enabled && snap.sync_mode === 'auto' ? snap.auto_deploy_blocker : '';
   const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'lijial74-sudo/-';
   const branchLabel = snap.configured_branch || snap.branch || 'main';
   const localVer = snap.local_version || '--';
   const remoteVer = snap.remote_version || '';
   const remoteSha = (snap.last_remote_sha || '').slice(0, 8);
-  const deployBtnLabel = snap.ready_to_deploy ? '确认并部署已验收版本' : '立即合并并部署';
+  const deployBtnLabel = snap.ready_to_deploy ? '确认部署' : '验证并部署';
 
   const pending = Array.isArray(snap.pending_commits) ? snap.pending_commits : [];
   const pendingHtml = pending.length ? `
@@ -6302,7 +6376,7 @@ function renderSelfUpdaterPanel(snap) {
 
   panel.innerHTML = `
     <div class="row-between" style="gap:8px; flex-wrap:wrap;">
-      <h4 class="int-drawer-section-title">GitHub 自动同步控制台</h4>
+      <h3 class="updater-subhead">同步状态</h3>
       <span class="badge ${stCls}">${esc(stLabel)}</span>
     </div>
     <div class="updater-status-grid tabular">
@@ -6312,16 +6386,18 @@ function renderSelfUpdaterPanel(snap) {
       <div class="updater-kv"><span>环境依赖</span><strong>${snap.git_available ? 'git 正常' : '缺少 git'} · ${snap.node_available ? 'node 正常' : '无 node'}</strong></div>
     </div>
     <div class="updater-stage-bar ${running ? 'is-running' : (snap.last_error ? 'is-error' : '')}">
-      <span>${esc(snap.stage_message || '已就绪，点击下方按钮立即检查或开启定时巡检')}</span>
+      <span>${esc(!snap.enabled ? '同步已暂停' : snap.stage_message || '可以检查更新')}</span>
     </div>
+    ${reason ? `<div class="updater-hint">${esc(reason)}</div>` : ''}
+    ${snap.skipped_sha && snap.skipped_sha === snap.last_remote_sha ? '<div class="updater-hint">已回滚此提交，不会再次自动部署。</div>' : ''}
     ${snap.last_run_summary ? `<div class="updater-summary-line">最近更新摘要：${esc(snap.last_run_summary)}</div>` : ''}
     ${aiNoteHtml}
     ${verifyHtml}
     ${snap.last_error ? `<div class="updater-error-box">${esc(snap.last_error)}</div>` : ''}
     <div class="updater-actions-row">
-      <button type="button" class="btn btn-secondary btn-sm" data-updater-action="check" ${running ? 'disabled' : ''}>立即检查更新</button>
-      <button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy" ${running ? 'disabled' : ''}>${esc(deployBtnLabel)}</button>
-      <button type="button" class="btn btn-ghost btn-sm" data-updater-action="stage" ${running ? 'disabled' : ''}>仅预合并与测试</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-updater-action="check" ${disabled ? 'disabled' : ''}>检查更新</button>
+      <button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy" ${canDeploy ? '' : 'disabled'}>${esc(deployBtnLabel)}</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-updater-action="stage" ${canDeploy ? '' : 'disabled'}>仅验证</button>
     </div>
     ${pendingHtml}
     ${backupsHtml}
@@ -6329,23 +6405,21 @@ function renderSelfUpdaterPanel(snap) {
   `;
 }
 
-async function loadSelfUpdaterPanel() {
+async function loadSelfUpdaterPanel(retry = 0) {
   stopSelfUpdaterPoll();
-  if (state.activeIntDrawerId !== 'repo_auto_updater') return;
+  if (state.activeTab !== 'changelog' || updaterSaving) return;
+  const revision = ++updaterRevision;
   try {
     const snap = await api('/api/self-updater/status');
+    if (revision !== updaterRevision || state.activeTab !== 'changelog') return;
     renderSelfUpdaterPanel(snap);
-    if (state.activeIntDrawerId === 'repo_auto_updater' && (snap.running || snap.status === 'restarting')) {
+    if (snap.running || snap.status === 'restarting') {
       selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 2500);
     }
   } catch (e) {
-    const panel = $('int-self-updater-panel');
-    if (panel) {
-      panel.innerHTML = `<div class="updater-error-box">读取同步状态失败：${esc(e.message)}（若服务正在重启，请几秒后刷新）</div>`;
-    }
-    if (state.activeIntDrawerId === 'repo_auto_updater') {
-      selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 3500);
-    }
+    if (revision !== updaterRevision || state.activeTab !== 'changelog') return;
+    $('updater-panel').innerHTML = `<div class="updater-error-box">暂时无法读取同步状态。${esc(e.message)}</div>`;
+    if (retry < 10) selfUpdaterPollTimer = setTimeout(() => loadSelfUpdaterPanel(retry + 1), 3500);
   }
 }
 
@@ -6361,25 +6435,27 @@ async function handleSelfUpdaterAction(action, btnEl) {
       } else {
         showToast('当前代码已是仓库最新版本', 'ok');
       }
-      await loadIntegrations();
       return;
     }
+    const target = updaterSnapshot.last_remote_sha;
     const applyDeploy = action === 'deploy';
     if (applyDeploy) {
       const ok = await askConfirm({
-        title: '立即合并最新代码并热部署？',
-        desc: '系统将在隔离暂存区执行三路合并（遇冲突自动调用模型融合），跑通全部语法与测试门禁后自动备份并重启服务；若新版本启动异常将自动回滚。',
-        okText: '确认合并并部署',
+        title: `确认部署提交 ${target.slice(0, 8)}？`,
+        desc: '会重新验证目标提交，备份后替换当前代码。' +
+          (updaterSnapshot.auto_restart && updaterSnapshot.restart_supported ?
+            '随后会重启服务并检查版本。' : '当前环境需要手动重启服务。'),
+        okText: '确认部署',
       });
       if (!ok) return;
     }
     const res = await api('/api/self-updater/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apply_deploy: applyDeploy }),
+      body: JSON.stringify({ apply_deploy: applyDeploy, expected_sha: target }),
     });
     if (res.status) renderSelfUpdaterPanel(res.status);
-    showToast(applyDeploy ? '已启动自动合并与热部署流水线，请观察实时进度…' : '已启动暂存区预合并与测试校验…', 'info');
+    showToast(applyDeploy ? '已开始验证和部署' : '已开始验证，运行目录保持不变', 'info');
     stopSelfUpdaterPoll();
     selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 1500);
   } catch (e) {

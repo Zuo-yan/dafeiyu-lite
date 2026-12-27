@@ -36,9 +36,12 @@ sudo bash deploy/install.sh --user ubuntu --dir /opt/dafeiyu-lite
 ```
 
 `deploy/install.sh` 具备幂等性，可重复执行用于升级代码：
-- 自动同步代码、`data/persona_v2.md`、`data/stickers/` 与 `data/stickers_manifest.json` 到安装目录（**绝不删除或覆盖**已有的 `runtime/` 与 `/etc/dafeiyu-lite.env`）。
+- 同步代码与表情清单，仅补充缺失的表情文件，保留现有人设。若已安装的登录鉴权模块不同，先停止安装并提示人工核对（**绝不删除或覆盖**已有的 `runtime/` 与 `/etc/dafeiyu-lite.env`）。
 - 自动创建 `.venv` 并安装 `requirements.txt`（`qq-botpy==1.2.1`、`aiohttp==3.14.5`）。
 - 安装 `systemd` 服务 `/etc/systemd/system/dafeiyu-lite.service` 与内存护栏 drop-in `/etc/systemd/system/dafeiyu-lite.service.d/50-memory.conf`。
+
+- 控制台「系统更新」内置 GitHub 同步，默认每 6 小时检查一次，可切换为确认后部署、手动模式或关闭。旧扩展的显式设置会保留。请仅配置受信任的仓库和分支，部署会运行其中的代码和测试。
+- 自动部署需要 Git、Node.js 及此安装器提供的 systemd 更新单元。旧安装未配置重启与健康检查时，定时任务仅检查更新。安装器会启用 `dafeiyu-lite-update.path`，新版本未通过启动检查时尝试恢复代码快照。代码回滚不恢复数据库，升级前请单独备份运行数据。
 
 首次安装后，编辑环境配置文件并填入 QQ 凭据：
 

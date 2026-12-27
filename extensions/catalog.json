@@ -124,28 +124,6 @@
       ]
     },
     {
-      "plugin_id": "repo_auto_updater",
-      "display_name": "GitHub 仓库自动同步与部署",
-      "version": "1.0.0",
-      "region": "global",
-      "category": "productivity",
-      "auth_mode": "none",
-      "status": "available",
-      "summary": "绑定当前 dafeiyu-lite 的 GitHub 开源仓库，定时检测新提交；有更新时在隔离暂存区执行三路合并，遇代码冲突自动调用模型智能融合双方功能，通过语法、DOM/CSP 与单元测试门禁后自动备份热部署并由看门狗重启自检（启动异常自动回滚）。",
-      "files": [
-        {
-          "path": "plugin.json",
-          "sha256": "0a61845669598fba86b421f58b1eb1c8253cbe0f2e2b1e6b878a41c66c48e181",
-          "size": 594
-        },
-        {
-          "path": "plugin.py",
-          "sha256": "dab713013cc4dc8a8651823dbccbe0f18d6dd635014950f81f4dbf384f058fa6",
-          "size": 18747
-        }
-      ]
-    },
-    {
       "plugin_id": "x_watcher",
       "display_name": "X (Twitter) 账号盯梢与推文速读",
       "version": "1.0.0",

@@ -57,7 +57,6 @@ class IntegrationHost:
     get_bot_location: Callable[[], str] = lambda: ""
     get_bot_coords: Callable[[], tuple[float, float, str] | None] = lambda: None
     is_bot_weather_enabled: Callable[[], bool] = lambda: False
-    get_self_updater: Callable[[], Any] = lambda: None
     get_watch_hub: Callable[[], Any] = lambda: None
     allow_group_weather: Callable[[], bool] = lambda: True
 
@@ -140,15 +139,6 @@ class BaseIntegration(ABC):
             return bool(host.is_bot_weather_enabled())
         except Exception:
             return False
-
-    def host_self_updater(self) -> Any:
-        host = getattr(self, "_host", None)
-        if host is None:
-            return None
-        try:
-            return host.get_self_updater()
-        except Exception:
-            return None
 
     def host_watch_hub(self) -> Any:
         host = getattr(self, "_host", None)

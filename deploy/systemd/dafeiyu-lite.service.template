@@ -9,6 +9,7 @@ User=__USER__
 Group=__USER__
 WorkingDirectory=__INSTALL_DIR__
 Environment=PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DAFEIYU_MANAGED_UPDATES=1
 EnvironmentFile=/etc/dafeiyu-lite.env
 ExecStart=__INSTALL_DIR__/.venv/bin/python -u -m dafeiyu_lite.bot
 Restart=on-failure

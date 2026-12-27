@@ -16,6 +16,7 @@ from aiohttp import web
 
 from . import __version__
 from .config import AppConfig
+from .self_updater import SelfUpdateError
 from .life_engine import InteractionCooldown
 from .companionship import MeetingConflict
 from .memory_backup import MAX_UPLOAD_BYTES
@@ -191,7 +192,9 @@ class WebUIServer:
         app.router.add_post("/api/watch-tasks/{task_id}/poll", self._handle_poll_watch_task)
         app.router.add_delete("/api/watch-tasks/{task_id}", self._handle_delete_watch_task)
         app.router.add_post("/api/watch-tasks/events/mark-read", self._handle_mark_watch_events_read)
+        app.router.add_get("/api/self-updater/health", self._handle_updater_health)
         app.router.add_get("/api/self-updater/status", self._handle_self_updater_status)
+        app.router.add_post("/api/self-updater/settings", self._handle_self_updater_settings)
         app.router.add_post("/api/self-updater/check", self._handle_self_updater_check)
         app.router.add_post("/api/self-updater/run", self._handle_self_updater_run)
         app.router.add_post("/api/self-updater/rollback", self._handle_self_updater_rollback)
@@ -1355,23 +1358,44 @@ class WebUIServer:
             marked = self.hub.watch_hub.mark_delivered([int(i) for i in ids], via="dismissed")
         return web.json_response({"ok": True, "marked": marked, **self.hub.watch_hub.snapshot(limit_events=24)})
 
+    async def _handle_updater_health(self, request: web.Request) -> web.Response:
+        if request.remote != "127.0.0.1" or request.headers.get("X-Dafeiyu-Public"):
+            raise web.HTTPNotFound()
+        return web.json_response({"version": __version__, "boot": self.hub.self_updater.boot_id},
+                                 headers={"Cache-Control": "no-store"})
+
     async def _handle_self_updater_status(self, _request: web.Request) -> web.Response:
-        return web.json_response(self.hub.get_self_updater_status())
+        return web.json_response(self.hub.get_self_updater_status(), headers={"Cache-Control": "no-store"})
+
+    async def _handle_self_updater_settings(self, request: web.Request) -> web.Response:
+        try:
+            return web.json_response(self.hub.save_updater_settings(await request.json()))
+        except (ValueError, SelfUpdateError) as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
 
     async def _handle_self_updater_check(self, _request: web.Request) -> web.Response:
         res = await self.hub.check_self_updates()
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
     async def _handle_self_updater_run(self, request: web.Request) -> web.Response:
-        body = await request.json() if request.can_read_body else {}
-        apply_deploy = True if not isinstance(body, dict) or body.get("apply_deploy") is None else bool(body.get("apply_deploy"))
-        res = self.hub.trigger_self_update(apply_deploy=apply_deploy)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if (not isinstance(body, dict) or type(body.get("apply_deploy")) is not bool
+                or not isinstance(body.get("expected_sha"), str) or not body["expected_sha"]):
+            return web.json_response({"ok": False, "error": "请明确确认操作及目标提交"}, status=400)
+        res = self.hub.trigger_self_update(apply_deploy=body["apply_deploy"], expected_sha=body["expected_sha"])
         return web.json_response(res, status=200 if res.get("ok") else 409)
 
     async def _handle_self_updater_rollback(self, request: web.Request) -> web.Response:
-        body = await request.json() if request.can_read_body else {}
-        backup_name = str((body or {}).get("backup") or "").strip() if isinstance(body, dict) else ""
-        res = await self.hub.rollback_self_update(backup_name=backup_name)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or not isinstance(body.get("backup"), str) or not body["backup"].strip():
+            return web.json_response({"ok": False, "error": "请选择备份"}, status=400)
+        res = await self.hub.rollback_self_update(backup_name=body["backup"])
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
     async def _handle_update_now_playing(self, request: web.Request) -> web.Response:
