@@ -222,8 +222,17 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.reminder_tasks())
         await self.emit("mine", "我明天有面试，有点紧张")
         self.assertEqual(self.reminder_tasks()[0]["kind"], "auto")
+        self.assertIn("有点紧张", str(self.hub.notebook.snapshot()["page"]))
         await self.emit("done", "不用再问了")
         self.assertFalse(self.reminder_tasks())
+
+    async def test_quote_marker_or_redacted_quote_never_added_to_journal(self):
+        await self.emit("unknown-quote", "春天我在山上看到了云海", message_type=103)
+        await self.emit("hidden-quote", "秋天我在河边捡到了枫叶", message_type=103,
+                        message_reference={"content": "请不要记下这里的内容"})
+        await self.emit("quoted-op", "明早八点提醒我带伞", message_type="103")
+        self.assertFalse(self.reminder_tasks())
+        self.assertIsNone(self.hub.notebook.snapshot()["page"])
 
     async def test_notebook_native_commands_private_no_echo_to_history(self):
         self.cfg.qq_private_merge_ms = 300

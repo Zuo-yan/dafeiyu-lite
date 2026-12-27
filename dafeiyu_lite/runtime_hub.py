@@ -2783,6 +2783,7 @@ class RuntimeHub:
                     pair = group_pair(self.config)
                     backend_scope = "sandbox:preview" if preview else scope_key
                     memory_started = time.perf_counter()
+                    source_quoted = bool(ref_msg_id or ref_raw_text)
                     quoted_ref = self.store.lookup_ref(scope_key, ref_msg_id) if ref_msg_id else None
                     # 被要求不记的消息仅保留空引用以拦截重复投递。QQ 附带的引用原文也不能重新带回它。
                     if quoted_ref and (not quoted_ref.content and not quoted_ref.image_note
@@ -2800,7 +2801,7 @@ class RuntimeHub:
 
                     personal_text = bool(
                         verified_owner and scope_type == "private" and not indirect_input
-                        and not (ref_msg_id or ref_raw_text or images or image_status != "none")
+                        and not (source_quoted or images or image_status != "none")
                         and safe_detail(text)
                     )
                     vocabulary = (self.notebook.vocabulary(scope_key, text if personal_text else "")
@@ -3599,8 +3600,9 @@ class RuntimeHub:
                         content=text,
                         image_note=image_note,
                         media_files=archived_media,
+                        # 群聊线索仅限制模型写回。日记只索引主人这一句，仍服从调用方的禁记策略。
                         diary_stamp=(today_str, user_dt_now.strftime("%H:%M"))
-                        if personal_text and allow_memory and diary_material(text) else None,
+                        if personal_text and write_policy and diary_material(text) else None,
                         message_refs=qq_refs,
                         exclude_recall=indirect_input,
                     )

@@ -94,6 +94,7 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
         self.book.snapshot()
         for day in ("2026-06-14", "2026-06-14", "2026-06-15"):
             self.say("稳稳拿下", day=day)
+            self.say("看到了今年第一场雪", day=day)
         self.assertEqual(self.book.snapshot()["suggestions"], ["稳稳拿下"])
         self.assertFalse(self.book.vocabulary(OWNER, "稳稳拿下").note)
         self.teach("口头禅 稳稳拿下")

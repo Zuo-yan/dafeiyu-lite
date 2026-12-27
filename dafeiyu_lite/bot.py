@@ -818,7 +818,9 @@ class DafeiyuLiteClient(botpy.Client):
                     sender_id=item.sender_id, sender_label=item.sender_label, is_owner=item.is_owner,
                     text=effective_text, images=tuple(images), image_status=image_status,
                     msg_id=item.msg_id, ref_msg_id=ref_msg_id, ref_raw_text=item.ref_raw_text,
-                    qq_refs=qq_refs, indirect_input=kind != "text" or (quoted and not merged_text),
+                    qq_refs=qq_refs,
+                    # 某些 103 引用只有标记，缺少原文和编号。仍不能当成主人独立输入。
+                    indirect_input=kind != "text" or (quoted and (not merged_text or not (ref_msg_id or item.ref_raw_text))),
                     # 图片（含下载失败）由 chat_turn 逐轮禁写，不改变整个会话的权限。
                     turn_trace=trace,
                     persist_turns=True,

@@ -28,6 +28,7 @@ _PHRASE = re.compile(r"^(?:我的)?口头禅(?:是|[：: ])(.+)$")
 _FORGET = re.compile(r"^(?:忘掉|删除|忘记)(?:我的)?(黑话|称呼|口头禅)[：: ]*(.*)$")
 _DAY = re.compile(r"^(?:看看|翻翻|看|读一下|读读)?(?:我的|咱们的)?(今天|昨天|前天|\d{4}-\d{2}-\d{2})?的?(?:私聊)?日记$")
 _LIST = {"看看词典", "看看黑话", "看看我们的黑话", "私聊词典"}
+_DATED_PHRASE = re.compile(r"今天|昨天|明天|今年|去年|刚才|刚刚|第[一二三四五六七八九十0-9]+次|[0-9]+[年月日点]")
 _STOP = re.compile(r"^(?:比如|帮我|请问|假如|如果|转述|翻译|复述|提醒我|设置提醒|你能|帮忙|给我|讲个|你觉得|看看|帮我记|记住)|[？?]")
 
 
@@ -221,7 +222,8 @@ class PrivateNotebook:
                ) GROUP BY content HAVING count(*)>=3 AND count(DISTINCT day)>=2
                ORDER BY count(*) DESC LIMIT 12""", (scope,),
         )
-        return [r[0] for r in rows if diary_material(r[0]) and _plain(r[0]).casefold() not in existing][:3]
+        return [r[0] for r in rows if diary_material(r[0]) and not _DATED_PHRASE.search(r[0])
+                and _plain(r[0]).casefold() not in existing][:3]
 
     def change(self, payload: dict, *, from_chat: bool = False) -> str:
         scope = self._owner()
