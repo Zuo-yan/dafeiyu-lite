@@ -1568,7 +1568,7 @@
           <div class="mem-graph-section">
             <div class="mem-graph-sec-head">
               <strong>实体档案卡与待蒸馏主题组</strong>
-              <span id="mem-graph-budget-meta" class="muted tabular">O(1) 动态预算 ≤ 480 字</span>
+              <span id="mem-graph-budget-meta" class="muted tabular">非置顶记忆目标 480 字</span>
             </div>
             <div id="mem-dossiers-list" class="backup-list">
               <div class="empty-state">暂无已蒸馏实体档案卡，达到碎片阈值后将闲时自动生成或点击上方一键蒸馏</div>
@@ -1779,6 +1779,10 @@
                 <input id="gr-top-k" class="input tabular" type="number" min="1" max="25" />
               </div>
               <div>
+                <label class="field-label" for="gr-memory-chars">非置顶记忆目标字数（180 ~ 1600）</label>
+                <input id="gr-memory-chars" class="input tabular" type="number" min="180" max="1600" value="480" />
+              </div>
+              <div>
                 <label class="field-label" for="gr-max-stk">每轮候选表情包上限（3 ~ 30）</label>
                 <input id="gr-max-stk" class="input tabular" type="number" min="3" max="30" />
               </div>
@@ -1815,6 +1819,20 @@
                   <strong>Codex 线程增量（试用）</strong>
                 </div>
                 <span class="ftc-desc">需开启长窗口增量。默认关闭，每个 Codex 线程最多生成 16 次。</span>
+              </label>
+              <label class="feature-toggle-card">
+                <div class="ftc-head">
+                  <input id="gr-adaptive-memory" type="checkbox" checked />
+                  <strong>按话题分配记忆</strong>
+                </div>
+                <span class="ftc-desc">短聊少带背景，追问、纠错和看图保留完整预算。首条记忆保持完整，置顶档案另计。</span>
+              </label>
+              <label class="feature-toggle-card">
+                <div class="ftc-head">
+                  <input id="gr-adaptive-window" type="checkbox" />
+                  <strong>响应变慢时提前换窗</strong>
+                </div>
+                <span class="ftc-desc">试用，需开启增量。窗口过半且同模型短回复的首段连续变慢时才考虑换窗。图片和追问优先保留上下文。</span>
               </label>
               <label class="feature-toggle-card">
                 <div class="ftc-head">

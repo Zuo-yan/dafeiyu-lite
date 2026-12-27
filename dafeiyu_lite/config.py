@@ -71,6 +71,9 @@ PERSISTED_FIELDS = (
     "strict_tos_mode",
     "max_turns",
     "top_k_memories",
+    "memory_prompt_char_budget",
+    "adaptive_memory_enabled",
+    "adaptive_window_enabled",
     "media_link_window_sec",
     "qq_private_merge_ms",
     "qq_group_merge_ms",
@@ -364,6 +367,8 @@ class AppConfig:
     memory_conflict_threshold: float = 0.78
     memory_auto_reconcile_enabled: bool = True
     memory_prompt_char_budget: int = 480
+    adaptive_memory_enabled: bool = True
+    adaptive_window_enabled: bool = False
     entity_dossier_min_items: int = 4
     sticker_vector_enabled: bool = True
     api_failover_enabled: bool = True

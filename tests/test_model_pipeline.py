@@ -337,6 +337,34 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("枫叶小挂件", str(self.embed_calls))
         self.assertEqual(len(self.store.list_memories(ROOM)), 1)
 
+    async def test_slow_window_waits_for_normal_turn_and_rotates_with_full_context(self):
+        config = self.hub.update_guardrails({"adaptive_window_enabled": True, "window_max_turns": 12,
+                                             "memory_prompt_char_budget": 600})
+        self.assertTrue(config["adaptive_window_enabled"])
+        self.assertEqual(config["memory_prompt_char_budget"], 600)
+        self.store.add_memory(OWNER, "猫咪叫小棉花", pinned=True)
+        await self.turn("在吗")
+        first = self.wire.session_no
+        backend = self.hub.backend
+        meta = backend._session_meta[OWNER]
+        meta.turns_in_window = 7
+        # 注入合成首段时钟；本地假服务的真实返回过快，不作为延迟证据。
+        for ms in [300, 350, 300, 1900, 2100, 2000]:
+            backend.observe_draft(OWNER, meta.model_id, dict(stage="draft", mode="delta", ok=True,
+                                                            chars=100, first_text_ms=ms))
+        detail = await self.turn("我上次说的话你还记得吗")
+        self.assertEqual(detail["window"]["mode"], "delta")
+        self.assertEqual(detail["window"]["budget_chars"], 600)
+        self.assertEqual(self.wire.session_no, first)
+        backend.observe_draft(OWNER, meta.model_id, dict(stage="draft", mode="delta", ok=True,
+                                                        chars=100, first_text_ms=1900))
+        ordinary = await self.turn("早呀")
+        self.assertTrue(ordinary["window"]["early_rotation"])
+        self.assertEqual(ordinary["window"]["mode"], "full")
+        self.assertGreater(self.wire.session_no, first)
+        self.assertIn("猫咪叫小棉花", self.wire.prompts[-1])
+        self.assertEqual((await self.turn("在吗"))["window"]["mode"], "delta")
+
     async def test_fts_overlaps_embedding_and_rechecks_active_ids(self):
         self.cfg.group_memory_to_private = False
         old = self.store.add_memory(OWNER, "奶茶只加芋圆")

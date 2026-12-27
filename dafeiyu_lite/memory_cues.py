@@ -312,7 +312,7 @@ def pack_memory_budget(
     max_sonnet: int = 2,
     max_per_subject: int = 3,
 ) -> list:
-    """严格 O(1) 动态记忆打包器：实体档案卡优先 + 同主体多样性上限 + 总字符硬预算。"""
+    """实体档案卡优先，控制同主体占比。首条允许完整保留，避免截断否定和限制条件。"""
     if not memories or max_items <= 0:
         return []
 

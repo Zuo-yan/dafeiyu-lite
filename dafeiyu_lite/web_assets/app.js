@@ -1873,6 +1873,12 @@ function metricTraceHtml(t) {
     tags.push(({ casual: '闲聊', standard: '常规', deep: '深度' })[t.route] || '固定');
     tags.push((t.window === 'delta' ? '增量首稿' : '完整首稿') + ' ' + t.prompt_chars + ' 字符');
     tags.push(t.fast_path ? '闲聊快速回复' : `记忆 ${t.memories} 条 · 片段召回 ${t.episodes} / 发送 ${t.sent_episodes} · 检索 ${t.recall_ms} ms`);
+    if (t.parallel_fts) tags.push('全文与向量并行');
+    if (t.budget_chars) {
+      const tier = ({ compact: '精简', normal: '日常', detail: '详细', fixed: '固定' })[t.budget_mode];
+      tags.push((tier || '非置顶') + '目标 ' + t.budget_chars + ' 字 / ' + t.budget_items + ' 条');
+    }
+    if (t.early_rotation) tags.push('首段变慢，已提前换窗');
     if (t.plugin_ms > 0) tags.push(`拓展 ${t.plugin_ms} ms`);
   }
   const main = t.usage_totals?.main;
@@ -2447,7 +2453,7 @@ function renderMemoryGraphAndDossiers(gd) {
   if ($('mem-graph-dossiers')) $('mem-graph-dossiers').textContent = String(dossiers.length);
   if ($('mem-graph-ready')) $('mem-graph-ready').textContent = String(readyGroups.length);
   if ($('mem-graph-indexed-meta')) $('mem-graph-indexed-meta').textContent = `已入图 ${indexedCnt} 条活跃记忆`;
-  if ($('mem-graph-budget-meta')) $('mem-graph-budget-meta').textContent = `O(1) 动态预算 ≤ ${budgetChars} 字`;
+  if ($('mem-graph-budget-meta')) $('mem-graph-budget-meta').textContent = ((gd.adaptive ? '按话题分配' : '固定预算') + ' · 非置顶目标 ' + budgetChars + ' 字');
   if ($('mem-graph-summary-badge')) {
     $('mem-graph-summary-badge').textContent = `${edgesCnt} 边 · ${entitiesCnt} 实体 · ${dossiers.length} 张实体卡`;
     $('mem-graph-summary-badge').className = `badge tabular ${edgesCnt > 0 ? 'ok' : 'gemini'}`;
@@ -3674,6 +3680,9 @@ function applyGuardrailFields(g) {
   $('gr-max-hour').value = g.max_requests_per_hour;
   $('gr-max-turns').value = g.max_turns;
   $('gr-top-k').value = g.top_k_memories;
+  $('gr-memory-chars').value = g.memory_prompt_char_budget ?? 480;
+  $('gr-adaptive-memory').checked = g.adaptive_memory_enabled !== false;
+  $('gr-adaptive-window').checked = g.adaptive_window_enabled === true;
   $('gr-media-win').value = g.media_link_window_sec;
   $('gr-qq-private-ms').value = g.qq_private_merge_ms;
   $('gr-qq-group-ms').value = g.qq_group_merge_ms;
@@ -4219,6 +4228,9 @@ async function saveGuardrails() {
         max_requests_per_hour: Number($('gr-max-hour').value),
         max_turns: Number($('gr-max-turns').value),
         top_k_memories: Number($('gr-top-k').value),
+        memory_prompt_char_budget: Number($('gr-memory-chars').value),
+        adaptive_memory_enabled: $('gr-adaptive-memory').checked,
+        adaptive_window_enabled: $('gr-adaptive-window').checked,
         media_link_window_sec: Number($('gr-media-win').value),
         qq_private_merge_ms: Number($('gr-qq-private-ms').value),
         qq_group_merge_ms: Number($('gr-qq-group-ms').value),

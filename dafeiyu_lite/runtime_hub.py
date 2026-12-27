@@ -55,6 +55,7 @@ from .memory_backup import (
 )
 from .config import AppConfig, PACKAGE_ROOT, clamp_setting
 from .context_budget import condense_tool, head_tail
+from .context_policy import recall_budget
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .dynamic_router import (
     DynamicRoutePlan,
@@ -776,6 +777,10 @@ class RuntimeHub:
             restore_turns=restore_turns,
         )
 
+    def _window_turn_limit(self) -> int:
+        cap = self.config.window_max_turns
+        return min(16, cap) if self.config.backend == "codex_app_server" else cap
+
     def get_memory_lifecycle_status(self, scope_key: str) -> dict:
         summary = self.store.get_session_summary(scope_key)
         vol = self.store.scope_memory_volume(scope_key, exclude_pinned=True)
@@ -806,7 +811,7 @@ class RuntimeHub:
             "window": {
                 **sess_snap,
                 "max_tokens": self.config.window_max_tokens,
-                "max_turns": self.config.window_max_turns,
+                "max_turns": self._window_turn_limit(),
                 "max_age_hours": self.config.window_max_age_hours,
                 "incremental_enabled": self.config.incremental_window_enabled,
             },
@@ -865,6 +870,7 @@ class RuntimeHub:
                     )[:8]
                 ],
                 "budget_chars": int(self.config.memory_prompt_char_budget),
+                "adaptive": self.config.adaptive_memory_enabled,
                 "dossier_min_items": int(self.config.entity_dossier_min_items),
             },
             "inactive_counts": self.store.count_inactive_memories(scope_key),
@@ -1411,10 +1417,15 @@ class RuntimeHub:
                 setattr(self.config, field_name, round(clamp_setting(field_name, float(payload[field_name])), 3))
         if "incremental_window_enabled" in payload:
             self.config.incremental_window_enabled = bool(payload["incremental_window_enabled"])
-        for key in ("codex_incremental_enabled", "continuation_delta_enabled"):
+        if "memory_prompt_char_budget" in payload:
+            self.config.memory_prompt_char_budget = clamp_setting(
+                "memory_prompt_char_budget", int(payload["memory_prompt_char_budget"])
+            )
+        for key in ("codex_incremental_enabled", "continuation_delta_enabled",
+                    "adaptive_memory_enabled", "adaptive_window_enabled"):
             if key in payload:
                 if type(payload[key]) is not bool:
-                    raise ValueError("增量开关必须是布尔值")
+                    raise ValueError("上下文开关必须是布尔值")
                 setattr(self.config, key, payload[key])
         if "window_max_tokens" in payload:
             self.config.window_max_tokens = clamp_setting("window_max_tokens", int(payload["window_max_tokens"]))
@@ -2161,6 +2172,9 @@ class RuntimeHub:
             "incremental_window_enabled": self.config.incremental_window_enabled,
             "codex_incremental_enabled": self.config.codex_incremental_enabled,
             "continuation_delta_enabled": self.config.continuation_delta_enabled,
+            "adaptive_memory_enabled": self.config.adaptive_memory_enabled,
+            "adaptive_window_enabled": self.config.adaptive_window_enabled,
+            "memory_prompt_char_budget": self.config.memory_prompt_char_budget,
             "window_max_tokens": self.config.window_max_tokens,
             "window_max_turns": self.config.window_max_turns,
             "window_max_age_hours": self.config.window_max_age_hours,
@@ -2945,16 +2959,23 @@ class RuntimeHub:
                         if preflight_dec.used and preflight_dec.need_web_search and allow_native_search:
                             suggest_web_search = True
 
-                    # 严格 O(1) 动态记忆预算打包：实体档案卡优先 + 同主体多样性上限 + 总字符硬预算
-                    budget = self.config.top_k_memories
+                    # 置顶档案独立常驻。短聊收紧可选背景，追问、纠错和媒体轮保留完整预算。
+                    window = self.backend.get_session_snapshot(backend_scope)
+                    pressure = bool(window.get("warm") and (
+                        int(window.get("tokens") or 0) * 4 >= self.config.window_max_tokens * 3
+                        or int(window.get("turns_in_window") or 0) * 4 >= self._window_turn_limit() * 3
+                    ))
+                    budget = recall_budget(
+                        search_query, items=self.config.top_k_memories, chars=self.config.memory_prompt_char_budget,
+                        adaptive=self.config.adaptive_memory_enabled, trivial=memory_fast_path,
+                        rich_input=bool(quote or images or image_status != "none"), pressure=pressure,
+                    )
                     pool = list({m.id: m for m in [*recalled, *hybrid_cands]}.values())
                     recalled = pack_memory_budget(
-                        pool,
-                        max_items=budget,
-                        max_chars=int(getattr(self.config, "memory_prompt_char_budget", 480)),
-                        max_sonnet=max(0, min(2, budget - 1)),
-                        max_per_subject=3,
+                        pool, max_items=budget.items, max_chars=budget.chars,
+                        max_sonnet=budget.sonnets, max_per_subject=3,
                     )
+                    trace.update(budget_mode=budget.mode, budget_chars=budget.chars, budget_items=budget.items)
 
                     # 动态模型路由、思考强度自适配与低额度省电降档（agy_acp 生效，优先叠加于三级容灾链之前）
                     dyn_plan = DynamicRoutePlan(
@@ -3172,6 +3193,7 @@ class RuntimeHub:
 
                     # 两阶段 L3 情景展开门控：仅在明确追问旧事/续聊或引用旧消息时展开完整 350 字原文，其余用 85 字极简线索索引
                     expand_episodes = bool(quoted_ref is not None or wants_episode_detail(search_query))
+
                     def can_reuse(model: str) -> bool:
                         return self.config.incremental_window_enabled and self.backend.has_warm_session(
                             backend_scope, target_model=model, persona_hash=persona_hash,
@@ -3231,6 +3253,19 @@ class RuntimeHub:
                             allow_mood_op=self.life.is_enabled(),
                         )
                         is_warm = not reset_prompt and can_reuse(cand_model)
+                        # 只在新一轮普通消息前评估。图片、引用、追问和同轮续答继续使用原窗口。
+                        early = bool(
+                            is_warm and self.config.adaptive_window_enabled
+                            and isinstance(self.backend, WindowBackend)
+                            and not (expand_episodes or quote or images or image_status != "none"
+                                     or budget.mode == "detail" or suggest_web_search)
+                            and self.backend.should_rotate_early(
+                                backend_scope, cand_model, max_turns=self._window_turn_limit(),
+                                max_tokens=self.config.window_max_tokens,
+                            )
+                        )
+                        if early:
+                            is_warm = False
                         if is_warm:
                             inj_mem_ids, _ = self.backend.get_session_injected_ids(backend_scope)
                             delta_state = self.backend.get_session_delta_state(backend_scope)
@@ -3279,7 +3314,7 @@ class RuntimeHub:
                             res, sent_bundle, used_delta_window = await self._generate_stage(
                                 stage="draft", context=full_args, model=cand_model, scope=backend_scope,
                                 images=images, aliases=valid_aliases, delta=delta_bundle, marker=marker(),
-                                reset=reset_prompt or (self.config.backend == "agy_acp"
+                                reset=reset_prompt or early or (self.config.backend == "agy_acp"
                                                        and self.config.incremental_window_enabled and not is_warm),
                             )
                             sent_prompt_chars = len(sent_bundle.prompt_text)
@@ -3302,6 +3337,11 @@ class RuntimeHub:
                                 runtime_sig=runtime_sig,
                             )
                             draft_marker = marker()
+                            trace["early_rotation"] = early
+                            if (used_delta_window and self.config.adaptive_window_enabled
+                                    and isinstance(self.backend, WindowBackend) and trace["calls"]
+                                    and not (res.integration_op or res.web_search_queries or suggest_web_search)):
+                                self.backend.observe_draft(backend_scope, res.model_name, trace["calls"][-1])
                             if not preview:
                                 self._prompt_scopes[backend_scope] = persona_hash
                                 if len(self._prompt_scopes) > 128:
@@ -3820,6 +3860,9 @@ class RuntimeHub:
                     },
                     "window": {
                         "mode": "delta" if used_delta_window else "full",
+                        "early_rotation": trace["early_rotation"],
+                        "budget_mode": budget.mode,
+                        "budget_chars": budget.chars,
                         "turns_in_window": self.backend.get_session_snapshot(scope_key).get("turns_in_window", 1),
                         "tokens": self.backend.get_session_snapshot(scope_key).get("tokens", 0),
                         "prompt_chars": sent_prompt_chars,

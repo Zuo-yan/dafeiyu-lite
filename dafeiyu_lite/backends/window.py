@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Iterable
 
+from ..context_policy import WindowTiming
 from ..persona import EpisodeMark
 from .base import LLMBackend, ReplyRequest
 
@@ -19,6 +20,7 @@ class SessionMeta:
     episode_marks: dict[int, EpisodeMark] = field(default_factory=dict, init=False)
     tokens: int = 0
     turns_in_window: int = 0
+    timing: WindowTiming = field(default_factory=WindowTiming, init=False)
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
     last_image_at: float = 0.0
@@ -46,6 +48,18 @@ class WindowBackend(LLMBackend):
             return {}
         return {"generation_index": meta.turns_in_window + 1,
                 "last_reported_tokens": meta.tokens or None}
+
+    def observe_draft(self, scope_key: str, model: str, call: dict) -> None:
+        meta = self._session_meta.get(scope_key)
+        if meta is not None and meta.model_id == model:
+            meta.timing.observe(model, call, now=time.monotonic())
+
+    def should_rotate_early(self, scope_key: str, model: str, *, max_turns: int, max_tokens: int) -> bool:
+        meta = self._session_meta.get(scope_key)
+        if (not meta or meta.model_id != model or time.time() - meta.last_image_at < 180
+                or (meta.turns_in_window * 2 < max_turns and meta.tokens * 2 < max_tokens)):
+            return False
+        return meta.timing.slowing(model, now=time.monotonic())
 
     def window_changed(self, req: ReplyRequest) -> bool:
         return req.expected_window is not None and self.session_marker(req.scope_key) is not req.expected_window
