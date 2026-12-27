@@ -1,14 +1,14 @@
 # 大肥鱼轻量单服务版 (`dafeiyu-lite`)
 
-- **当前版本**：`0.48.1`
+- **当前版本**：`0.48.2`
 - **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `Google AI Plan` 与 `OpenAI GPT Plan`）
 - **内置控制台**：`http://127.0.0.1:18080/`（默认仅监听本机回环，通过 SSH 隧道或可选 Caddy Unix Socket 鉴权代理访问）
 
-本项目围绕 QQ 官方机器人接口的能力边界设计，聚焦单服务轻量常驻：内置短期上下文与话题边界控制、SQLite FTS5 相关性记忆检索与纠错、双向引用消息还原、30 秒同群同人图文聚合、48 张「大肥鱼专属」静/动图表情包库以及本地集成的「肥鱼海屿手账」二次元萌系手账风 WebUI 控制台。
+本项目围绕 QQ 官方机器人接口的能力边界设计，聚焦单服务轻量常驻：内置短期上下文与话题边界控制、SQLite FTS5 相关性记忆检索与纠错、双向引用消息还原、30 秒同群同人图文聚合、49 张「大肥鱼专属」静/动图表情包库以及本地集成的「肥鱼海屿手账」海边毛玻璃与鱼缸主题 WebUI 控制台。
 
 ---
 
-## 1. 核心能力 (`v0.48.1`)
+## 1. 核心能力 (`v0.48.2`)
 
 1. **双官方协议后端运行时热切换（Google AI Plan / OpenAI GPT Plan）**：
    - `agy_acp`（Google AI Plan · 官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
@@ -17,8 +17,8 @@
    - 内置 `data/stickers/` 表情包图片资产与 `data/stickers_manifest.json` 元数据种子清单；
    - 首次启动时由 `dafeiyu_lite/sticker_seed.py` 幂等导入至 SQLite FTS5 索引（仅补充缺失别名，绝不覆盖你在 WebUI 中修改过的标签与启停状态），支持按对话语境检索、最近轮次防复读冷却及 QQ 官方 `file_type=1` 富媒体直发。
 3. **内置可定制 WebUI（`http://127.0.0.1:18080/`）**：
-   - 「Google Workspace / Gemini M3 官方工作台」界面（参考 Apache-2.0 协议开源项目 [`material-components/material-web`](https://github.com/material-components/material-web)，浅色 `#F0F4F9` 外壳嵌 `#FFFFFF` 圆角画布 / 深色 `#131314` 外壳嵌 `#1B1C1D` 画布，Google 官方蓝 `#0B57D0` / 天蓝激活胶囊 `#C2E7FF`，配备可折叠左侧导航抽屉、顶栏居中宽药丸搜索栏、Google 四色环头像与三态深浅色零闪烁切换），集成 33 段透明背景 VP9 动作动画（精选自 MIT 协议开源项目 [`PC2005-cloud/dsh-pet`](https://github.com/PC2005-cloud/dsh-pet)，详见 `dafeiyu_lite/web_assets/pet/CREDITS.md`），采用 A/B 双 `<video>` 零闪烁无缝缓冲驱动「潮汐小岛上的大肥鱼」活体桌宠（踏浪出游、跳回小岛、8 种即兴表演动作、连戳情绪升级链、三段式睡眠状态机、配额档位钱袋联动、过阻尼弹簧拖拽与速度倾斜抛掷、右键快捷互动菜单及 Safari/WebKit 自动静态降级防黑底）；
-   - 公网控制台登录页（`/_login`）采用「海屿晴空手账绘本风」全屏 2D 交互场景（支持桌面端/移动端 RPG 跟随镜头、左侧清泉池与右侧鲜奶池双液体区分舀取、古井干/半/满及奶蓝混色状态、伴随悬浮木桶与南北双朝向倒水、服务端 `LOGIN_ROUTES` 白名单分支路由、Flow Music 生成的传送短音效以及清透海蓝/奶白双主题暗道过场，同时完整保留原生表单降级与严格 `scrypt` / `__Host-dafeiyu-session` 安全鉴权）；
+   - 「肥鱼海屿手账 × 海边毛玻璃与鱼缸」工作台界面（在 Material Design 3 布局骨架上叠加通透海边毛玻璃、移动端底栏/抽屉毛玻璃与双层前玻璃水波鱼缸视觉覆写，浅色/深色三态零闪烁切换），集成 33 段透明背景 VP9 动作动画（精选自 MIT 协议开源项目 [`PC2005-cloud/dsh-pet`](https://github.com/PC2005-cloud/dsh-pet)，详见 `dafeiyu_lite/web_assets/pet/CREDITS.md`），采用 A/B 双 `<video>` 零闪烁无缝缓冲驱动「鱼缸里的大肥鱼」活体桌宠（爬出鱼缸出游、点缸叫回、8 种即兴表演动作、连戳情绪升级链、三段式睡眠状态机、配额档位钱袋联动、过阻尼弹簧拖拽与速度倾斜抛掷、右键快捷互动菜单及 Safari/WebKit 自动静态降级防黑底）；
+   - 公网控制台登录页（`/_login`）采用分时段海滩动态封面与循环视频（晨曦 / 碧海晴空 / 橘子海湾 / 提灯月湾，支持 `?scene=dawn|day|sunset|evening|midnight` 预览，`/_cover/` 路由直出静态资源，严格保留 `scrypt` / `__Host-dafeiyu-session` 安全鉴权）；
    - 精准本地托管 Claude / OpenAI / Gemini 御三家品牌图标、执勤手账护栏摘要卡、双地时空同步与同心双环配额仪表盘；
    - **私聊手账**只用于绑定主人的 QQ 私聊。试试「以后叫我小岚」「以后我说充电就是出去散步」「口头禅 稳稳拿下」「看看词典」「忘掉黑话 充电」。词义只辅助当前私聊理解和本地检索。跨日反复说的短句可以在手账确认后加入词典。
    - 按主人当地日期用原话整理早、午、晚片段，可以说「看看昨天的日记」或「看看2026-12-01的日记」。只为开启期间的新发言建索引，过滤引用、附件及禁记内容。删除源对话后片段不再展示，移除片段不删除原聊天。词典和日记可分别暂停，数据在本地 SQLite，整理不调用额外模型。

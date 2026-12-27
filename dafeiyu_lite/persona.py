@@ -64,8 +64,14 @@ def sanitize_qq_plain_text(text: str) -> str:
 
 
 def load_persona_text(path: Path) -> str:
-    """读取清洗后的纯文本人设卡。"""
-    return Path(path).read_text(encoding="utf-8").strip()
+    """读取清洗后的纯文本人设卡；缺失时自动回退同目录 `.example` 公开模板。"""
+    p = Path(path)
+    if p.is_file():
+        return p.read_text(encoding="utf-8").strip()
+    example = p.with_name(f"{p.stem}.example{p.suffix}")
+    if example.is_file():
+        return example.read_text(encoding="utf-8").strip()
+    raise FileNotFoundError(p)
 
 
 def load_reply_schema(path: Path) -> dict:

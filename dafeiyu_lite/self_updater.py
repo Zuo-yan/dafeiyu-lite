@@ -1123,7 +1123,7 @@ class SelfUpdater:
         if node_bin and web_dir.is_dir():
             js_files = [
                 web_dir / fn
-                for fn in ("app.js", "navigation.js", "pet.js", "login.js")
+                for fn in ("app.js", "navigation.js", "pet.js", "notebook.js", "reminders.js")
                 if (web_dir / fn).is_file()
             ]
             js_ok = True

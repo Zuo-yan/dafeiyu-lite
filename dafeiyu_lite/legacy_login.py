@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import os
@@ -36,7 +37,7 @@ _SCENES = {
 _ALLOWED_COVERS = frozenset(
     f"login_{slot}{suffix}"
     for slot in _SCENES
-    for suffix in ("_pc.jpg", "_mobile.jpg", ".jpg", ".mp4")
+    for suffix in ("_pc.jpg", ".jpg", ".mp4")
 )
 
 
@@ -303,9 +304,15 @@ class ConsoleAuth:
     @staticmethod
     def login_page(feedback: str = "", *, status: int = 200, scene_override: str = "") -> web.Response:
         slot, scene_label, scene_en, bg1, accent, btn1, btn2, pos_desktop, pos_mobile = _current_scene(scene_override)
-        img_name = f"login_{slot}_pc.jpg" if _cover_asset_path(f"login_{slot}_pc.jpg") else f"login_{slot}.jpg"
+        media_slot = slot
+        img_name = f"login_{media_slot}_pc.jpg" if _cover_asset_path(f"login_{media_slot}_pc.jpg") else f"login_{media_slot}.jpg"
+        vid_name = f"login_{media_slot}.mp4"
+        if _cover_asset_path(img_name) is None and _cover_asset_path(vid_name) is None and media_slot != "evening":
+            # 无独立封面素材的时段（如 ?scene=midnight）自动回退入夜海湾素材
+            media_slot = "evening"
+            img_name = f"login_{media_slot}_pc.jpg" if _cover_asset_path(f"login_{media_slot}_pc.jpg") else f"login_{media_slot}.jpg"
+            vid_name = f"login_{media_slot}.mp4"
         has_img = _cover_asset_path(img_name) is not None
-        vid_name = f"login_{slot}.mp4"
         has_vid = _cover_asset_path(vid_name) is not None
 
         parts: list[str] = []
@@ -318,12 +325,12 @@ class ConsoleAuth:
                 f'autoplay muted loop playsinline preload="auto" aria-hidden="true"></video>'
             )
         cover_tag = "\n".join(parts)
-        message = f'<p class="feedback" role="alert">{feedback}</p>' if feedback else ""
-        html = (
+        message = f'<p class="feedback" role="alert">{html.escape(feedback)}</p>' if feedback else ""
+        page_html = (
             LOGIN_PAGE
             .replace("__COVER_TAG__", cover_tag)
-            .replace("__SCENE_LABEL__", scene_label)
-            .replace("__SCENE_EN__", scene_en)
+            .replace("__SCENE_LABEL__", html.escape(scene_label))
+            .replace("__SCENE_EN__", html.escape(scene_en))
             .replace("__BG1__", bg1)
             .replace("__ACCENT__", accent)
             .replace("__BTN1__", btn1)
@@ -333,7 +340,7 @@ class ConsoleAuth:
             .replace("__FEEDBACK__", message)
         )
         result = web.Response(
-            text=html,
+            text=page_html,
             content_type="text/html", charset="utf-8", status=status,
         )
         if status == 429:
@@ -342,7 +349,7 @@ class ConsoleAuth:
 
     async def login(self, request: web.Request) -> web.StreamResponse:
         if self.valid_session(request.cookies.get(COOKIE, "")):
-            return web.HTTPSeeOther("/")
+            raise web.HTTPSeeOther("/")
         scene_override = request.query.get("scene", "").strip().lower()
         if request.method == "GET":
             return self.login_page(scene_override=scene_override)
@@ -379,7 +386,7 @@ class ConsoleAuth:
             COOKIE, f"{expiry}.{signature}", max_age=SESSION_SECONDS,
             secure=True, httponly=True, samesite="Strict", path="/",
         )
-        return result
+        raise result
 
     def middleware(self):
         @web.middleware

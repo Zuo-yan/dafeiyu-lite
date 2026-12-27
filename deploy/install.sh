@@ -127,6 +127,12 @@ else
     echo "保留已有 ${ENV_FILE}（未覆盖）。"
 fi
 
+if [[ ! -f "$INSTALL_DIR/data/persona_v2.md" && -f "$INSTALL_DIR/data/persona_v2.example.md" ]]; then
+    cp "$INSTALL_DIR/data/persona_v2.example.md" "$INSTALL_DIR/data/persona_v2.md"
+    chown "$DAFEIYU_USER:$DAFEIYU_USER" "$INSTALL_DIR/data/persona_v2.md"
+    echo "已从 data/persona_v2.example.md 初始化 data/persona_v2.md。"
+fi
+
 echo "[4/6] 安装 systemd 服务与内存护栏配置..."
 mkdir -p /etc/systemd/system/dafeiyu-lite.service.d
 python3 - "$INSTALL_DIR/deploy/systemd/dafeiyu-lite.service.template" "/etc/systemd/system/dafeiyu-lite.service" "$DAFEIYU_USER" "$INSTALL_DIR" "$USER_HOME" <<'PY'

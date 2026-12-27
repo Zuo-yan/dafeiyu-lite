@@ -93,16 +93,12 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(re.search(r"\son[a-z]+\s*=", body, re.IGNORECASE))
 
         expected_assets = {
-            "login.css": "text/css",
-            "login.js": "application/javascript",
-            "login_bg_courtyard.webp": "image/webp",
             "mascot_front.png": "image/png",
             "mascot_back.png": "image/png",
             "mascot_side.png": "image/png",
             "sprite_run.webp": "image/webp",
             "sprite_idle.webp": "image/webp",
             "sprite_float.webp": "image/webp",
-            "portal_whoosh.mp3": "audio/mpeg",
             "changelog.json": "application/json",
         }
         etags: dict[str, str] = {}
@@ -125,30 +121,50 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_ver.status, 200)
         self.assertTrue(r_ver.headers.get("Content-Type", "").startswith("image/webp"))
 
-        bg_etag = etags["login_bg_courtyard.webp"]
+        mascot_etag = etags["mascot_front.png"]
         r_304 = await self.client.get(
-            f"/_login/assets/login_bg_courtyard.webp?v={__version__}",
-            headers={**self._pub_headers(), "If-None-Match": bg_etag},
+            f"/_login/assets/mascot_front.png?v={__version__}",
+            headers={**self._pub_headers(), "If-None-Match": mascot_etag},
         )
         self.assertEqual(r_304.status, 304)
-        self.assertEqual(r_304.headers.get("ETag"), bg_etag)
+        self.assertEqual(r_304.headers.get("ETag"), mascot_etag)
         self.assertEqual(await r_304.read(), b"")
 
         r_200 = await self.client.get(
-            f"/_login/assets/login_bg_courtyard.webp?v={__version__}",
+            f"/_login/assets/mascot_front.png?v={__version__}",
             headers={**self._pub_headers(), "If-None-Match": 'W/"mismatch-etag"'},
         )
         self.assertEqual(r_200.status, 200)
         self.assertGreater(len(await r_200.read()), 0)
 
-        mp3_etag = etags["portal_whoosh.mp3"]
-        r_mp3_304 = await self.client.get(
-            f"/_login/assets/portal_whoosh.mp3?v={__version__}",
-            headers={**self._pub_headers(), "If-None-Match": mp3_etag},
+        cl_etag = etags["changelog.json"]
+        r_cl_304 = await self.client.get(
+            f"/_login/assets/changelog.json?v={__version__}",
+            headers={**self._pub_headers(), "If-None-Match": cl_etag},
         )
-        self.assertEqual(r_mp3_304.status, 304)
-        self.assertEqual(r_mp3_304.headers.get("ETag"), mp3_etag)
-        self.assertEqual(await r_mp3_304.read(), b"")
+        self.assertEqual(r_cl_304.status, 304)
+        self.assertEqual(r_cl_304.headers.get("ETag"), cl_etag)
+        self.assertEqual(await r_cl_304.read(), b"")
+
+        # 校验海滩封面路由、midnight 兜底及 feedback HTML 转义
+        r_cov = await self.client.get("/_cover/login_day_pc.jpg", headers=self._pub_headers())
+        self.assertEqual(r_cov.status, 200)
+        self.assertTrue(r_cov.headers.get("Content-Type", "").startswith("image/jpeg"))
+        r_cov_missing = await self.client.get("/_cover/nonexistent.jpg", headers=self._pub_headers())
+        self.assertEqual(r_cov_missing.status, 404)
+        r_cov_post = await self.client.post("/_cover/login_day_pc.jpg", headers=self._pub_headers())
+        self.assertEqual(r_cov_post.status, 405)
+
+        r_mid = await self.client.get("/_login?scene=midnight", headers=self._pub_headers())
+        self.assertEqual(r_mid.status, 200)
+        mid_body = await r_mid.text()
+        self.assertIn("Starlit Dream", mid_body)
+        self.assertIn('/_cover/login_evening_pc.jpg', mid_body)
+        self.assertIn('/_cover/login_evening.mp4', mid_body)
+
+        escaped_html = self.auth.login_page("<script>alert(1)</script>").text
+        self.assertNotIn("<script>alert(1)</script>", escaped_html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", escaped_html)
 
     async def test_unauthenticated_access_and_path_traversal_blocked(self) -> None:
         for bad_path in (
@@ -178,10 +194,10 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
             await writer.wait_closed()
 
-        r_post = await self.client.post("/_login/assets/login.js", headers=self._pub_headers())
+        r_post = await self.client.post("/_login/assets/changelog.json", headers=self._pub_headers())
         self.assertEqual(r_post.status, 405)
 
-        r_del = await self.client.delete("/_login/assets/login.css", headers=self._pub_headers())
+        r_del = await self.client.delete("/_login/assets/mascot_front.png", headers=self._pub_headers())
         self.assertEqual(r_del.status, 405)
 
         r_root = await self.client.get("/", headers=self._pub_headers(), allow_redirects=False)

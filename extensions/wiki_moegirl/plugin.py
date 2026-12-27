@@ -25,7 +25,7 @@ from dafeiyu_lite.qq_media import image_extension
 
 logger = logging.getLogger(__name__)
 
-_USER_AGENT = "DafeiyuLiteBot/0.18 (https://github.com/Zuo-yan/dafeiyu-lite)"
+_USER_AGENT = "DafeiyuLiteBot/0.48 (https://github.com/lijial74-sudo/-)"
 _HEADERS = {
     "User-Agent": _USER_AGENT,
     "Accept-Language": "zh-CN,zh;q=0.9",

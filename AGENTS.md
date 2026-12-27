@@ -5,7 +5,7 @@ description: 大肥鱼轻量单服务 QQ 机器人 (dafeiyu-lite) 核心架构�
 # dafeiyu-lite 项目工程红线
 
 ## 1. 公网 Caddy CSP 与鉴权保护
-- 公网控制台（`https://dafeiyu.zuoyan.shop/`）启用严格 CSP（`default-src 'self'; img-src 'self' data:`）且反代至本地 WebUI。
+- 公网控制台（`https://dafeiyu.example.com/`）启用严格 CSP（`default-src 'self'; img-src 'self' data:`）且反代至本地 WebUI。
 - **严禁引入任何外部 CDN 资源**（字体、图标、JS/CSS 库均须内联或本地静态托管）。
 - **严禁使用 `blob:` / `URL.createObjectURL`** 做本地图片预览（手机端与公网会被 CSP 拦截），统一使用 `FileReader.readAsDataURL()`，后端图片格式校验优先以文件魔数 `image_extension()` 为准。
 - **严禁在 HTML/JS 中引入内联事件处理属性**（如 `onclick=`），统一通过 `addEventListener` 绑定。

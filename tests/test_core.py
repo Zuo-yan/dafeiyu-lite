@@ -37,6 +37,14 @@ from scripts.import_legacy_memories import import_all  # noqa: E402
 from scripts.import_legacy_stickers import ALIAS_MAP, import_exclusive_stickers  # noqa: E402
 
 
+def _copy_persona_fixture(dest: Path) -> None:
+    """复制正式人设或公开模板到临时测试路径（兼容全新克隆缺少私有 persona_v2.md）。"""
+    src = AppConfig().persona_path
+    if not src.is_file():
+        src = src.with_name(f"{src.stem}.example{src.suffix}")
+    shutil.copy2(src, dest)
+
+
 class CoreTests(unittest.TestCase):
     def test_antigravity_uses_selected_model_quota(self) -> None:
         usage = (
@@ -112,6 +120,14 @@ class CoreTests(unittest.TestCase):
         self.assertLess(byte_len, 1500, f"极简人设应小于 1500 字节，当前为 {byte_len}")
         for required in ("大肥鱼", "鲸鱼尾巴", "女仆小裙子"):
             self.assertIn(required, text)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            target = tmp_dir / "persona_v2.md"
+            example = tmp_dir / "persona_v2.example.md"
+            example.write_text("  示例人设模板  ", encoding="utf-8")
+            self.assertEqual(load_persona_text(target), "示例人设模板")
+            target.write_text("  自定义正式人设  ", encoding="utf-8")
+            self.assertEqual(load_persona_text(target), "自定义正式人设")
         for deprecated in (
             "file_download",
             "unified_tts_action",
@@ -444,7 +460,7 @@ class CoreTests(unittest.TestCase):
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
             )
-            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            _copy_persona_fixture(cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
 
             # 1) 严格个人合规校验
@@ -641,7 +657,7 @@ class CoreTests(unittest.TestCase):
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
             )
-            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            _copy_persona_fixture(cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
             hub.agy_model_catalog = {
                 "gemini-4-neon-low": "Gemini 4 Neon (Low)",
@@ -1084,7 +1100,7 @@ class CoreTests(unittest.TestCase):
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
             )
-            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            _copy_persona_fixture(cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
 
             async def _check() -> None:
@@ -1132,7 +1148,7 @@ class CoreTests(unittest.TestCase):
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
             )
-            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            _copy_persona_fixture(cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
 
             class _FlakyQuotaBackend:
@@ -1305,7 +1321,7 @@ class CoreTests(unittest.TestCase):
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
             )
-            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            _copy_persona_fixture(cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
             hub.store.add_memory("group:g_api", "历史记忆一条", source="legacy", now=100.0)
             hub.store.add_memory("group:g_api", "自主学习新梗一条", source="learned", now=200.0)
@@ -1515,7 +1531,7 @@ class CoreTests(unittest.TestCase):
                     codex_sandbox_dir=root / "runtime" / "codex",
                     post_review_mode="smart",
                 )
-                shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                _copy_persona_fixture(cfg.persona_path)
 
                 # 场景 1：smart 模式跳过极短寒暄；实质对话由 D2 检出问题后直接打回原主力模型自修 1 次
                 hub = RuntimeHub(cfg, load_persisted=False)
@@ -1661,7 +1677,7 @@ class CoreTests(unittest.TestCase):
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
             )
-            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            _copy_persona_fixture(cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
 
             async def _run() -> None:
@@ -1929,7 +1945,7 @@ class CoreTests(unittest.TestCase):
                     decision_enabled=True,
                     web_search_enabled=True,
                 )
-                shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                _copy_persona_fixture(cfg.persona_path)
                 hub = RuntimeHub(cfg, load_persisted=False)
                 m_voice = hub.store.add_memory("group:g_d2", "佐言偏好无糖冰美式", source="manual", now=10.0)
                 self.assertIsNotNone(m_voice)
@@ -2073,7 +2089,7 @@ class CoreTests(unittest.TestCase):
                 agy_sandbox_dir=root / "runtime" / "agy",
                 codex_sandbox_dir=root / "runtime" / "codex",
             )
-            shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+            _copy_persona_fixture(cfg.persona_path)
             hub = RuntimeHub(cfg, load_persisted=False)
 
             # 1) 验证 AI Studio / Vertex AI Express / Vertex AI 项目模式端点构造
@@ -4323,7 +4339,7 @@ class CoreTests(unittest.TestCase):
                     decision_enabled=False,
                     web_search_enabled=False,
                 )
-                shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                _copy_persona_fixture(cfg.persona_path)
                 hub = RuntimeHub(cfg, load_persisted=False)
 
                 # 1) 未启用任何插件时 trace 为空，status 返回 installed/enabled 计数
@@ -4599,7 +4615,7 @@ class CoreTests(unittest.TestCase):
                         decision_enabled=False,
                         web_search_enabled=False,
                     )
-                    shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                    _copy_persona_fixture(cfg.persona_path)
                     hub = RuntimeHub(cfg, load_persisted=False)
                     hub.cognition.maps.amap_base_url = origin
                     hub.cognition.maps.google_base_url = origin

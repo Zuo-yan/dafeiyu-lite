@@ -14,17 +14,13 @@ if str(PACKAGE_ROOT) not in sys.path:
 from dafeiyu_lite.config import AppConfig  # noqa: E402
 from dafeiyu_lite.storage import LiteStore  # noqa: E402
 
-DEFAULT_GROUP_JSON = Path(r"D:\GPT\Codex\2026-12-06\new-chat\work\qq-local\guowang-fuxian-memory.json")
-DEFAULT_PRIVATE_JSON = Path(r"D:\GPT\Codex\2026-12-06\new-chat\work\qq-local\dafeiyu-memory.json")
-
-
 def import_all(
     store: LiteStore,
     *,
     group_scope: str = "group:guowang_fuxian",
     private_scope: str = "private:owner",
-    group_json: Path = DEFAULT_GROUP_JSON,
-    private_json: Path = DEFAULT_PRIVATE_JSON,
+    group_json: Path,
+    private_json: Path,
 ) -> tuple[int, int]:
     """分别将旧群聊记忆与旧私聊记忆导入各自隔离作用域，返回新增条目数。"""
     group_raw = json.loads(Path(group_json).read_text(encoding="utf-8"))
@@ -45,6 +41,8 @@ def import_all(
 def main() -> None:
     parser = argparse.ArgumentParser(description="导入大肥鱼历史群聊与私聊记忆")
     parser.add_argument("--db", type=Path, default=AppConfig().db_path)
+    parser.add_argument("--group-json", type=Path, required=True, help="旧群聊记忆导出 JSON 路径")
+    parser.add_argument("--private-json", type=Path, required=True, help="旧私聊记忆导出 JSON 路径")
     parser.add_argument("--group-scope", default="group:guowang_fuxian")
     parser.add_argument("--private-scope", default="private:owner")
     args = parser.parse_args()
@@ -54,6 +52,8 @@ def main() -> None:
         store,
         group_scope=args.group_scope,
         private_scope=args.private_scope,
+        group_json=args.group_json,
+        private_json=args.private_json,
     )
     g_total = len(store.list_memories(args.group_scope))
     p_total = len(store.list_memories(args.private_scope))

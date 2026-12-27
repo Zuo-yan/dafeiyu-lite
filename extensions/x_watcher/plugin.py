@@ -25,7 +25,7 @@ from dafeiyu_lite.qq_media import image_extension
 
 logger = logging.getLogger(__name__)
 
-_UA = "dafeiyu-lite/x-watcher (+https://github.com/Zuo-yan/dafeiyu-lite)"
+_UA = "dafeiyu-lite/x-watcher (+https://github.com/lijial74-sudo/-)"
 _TWEET_URL_RE = re.compile(
     r"https?://(?:www\.|mobile\.)?(?:x|twitter|fxtwitter|vxtwitter|fixupx)\.com/"
     r"([A-Za-z0-9_]{1,15})/status/(\d{5,25})",

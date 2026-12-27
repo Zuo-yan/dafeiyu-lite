@@ -8,8 +8,9 @@ dafeiyu.example.com {
         not header Origin https://dafeiyu.example.com
     }
     @dynamicNoStore {
-        not path /_login/assets/* /assets/*
+        not path /_login/assets/* /_cover/* /assets/*
     }
+    # /_cover/* 提供海滩动态登录页分时段封面与循环视频，可安全缓存
     @versionedLoginAssets {
         path /_login/assets/*
         query v=*
