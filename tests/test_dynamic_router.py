@@ -571,6 +571,139 @@ class DynamicRouterTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_tier_independent_overrides_auto_dual_and_persist(self) -> None:
+        cat = {
+            "gemini-4-neon-low": "Gemini 4 Neon (Low)",
+            "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
+            "gemini-4-neon-high": "Gemini 4 Neon (High)",
+            "gemini-4-carbon-low": "Gemini 4 Carbon (Low)",
+            "gemini-4-carbon-medium": "Gemini 4 Carbon (Medium)",
+            "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
+            "gemini-4-helium-low": "Gemini 4 Helium (Low)",
+            "gemini-4-helium-medium": "Gemini 4 Helium (Medium)",
+            "gemini-4-helium-high": "Gemini 4 Helium (High)",
+            "claude-sonnet-5-5-medium": "Claude Sonnet 5.5 (Medium)",
+            "claude-sonnet-5-5-high": "Claude Sonnet 5.5 (High)",
+        }
+        # 1) 开启分档独立设置：每档独立一套「低/中/高」动态思考映射（如 low/low/high），互不影响
+        p_casual_mid = decide_dynamic_model(
+            mode="auto",
+            base_model="gemini-4-carbon-medium",
+            catalog=cat,
+            quota_snap=None,
+            user_text="今天天气真不错，顺便聊聊晚饭吃什么好呢",
+            d2_used=True,
+            d2_complexity="casual",
+            d2_confidence=0.95,
+            d2_effort="medium",
+            d2_effort_confidence=0.90,
+            tier_override_enabled=True,
+            tier_casual_model="gemini-4-carbon-medium",
+            tier_casual_effort="low/low/high",
+            tier_deep_model="claude-sonnet-5-5-medium",
+            tier_deep_effort="medium/high/high",
+        )
+        # casual 档的 medium 难度按 low/low/high 应落到 low
+        self.assertEqual(p_casual_mid.selected_model, "gemini-4-carbon-low")
+
+        p_casual_high = decide_dynamic_model(
+            mode="auto",
+            base_model="gemini-4-carbon-medium",
+            catalog=cat,
+            quota_snap=None,
+            user_text="帮我对比一下三套方案的优缺点",
+            d2_used=True,
+            d2_complexity="casual",
+            d2_confidence=0.95,
+            d2_effort="high",
+            d2_effort_confidence=0.95,
+            tier_override_enabled=True,
+            tier_casual_model="gemini-4-carbon-medium",
+            tier_casual_effort="low/low/high",
+        )
+        # casual 档的 high 难度按 low/low/high 应升到 high
+        self.assertEqual(p_casual_high.selected_model, "gemini-4-carbon-high")
+
+        p_deep = decide_dynamic_model(
+            mode="auto",
+            base_model="gemini-4-carbon-medium",
+            catalog=cat,
+            quota_snap=None,
+            user_text="请帮我设计完整分布式架构",
+            d2_used=True,
+            d2_complexity="deep",
+            d2_confidence=0.95,
+            d2_effort="medium",
+            d2_effort_confidence=0.90,
+            tier_override_enabled=True,
+            tier_casual_model="gemini-4-carbon-medium",
+            tier_casual_effort="low/low/high",
+            tier_deep_model="claude-sonnet-5-5-medium",
+            tier_deep_effort="medium/high/high",
+        )
+        # deep 档的 medium 难度按 medium/high/high 应落到 high
+        self.assertEqual(p_deep.selected_model, "claude-sonnet-5-5-high")
+
+        # 2) 切回全局统一（tier_override_enabled=False）：忽略独立覆盖，回归均衡自动排班
+        p_global = decide_dynamic_model(
+            mode="auto",
+            base_model="gemini-4-carbon-medium",
+            catalog=cat,
+            quota_snap=None,
+            user_text="请帮我设计完整分布式架构",
+            d2_used=True,
+            d2_complexity="deep",
+            d2_confidence=0.95,
+            tier_override_enabled=False,
+            tier_deep_model="claude-sonnet-5-5-medium",
+            tier_deep_effort="low",
+        )
+        self.assertEqual(p_global.selected_model, "gemini-4-neon-high")
+
+        # 3) 双模型分工（dual）同样支持独立覆盖
+        p_dual = decide_dynamic_model(
+            mode="dual",
+            base_model="gemini-4-helium-medium",
+            catalog=cat,
+            quota_snap=None,
+            user_text="早安",
+            d2_used=True,
+            d2_complexity="casual",
+            d2_confidence=0.95,
+            tier_override_enabled=True,
+            tier_casual_model="gemini-4-carbon-medium",
+            tier_casual_effort="medium",
+        )
+        self.assertEqual(p_dual.selected_model, "gemini-4-carbon-medium")
+
+        # 4) 配置持久化与重载校验
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "rt"
+            cfg = AppConfig(runtime_dir=rt, db_path=rt / "dyn2.sqlite3", settings_path=rt / "settings.json")
+            hub = RuntimeHub(cfg, load_persisted=False)
+            hub.agy_model_catalog = dict(cat)
+            out = hub.update_routing_config(
+                {
+                    "dynamic": {
+                        "mode": "auto",
+                        "tier_override_enabled": True,
+                        "tier_casual_model": "gemini-4-helium-medium",
+                        "tier_standard_model": "gemini-4-carbon-medium",
+                        "tier_deep_model": "claude-sonnet-5-5-medium",
+                        "tier_casual_effort": "low",
+                        "tier_standard_effort": "medium",
+                        "tier_deep_effort": "high",
+                    }
+                }
+            )
+            self.assertTrue(out["dynamic"]["tier_override_enabled"])
+            self.assertEqual(out["dynamic"]["tier_deep_model"], "claude-sonnet-5-5-medium")
+            cfg_re = AppConfig(runtime_dir=rt, db_path=rt / "dyn2.sqlite3", settings_path=rt / "settings.json")
+            cfg_re.load_persisted_settings()
+            self.assertTrue(cfg_re.dynamic_tier_override_enabled)
+            self.assertEqual(cfg_re.dynamic_tier_casual_effort, "low")
+            self.assertEqual(cfg_re.dynamic_tier_deep_model, "claude-sonnet-5-5-medium")
+
 
 if __name__ == "__main__":
     unittest.main()

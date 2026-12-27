@@ -63,6 +63,13 @@ PERSISTED_FIELDS = (
     "dynamic_casual_effort",
     "dynamic_standard_effort",
     "dynamic_deep_effort",
+    "dynamic_tier_override_enabled",
+    "dynamic_tier_casual_model",
+    "dynamic_tier_standard_model",
+    "dynamic_tier_deep_model",
+    "dynamic_tier_casual_effort",
+    "dynamic_tier_standard_effort",
+    "dynamic_tier_deep_effort",
     "dynamic_boost_on_media_search",
     "quota_saver_enabled",
     "quota_saver_threshold_pct",
@@ -330,6 +337,13 @@ class AppConfig:
     dynamic_casual_effort: str = "low"
     dynamic_standard_effort: str = "medium"
     dynamic_deep_effort: str = "high"
+    dynamic_tier_override_enabled: bool = False
+    dynamic_tier_casual_model: str = ""
+    dynamic_tier_standard_model: str = ""
+    dynamic_tier_deep_model: str = ""
+    dynamic_tier_casual_effort: str = "auto"
+    dynamic_tier_standard_effort: str = "auto"
+    dynamic_tier_deep_effort: str = "auto"
     dynamic_boost_on_media_search: bool = True
     quota_saver_enabled: bool = False
     quota_saver_threshold_pct: int = 20

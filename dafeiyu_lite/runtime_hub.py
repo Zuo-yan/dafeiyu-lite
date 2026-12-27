@@ -2356,6 +2356,13 @@ class RuntimeHub:
                 "casual_effort": self.config.dynamic_casual_effort,
                 "standard_effort": self.config.dynamic_standard_effort,
                 "deep_effort": self.config.dynamic_deep_effort,
+                "tier_override_enabled": bool(self.config.dynamic_tier_override_enabled),
+                "tier_casual_model": self.config.dynamic_tier_casual_model,
+                "tier_standard_model": self.config.dynamic_tier_standard_model,
+                "tier_deep_model": self.config.dynamic_tier_deep_model,
+                "tier_casual_effort": self.config.dynamic_tier_casual_effort,
+                "tier_standard_effort": self.config.dynamic_tier_standard_effort,
+                "tier_deep_effort": self.config.dynamic_tier_deep_effort,
                 "boost_on_media_search": self.config.dynamic_boost_on_media_search,
                 "quota_saver_enabled": self.config.quota_saver_enabled,
                 "quota_saver_threshold_pct": self.config.quota_saver_threshold_pct,
@@ -2396,6 +2403,9 @@ class RuntimeHub:
             for f_name, d_key, label_cn in (
                 ("dynamic_deep_model", "deep_model", "正经任务强模型"),
                 ("quota_saver_model", "quota_saver_model", "低额度省电模型"),
+                ("dynamic_tier_casual_model", "tier_casual_model", "日常闲聊档独立模型"),
+                ("dynamic_tier_standard_model", "tier_standard_model", "常规问答档独立模型"),
+                ("dynamic_tier_deep_model", "tier_deep_model", "深度任务档独立模型"),
             ):
                 if d_key not in dyn:
                     continue
@@ -2420,6 +2430,24 @@ class RuntimeHub:
                 if e_val not in VALID_EFFORT_TARGETS:
                     raise ValueError(f"无效的思考强度档位：{e_val}")
                 setattr(self.config, f_name, e_val)
+            if "tier_override_enabled" in dyn:
+                self.config.dynamic_tier_override_enabled = bool(dyn["tier_override_enabled"])
+            for f_name, d_key in (
+                ("dynamic_tier_casual_effort", "tier_casual_effort"),
+                ("dynamic_tier_standard_effort", "tier_standard_effort"),
+                ("dynamic_tier_deep_effort", "tier_deep_effort"),
+            ):
+                if d_key not in dyn:
+                    continue
+                te_val = str(dyn.get(d_key) or "auto").strip().lower()
+                if te_val != "auto":
+                    te_parts = [p.strip() for p in te_val.split("/")]
+                    valid_single = len(te_parts) == 1 and te_parts[0] in VALID_EFFORT_TARGETS
+                    valid_triple = len(te_parts) == 3 and all(p in VALID_EFFORT_TARGETS for p in te_parts)
+                    if not (valid_single or valid_triple):
+                        raise ValueError(f"无效的分档独立思考强度：{te_val}")
+                    te_val = "/".join(te_parts)
+                setattr(self.config, f_name, te_val)
             if "boost_on_media_search" in dyn:
                 self.config.dynamic_boost_on_media_search = bool(dyn["boost_on_media_search"])
             if "quota_saver_enabled" in dyn:
@@ -3060,6 +3088,13 @@ class RuntimeHub:
                             casual_effort=self.config.dynamic_casual_effort,
                             standard_effort=self.config.dynamic_standard_effort,
                             deep_effort=self.config.dynamic_deep_effort,
+                            tier_override_enabled=bool(self.config.dynamic_tier_override_enabled),
+                            tier_casual_model=self.config.dynamic_tier_casual_model,
+                            tier_standard_model=self.config.dynamic_tier_standard_model,
+                            tier_deep_model=self.config.dynamic_tier_deep_model,
+                            tier_casual_effort=self.config.dynamic_tier_casual_effort,
+                            tier_standard_effort=self.config.dynamic_tier_standard_effort,
+                            tier_deep_effort=self.config.dynamic_tier_deep_effort,
                             boost_on_media_search=bool(self.config.dynamic_boost_on_media_search),
                             quota_saver_enabled=bool(self.config.quota_saver_enabled),
                             quota_saver_threshold_pct=int(self.config.quota_saver_threshold_pct),

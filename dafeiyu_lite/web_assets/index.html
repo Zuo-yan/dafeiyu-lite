@@ -517,8 +517,146 @@
                 </div>
                 <div class="row-between" style="gap:8px; flex-wrap:wrap;">
                   <span class="card-desc">决策服务未配置或暂时不可用时，自动用本地规则判断任务复杂度。</span>
-                  <button id="btn-dyn-reset-defaults" class="btn btn-secondary btn-sm" type="button">恢复推荐默认值</button>
+                  <div class="row" style="gap:8px; flex-wrap:wrap;">
+                    <button id="btn-dyn-apply-global" class="btn btn-primary btn-sm" type="button">✓ 应用全局统一</button>
+                    <button id="btn-dyn-reset-defaults" class="btn btn-secondary btn-sm" type="button">恢复推荐默认值</button>
+                  </div>
                 </div>
+                <details id="dispatch-tier-overrides" class="advanced-fold dyn-tier-override-box" hidden>
+                  <summary class="advanced-fold-summary">
+                    <span>分档模型与动态思考独立微调</span>
+                    <span id="dyn-tier-override-badge" class="badge">当前走上方全局统一</span>
+                  </summary>
+                  <div class="advanced-fold-body dyn-tier-override-body">
+                    <p class="card-desc" style="margin:0;">三个档位各自拥有独立的「模型 + 低/中/高动态思考映射」（允许选重复档位，如 Low - Low - High）；想用哪套点对应「应用」切换，再点底部「一键应用并保存」持久化。</p>
+                  <div class="dyn-tier-override-list">
+                    <div class="dyn-tier-card">
+                      <div class="dyn-tier-card-head">
+                        <span class="dyn-tier-label">① 日常闲聊档</span>
+                        <select id="dyn-tier-casual-model" class="select" aria-label="日常闲聊档独立模型">
+                          <option value="">跟随自动 / 默认模型</option>
+                        </select>
+                      </div>
+                      <div class="dyn-effort-grid">
+                        <div>
+                          <label class="field-label" for="dyn-tier-casual-eff-low">低难度 / 极简互动</label>
+                          <select id="dyn-tier-casual-eff-low" class="select">
+                            <option value="low" selected>Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high">High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label class="field-label" for="dyn-tier-casual-eff-std">普通难度</label>
+                          <select id="dyn-tier-casual-eff-std" class="select">
+                            <option value="low">Low</option>
+                            <option value="medium" selected>Medium</option>
+                            <option value="high">High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label class="field-label" for="dyn-tier-casual-eff-high">高难推理</label>
+                          <select id="dyn-tier-casual-eff-high" class="select">
+                            <option value="low">Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high" selected>High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="dyn-tier-card">
+                      <div class="dyn-tier-card-head">
+                        <span class="dyn-tier-label">② 常规问答档</span>
+                        <select id="dyn-tier-standard-model" class="select" aria-label="常规问答档独立模型">
+                          <option value="">跟随自动 / 默认模型</option>
+                        </select>
+                      </div>
+                      <div class="dyn-effort-grid">
+                        <div>
+                          <label class="field-label" for="dyn-tier-standard-eff-low">低难度 / 极简互动</label>
+                          <select id="dyn-tier-standard-eff-low" class="select">
+                            <option value="low" selected>Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high">High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label class="field-label" for="dyn-tier-standard-eff-std">普通难度</label>
+                          <select id="dyn-tier-standard-eff-std" class="select">
+                            <option value="low">Low</option>
+                            <option value="medium" selected>Medium</option>
+                            <option value="high">High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label class="field-label" for="dyn-tier-standard-eff-high">高难推理</label>
+                          <select id="dyn-tier-standard-eff-high" class="select">
+                            <option value="low">Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high" selected>High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="dyn-tier-card">
+                      <div class="dyn-tier-card-head">
+                        <span class="dyn-tier-label">③ 深度任务档</span>
+                        <select id="dyn-tier-deep-model" class="select" aria-label="深度任务档独立模型">
+                          <option value="">跟随自动 / 默认模型</option>
+                        </select>
+                      </div>
+                      <div class="dyn-effort-grid">
+                        <div>
+                          <label class="field-label" for="dyn-tier-deep-eff-low">低难度 / 极简互动</label>
+                          <select id="dyn-tier-deep-eff-low" class="select">
+                            <option value="low" selected>Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high">High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label class="field-label" for="dyn-tier-deep-eff-std">普通难度</label>
+                          <select id="dyn-tier-deep-eff-std" class="select">
+                            <option value="low">Low</option>
+                            <option value="medium" selected>Medium</option>
+                            <option value="high">High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label class="field-label" for="dyn-tier-deep-eff-high">高难推理</label>
+                          <select id="dyn-tier-deep-eff-high" class="select">
+                            <option value="low">Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high" selected>High</option>
+                            <option value="xhigh">XHigh</option>
+                            <option value="keep">保持原档位</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                    <div class="row-between" style="gap:8px; flex-wrap:wrap; margin-top:4px;">
+                      <span class="card-desc">点右侧「应用单独设置」后，顶部槽位卡将实时预览各档独立动态范围。</span>
+                      <button id="btn-dyn-apply-tiers" class="btn btn-secondary btn-sm" type="button">应用单独设置</button>
+                    </div>
+                  </div>
+                </details>
               </div>
             </details>
           </div>

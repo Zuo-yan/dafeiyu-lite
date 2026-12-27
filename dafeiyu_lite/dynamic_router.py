@@ -353,6 +353,13 @@ def decide_dynamic_model(
     casual_effort: str = "low",
     standard_effort: str = "medium",
     deep_effort: str = "high",
+    tier_override_enabled: bool = False,
+    tier_casual_model: str = "",
+    tier_standard_model: str = "",
+    tier_deep_model: str = "",
+    tier_casual_effort: str = "auto",
+    tier_standard_effort: str = "auto",
+    tier_deep_effort: str = "auto",
     boost_on_media_search: bool = True,
     quota_saver_enabled: bool = False,
     quota_saver_threshold_pct: int = 20,
@@ -437,6 +444,18 @@ def decide_dynamic_model(
             default_effort="medium",
         )
 
+    # 2.5) 分档独立模型覆盖（仅在用户显式选用「单独设置」且处于 auto / dual 模式时生效）
+    use_tier_override = bool(tier_override_enabled) and clean_mode in ("auto", "dual")
+    if use_tier_override:
+        tier_model_map = {
+            "casual": (tier_casual_model or "").strip(),
+            "standard": (tier_standard_model or "").strip(),
+            "deep": (tier_deep_model or "").strip(),
+        }
+        ov_model = tier_model_map.get(task_level, "")
+        if ov_model and (not catalog or ov_model in catalog) and not is_excluded_model(ov_model, catalog.get(ov_model, "")):
+            chosen = ov_model
+
     # 3) 两阶段解耦：模型等级路由完成后，再根据本轮任务难度独立调整思考强度（自动模式下强制常开，不可关闭）
     effort_applied = ""
     effort_bucket = "medium"
@@ -478,6 +497,19 @@ def decide_dynamic_model(
             "medium": standard_effort,
             "high": deep_effort,
         }
+        if use_tier_override:
+            tier_eff_map = {
+                "casual": (tier_casual_effort or "auto").strip().lower(),
+                "standard": (tier_standard_effort or "auto").strip().lower(),
+                "deep": (tier_deep_effort or "auto").strip().lower(),
+            }
+            ov_eff = tier_eff_map.get(task_level, "auto")
+            if ov_eff and ov_eff != "auto":
+                parts = [p.strip().lower() for p in ov_eff.split("/")]
+                if len(parts) == 3 and all(p in VALID_EFFORT_TARGETS for p in parts):
+                    target_eff_map = {"low": parts[0], "medium": parts[1], "high": parts[2]}
+                elif len(parts) == 1 and parts[0] in VALID_EFFORT_TARGETS:
+                    target_eff_map = {"low": parts[0], "medium": parts[0], "high": parts[0]}
         desired_eff = str(target_eff_map.get(effort_bucket) or "medium").strip().lower()
         if desired_eff != "keep":
             adjusted = resolve_effort_variant(chosen, desired_eff, catalog)

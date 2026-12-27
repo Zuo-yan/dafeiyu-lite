@@ -533,6 +533,24 @@ function resolveEffortVariantJs(modelId, effort, models) {
   return clean;
 }
 
+function parseTierEffortTripleJs(raw, fallbackTriple) {
+  const fb = fallbackTriple || ['low', 'medium', 'high'];
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean || clean === 'auto') return [...fb];
+  const parts = clean.split('/').map((x) => x.trim()).filter(Boolean);
+  if (parts.length === 3) return parts;
+  if (parts.length === 1) return [parts[0], parts[0], parts[0]];
+  return [...fb];
+}
+
+function formatEffortTripleTagJs(triple) {
+  const [a, b, c] = triple;
+  const la = DISPATCH_EFFORT_LABELS[a] || a;
+  const lb = DISPATCH_EFFORT_LABELS[b] || b;
+  const lc = DISPATCH_EFFORT_LABELS[c] || c;
+  return `动态 ${la}⇄${lb}⇄${lc}`;
+}
+
 function buildServerDispatchSnapshot(s) {
   const rt = s?.routing || {};
   const dyn = rt.dynamic || {};
@@ -550,6 +568,13 @@ function buildServerDispatchSnapshot(s) {
     casualEffort: dyn.casual_effort || 'low',
     standardEffort: dyn.standard_effort || 'medium',
     deepEffort: dyn.deep_effort || 'high',
+    tierOverrideEnabled: !!dyn.tier_override_enabled,
+    tierCasualModel: dyn.tier_casual_model || '',
+    tierStandardModel: dyn.tier_standard_model || '',
+    tierDeepModel: dyn.tier_deep_model || '',
+    tierCasualEffort: dyn.tier_casual_effort || 'auto',
+    tierStandardEffort: dyn.tier_standard_effort || 'auto',
+    tierDeepEffort: dyn.tier_deep_effort || 'auto',
     boostOnMediaSearch: dyn.boost_on_media_search !== false,
     saverEnabled: !!dyn.quota_saver_enabled,
     saverThresholdPct: Number(dyn.quota_saver_threshold_pct ?? 20),
@@ -607,6 +632,18 @@ function computeDispatchDiff(draft, live, s) {
   ) {
     hasRoutingChange = true;
     items.push('高级参数已调优');
+  }
+  if (
+    !!draft.tierOverrideEnabled !== !!live.tierOverrideEnabled
+    || (draft.tierCasualModel || '') !== (live.tierCasualModel || '')
+    || (draft.tierStandardModel || '') !== (live.tierStandardModel || '')
+    || (draft.tierDeepModel || '') !== (live.tierDeepModel || '')
+    || (draft.tierCasualEffort || 'auto') !== (live.tierCasualEffort || 'auto')
+    || (draft.tierStandardEffort || 'auto') !== (live.tierStandardEffort || 'auto')
+    || (draft.tierDeepEffort || 'auto') !== (live.tierDeepEffort || 'auto')
+  ) {
+    hasRoutingChange = true;
+    items.push(draft.tierOverrideEnabled ? '分档独立设置已启用' : '切换为全局统一配置');
   }
   if (
     draft.saverEnabled !== live.saverEnabled
@@ -873,88 +910,107 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
       const primaryChanged = draft.backend !== live.backend || draft.primaryModel !== live.primaryModel;
       const deepChanged = draft.deepModel !== live.deepModel;
       const effOn = draft.effortEnabled;
-      const autoBalanced = resolveAutoBalancedPreviewJs(s, effOn ? draft.standardEffort : 'medium');
+      const useTierOv = !!draft.tierOverrideEnabled;
+      const globalTriple = [draft.casualEffort || 'low', draft.standardEffort || 'medium', draft.deepEffort || 'high'];
+      const cTriple = useTierOv ? parseTierEffortTripleJs(draft.tierCasualEffort, globalTriple) : globalTriple;
+      const dTriple = useTierOv ? parseTierEffortTripleJs(draft.tierDeepEffort, globalTriple) : globalTriple;
+      const autoBalanced = resolveAutoBalancedPreviewJs(s, effOn ? dTriple[1] : 'medium');
       const autoDeepPreview = autoBalanced.deep || draft.primaryModel;
+      const basePrimary = (useTierOv && draft.tierCasualModel) ? draft.tierCasualModel : draft.primaryModel;
+      const baseDeep = (useTierOv && draft.tierDeepModel) ? draft.tierDeepModel : draft.deepModel;
       const primaryDisplayId = effOn
-        ? resolveEffortVariantJs(draft.primaryModel, draft.standardEffort, agyCatalog.models)
-        : draft.primaryModel;
-      const deepDisplayId = draft.deepModel
-        ? (effOn ? resolveEffortVariantJs(draft.deepModel, draft.standardEffort, agyCatalog.models) : draft.deepModel)
+        ? resolveEffortVariantJs(basePrimary, cTriple[1], agyCatalog.models)
+        : basePrimary;
+      const deepDisplayId = baseDeep
+        ? (effOn ? resolveEffortVariantJs(baseDeep, dTriple[1], agyCatalog.models) : baseDeep)
         : '';
-      const dynRangeTag = `动态 ${lowEffLabel}⇄${midEffLabel}⇄${highEffLabel}`;
       stage.innerHTML = `
         <div class="dispatch-stage-grid dual">
           ${renderSlotCardHtml({
             slotKey: 'primary',
             roleTag: '日常闲聊主模型',
-            roleHint: effOn
-              ? `路由到此模型后默认 ${midEffLabel}，按难度自动调低/调高`
-              : '闲聊陪伴与常规对话固定走此模型与档位',
-            modelId: primaryDisplayId || draft.primaryModel,
+            roleHint: useTierOv
+              ? `独立动态映射：${formatEffortTripleTagJs(cTriple)}`
+              : (effOn ? `路由到此模型后默认 ${midEffLabel}，按难度自动调低/调高` : '闲聊陪伴与常规对话固定走此模型与档位'),
+            modelId: primaryDisplayId || basePrimary,
             backendKey: draft.backend,
-            isLive: !primaryChanged && live.mode === 'dual',
-            isModified: primaryChanged,
-            effortTag: effOn ? dynRangeTag : '固定思考档位',
+            isLive: !primaryChanged && live.mode === 'dual' && !useTierOv,
+            isModified: primaryChanged || (useTierOv && (!!draft.tierCasualModel || draft.tierCasualEffort !== 'auto')),
+            effortTag: effOn ? formatEffortTripleTagJs(cTriple) : '固定思考档位',
             hideTierTag: effOn,
             actionLabel: '更换闲聊模型',
           })}
           ${renderSlotCardHtml({
             slotKey: 'deep',
             roleTag: '正经任务强模型',
-            roleHint: effOn
-              ? `重活升舱后默认 ${midEffLabel}，高难自动调高至 ${highEffLabel}`
-              : '遇到正经重活自动升舱至此模型',
+            roleHint: useTierOv
+              ? `独立动态映射：${formatEffortTripleTagJs(dTriple)}`
+              : (effOn ? `重活升舱后默认 ${midEffLabel}，高难自动调高至 ${highEffLabel}` : '遇到正经重活自动升舱至此模型'),
             modelId: deepDisplayId,
             backendKey: 'agy_acp',
             autoPreviewId: autoDeepPreview,
             autoLabel: '自动择优旗舰',
-            isLive: !deepChanged && live.mode === 'dual' && !!draft.deepModel,
-            isModified: deepChanged,
-            effortTag: effOn ? dynRangeTag : '固定思考档位',
+            isLive: !deepChanged && live.mode === 'dual' && !!draft.deepModel && !useTierOv,
+            isModified: deepChanged || (useTierOv && (!!draft.tierDeepModel || draft.tierDeepEffort !== 'auto')),
+            effortTag: effOn ? formatEffortTripleTagJs(dTriple) : '固定思考档位',
             hideTierTag: effOn,
             actionLabel: '更换任务模型',
           })}
         </div>
       `;
     } else {
-      // 全权智能调度（均衡）：完全由账号实时目录自动分级，新模型上架/下架自动跟进，动态思考常开不可关闭
+      // 全权智能调度（均衡）：支持目录自适应，也支持开启下方三档独立动态微调实时联动预览
+      const globalTriple = [draft.casualEffort || 'low', draft.standardEffort || 'medium', draft.deepEffort || 'high'];
       const autoTiers = resolveAutoBalancedPreviewJs(s, draft.standardEffort || 'medium');
-      const dynTag = `动态 ${lowEffLabel}⇄${midEffLabel}⇄${highEffLabel}`;
+      const useTierOv = !!draft.tierOverrideEnabled;
+      const resolveAutoSlot = (autoId, ovModel, ovEffRaw, defaultHint) => {
+        const triple = useTierOv ? parseTierEffortTripleJs(ovEffRaw, globalTriple) : globalTriple;
+        const chosenBase = (useTierOv && ovModel) ? ovModel : autoId;
+        const finalId = resolveEffortVariantJs(chosenBase, triple[1], agyCatalog.models) || chosenBase;
+        const effTag = formatEffortTripleTagJs(triple);
+        const hint = useTierOv
+          ? `${ovModel ? '手动指定模型' : '自动目录模型'} · ${effTag}`
+          : defaultHint;
+        return { finalId, effTag, hint };
+      };
+      const cSlot = resolveAutoSlot(autoTiers.casual, draft.tierCasualModel, draft.tierCasualEffort, `自动选用最新高速主力；选定后默认 ${midEffLabel}，极简互动自动调低至 ${lowEffLabel}`);
+      const sSlot = resolveAutoSlot(autoTiers.standard, draft.tierStandardModel, draft.tierStandardEffort, `自动选用均衡主力；选定后默认 ${midEffLabel}，按具体难度动态调低或调高`);
+      const dSlot = resolveAutoSlot(autoTiers.deep, draft.tierDeepModel, draft.tierDeepEffort, `自动选用当前目录最高旗舰；选定后默认 ${midEffLabel}，高难推理拉高至 ${highEffLabel}`);
       stage.innerHTML = `
         <div class="auto-live-banner">
-          <span class="auto-live-pill">实时目录自适应 · 均衡排班</span>
-          <span>系统每 6 小时及遇目录变动时自动同步账号最新模型（新模型上线自动上位、旧模型下架自动淘汰，已自动跳过旧版 Hydrogen）</span>
+          <span class="auto-live-pill">${useTierOv ? '实时目录自适应 · 分档独立动态' : '实时目录自适应 · 均衡排班'}</span>
+          <span>${useTierOv ? '当前已启用下方三档独立动态映射，可随时切回上方全局统一配置' : '系统每 6 小时及遇目录变动时自动同步账号最新模型（新模型上线自动上位、旧模型下架自动淘汰，已自动跳过旧版 Hydrogen）'}</span>
         </div>
         <div class="dispatch-stage-grid triple">
           ${renderSlotCardHtml({
             slotKey: 'auto-casual',
             roleTag: '① 日常闲聊档',
-            roleHint: `自动选用最新高速主力；选定后默认 ${midEffLabel}，极简互动自动调低至 ${lowEffLabel}`,
-            modelId: autoTiers.casual,
+            roleHint: cSlot.hint,
+            modelId: cSlot.finalId,
             backendKey: 'agy_acp',
             readonly: true,
             hideTierTag: true,
-            effortTag: dynTag,
+            effortTag: cSlot.effTag,
           })}
           ${renderSlotCardHtml({
             slotKey: 'auto-standard',
             roleTag: '② 常规问答档',
-            roleHint: `自动选用均衡主力；选定后默认 ${midEffLabel}，按具体难度动态调低或调高`,
-            modelId: autoTiers.standard,
+            roleHint: sSlot.hint,
+            modelId: sSlot.finalId,
             backendKey: 'agy_acp',
             readonly: true,
             hideTierTag: true,
-            effortTag: dynTag,
+            effortTag: sSlot.effTag,
           })}
           ${renderSlotCardHtml({
             slotKey: 'auto-deep',
             roleTag: '③ 深度任务档',
-            roleHint: `自动选用当前目录最高旗舰；选定后默认 ${midEffLabel}，高难推理拉高至 ${highEffLabel}`,
-            modelId: autoTiers.deep,
+            roleHint: dSlot.hint,
+            modelId: dSlot.finalId,
             backendKey: 'agy_acp',
             readonly: true,
             hideTierTag: true,
-            effortTag: dynTag,
+            effortTag: dSlot.effTag,
           })}
         </div>
       `;
@@ -995,6 +1051,76 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
   if ($('dyn-effort-deep')) $('dyn-effort-deep').value = draft.deepEffort || 'high';
   if ($('dyn-deep-threshold')) $('dyn-deep-threshold').value = String(draft.deepThreshold ?? 0.68);
   if ($('dyn-boost-media-search')) $('dyn-boost-media-search').checked = !!draft.boostOnMediaSearch;
+
+  // 4.5 分档模型与思考强度独立微调区（全权智能调度 / 双模型分工下显示）
+  const tierBox = $('dispatch-tier-overrides');
+  const showTierBox = isAgy && (effectiveMode === 'auto' || effectiveMode === 'dual');
+  const btnGlobal = $('btn-dyn-apply-global');
+  const btnTiers = $('btn-dyn-apply-tiers');
+  const tierBadge = $('dyn-tier-override-badge');
+  if (tierBox) {
+    tierBox.hidden = !showTierBox;
+    tierBox.classList.toggle('is-active', showTierBox && !!draft.tierOverrideEnabled);
+  }
+  if (btnGlobal) {
+    btnGlobal.hidden = !showTierBox;
+    const gActive = !draft.tierOverrideEnabled;
+    btnGlobal.className = `btn btn-sm ${gActive ? 'btn-primary' : 'btn-secondary'}`;
+    btnGlobal.textContent = gActive ? '✓ 当前：全局统一' : '应用全局统一';
+  }
+  if (btnTiers) {
+    const tActive = !!draft.tierOverrideEnabled;
+    btnTiers.className = `btn btn-sm ${tActive ? 'btn-primary' : 'btn-secondary'}`;
+    btnTiers.textContent = tActive ? '✓ 当前：单独设置' : '应用单独设置';
+  }
+  if (tierBadge) {
+    tierBadge.textContent = draft.tierOverrideEnabled ? '当前：单独设置生效中' : '当前：全局统一生效中';
+    tierBadge.className = 'badge';
+  }
+  if (showTierBox) {
+    // 按模型家族去重生成下拉选项（默认选 Medium 变体作为代表）
+    const famOptions = [];
+    const seenFam = new Set();
+    (agyCatalog.models || []).forEach((mid) => {
+      const p = parseModelFamily(mid, agyCatalog.labels?.[mid] || mid);
+      const [famKey] = splitModelEffortId(mid);
+      const lowKey = famKey.toLowerCase();
+      if (seenFam.has(lowKey)) return;
+      seenFam.add(lowKey);
+      const repId = resolveEffortVariantJs(mid, 'medium', agyCatalog.models) || mid;
+      famOptions.push({ id: repId, label: p.family });
+    });
+    const fillTierModelSelect = (selId, curVal) => {
+      const sel = $(selId);
+      if (!sel) return;
+      const opts = ['<option value="">跟随自动 / 默认模型</option>'];
+      let matched = !curVal;
+      famOptions.forEach((o) => {
+        const [fA] = splitModelEffortId(o.id);
+        const [fB] = splitModelEffortId(curVal);
+        const isCur = !!curVal && (o.id === curVal || (fA && fA.toLowerCase() === fB.toLowerCase()));
+        if (isCur) matched = true;
+        opts.push(`<option value="${esc(o.id)}"${isCur ? ' selected' : ''}>${esc(o.label)}</option>`);
+      });
+      if (curVal && !matched) {
+        opts.push(`<option value="${esc(curVal)}" selected>${esc(getModelDisplayLabel(s, curVal, 'agy_acp'))}</option>`);
+      }
+      sel.innerHTML = opts.join('');
+    };
+    fillTierModelSelect('dyn-tier-casual-model', draft.tierCasualModel || '');
+    fillTierModelSelect('dyn-tier-standard-model', draft.tierStandardModel || '');
+    fillTierModelSelect('dyn-tier-deep-model', draft.tierDeepModel || '');
+    const gTriple = [draft.casualEffort || 'low', draft.standardEffort || 'medium', draft.deepEffort || 'high'];
+    const setTierEffSelects = (prefix, raw) => {
+      const [eL, eM, eH] = parseTierEffortTripleJs(raw, gTriple);
+      if ($(`${prefix}-eff-low`)) $(`${prefix}-eff-low`).value = eL;
+      if ($(`${prefix}-eff-std`)) $(`${prefix}-eff-std`).value = eM;
+      if ($(`${prefix}-eff-high`)) $(`${prefix}-eff-high`).value = eH;
+    };
+    setTierEffSelects('dyn-tier-casual', draft.tierCasualEffort);
+    setTierEffSelects('dyn-tier-standard', draft.tierStandardEffort);
+    setTierEffSelects('dyn-tier-deep', draft.tierDeepEffort);
+  }
 
   // 5. 低额度自动省电护栏（关闭时紧凑折叠为 1 行）
   if ($('dyn-saver-enabled')) $('dyn-saver-enabled').checked = !!draft.saverEnabled;
@@ -1439,6 +1565,13 @@ function resetDynamicRoutingDefaults() {
   state.dispatchDraft.casualEffort = 'low';
   state.dispatchDraft.standardEffort = 'medium';
   state.dispatchDraft.deepEffort = 'high';
+  state.dispatchDraft.tierOverrideEnabled = false;
+  state.dispatchDraft.tierCasualModel = '';
+  state.dispatchDraft.tierStandardModel = '';
+  state.dispatchDraft.tierDeepModel = '';
+  state.dispatchDraft.tierCasualEffort = 'auto';
+  state.dispatchDraft.tierStandardEffort = 'auto';
+  state.dispatchDraft.tierDeepEffort = 'auto';
   state.dispatchDraft.deepThreshold = 0.68;
   state.dispatchDraft.boostOnMediaSearch = true;
   state.dispatchDraft.saverThresholdPct = 20;
@@ -1496,6 +1629,13 @@ async function applyDispatchConfig() {
             casual_effort: draft.casualEffort || 'low',
             standard_effort: draft.standardEffort || 'medium',
             deep_effort: draft.deepEffort || 'high',
+            tier_override_enabled: !!draft.tierOverrideEnabled,
+            tier_casual_model: draft.tierCasualModel || '',
+            tier_standard_model: draft.tierStandardModel || '',
+            tier_deep_model: draft.tierDeepModel || '',
+            tier_casual_effort: draft.tierCasualEffort || 'auto',
+            tier_standard_effort: draft.tierStandardEffort || 'auto',
+            tier_deep_effort: draft.tierDeepEffort || 'auto',
             boost_on_media_search: !!draft.boostOnMediaSearch,
             quota_saver_enabled: !!draft.saverEnabled,
             quota_saver_threshold_pct: Number(draft.saverThresholdPct || 20),
@@ -4699,6 +4839,36 @@ function bindEvents() {
   syncDispatchInput('dyn-effort-casual', (el) => { state.dispatchDraft.casualEffort = el.value; });
   syncDispatchInput('dyn-effort-standard', (el) => { state.dispatchDraft.standardEffort = el.value; });
   syncDispatchInput('dyn-effort-deep', (el) => { state.dispatchDraft.deepEffort = el.value; });
+  syncDispatchInput('dyn-tier-casual-model', (el) => { state.dispatchDraft.tierCasualModel = el.value; });
+  syncDispatchInput('dyn-tier-standard-model', (el) => { state.dispatchDraft.tierStandardModel = el.value; });
+  syncDispatchInput('dyn-tier-deep-model', (el) => { state.dispatchDraft.tierDeepModel = el.value; });
+  const bindTierEffTriple = (prefix, fieldName) => {
+    const readTriple = () => [
+      $(`${prefix}-eff-low`)?.value || 'low',
+      $(`${prefix}-eff-std`)?.value || 'medium',
+      $(`${prefix}-eff-high`)?.value || 'high',
+    ].join('/');
+    ['eff-low', 'eff-std', 'eff-high'].forEach((suf) => {
+      syncDispatchInput(`${prefix}-${suf}`, () => { state.dispatchDraft[fieldName] = readTriple(); });
+    });
+  };
+  bindTierEffTriple('dyn-tier-casual', 'tierCasualEffort');
+  bindTierEffTriple('dyn-tier-standard', 'tierStandardEffort');
+  bindTierEffTriple('dyn-tier-deep', 'tierDeepEffort');
+  $('btn-dyn-apply-global')?.addEventListener('click', () => {
+    if (!state.dispatchDraft) return;
+    state.dispatchDraft.tierOverrideEnabled = false;
+    state.dispatchDirty = true;
+    renderDispatchWorkbench(state.status);
+    showToast('已切换为【全局统一配置】，点击底部「一键应用并保存」生效', 'ok');
+  });
+  $('btn-dyn-apply-tiers')?.addEventListener('click', () => {
+    if (!state.dispatchDraft) return;
+    state.dispatchDraft.tierOverrideEnabled = true;
+    state.dispatchDirty = true;
+    renderDispatchWorkbench(state.status);
+    showToast('已切换为【分档单独设置】，顶部卡片已实时更新，点击底部「一键应用并保存」生效', 'ok');
+  });
   syncDispatchInput('dyn-deep-threshold', (el) => { state.dispatchDraft.deepThreshold = Number(el.value || 0.68); });
   syncDispatchInput('dyn-boost-media-search', (el) => { state.dispatchDraft.boostOnMediaSearch = !!el.checked; });
   syncDispatchInput('dyn-saver-enabled', (el) => { state.dispatchDraft.saverEnabled = !!el.checked; });

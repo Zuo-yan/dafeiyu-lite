@@ -3547,7 +3547,7 @@ html:has(#metric-dialog[open]) { overflow:hidden; }
   transition: transform 160ms var(--ease-out);
 }
 
-.advanced-fold[open] .advanced-fold-summary::before {
+.advanced-fold[open] > .advanced-fold-summary::before {
   transform: rotate(90deg);
 }
 
@@ -9543,4 +9543,53 @@ html[data-theme="dark"] .dispatch-save-bar.has-changes {
   20% { opacity: 0.9; }
   85% { opacity: 0.75; }
   100% { transform: translateY(-28px); opacity: 0; }
+}
+
+/* 三档模型独立微调区块（复用 .advanced-fold 二次折叠箭头，去边框并让横线左右通栏顶满外框） */
+.dyn-tier-override-box {
+  margin: 4px -16px 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.dyn-tier-override-box > .advanced-fold-summary {
+  padding: 6px 16px;
+}
+.dyn-tier-override-body {
+  padding: 12px 16px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.dyn-tier-override-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.dyn-tier-card {
+  padding: 0;
+  border-radius: 0;
+  border: none;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dyn-tier-card-head {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+}
+.dyn-tier-label {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+}
+@media (max-width: 720px) {
+  .dyn-tier-card-head {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
 }
