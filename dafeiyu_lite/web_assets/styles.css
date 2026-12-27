@@ -2813,6 +2813,13 @@ tbody tr:hover td {
   transform: translateX(0);
 }
 
+/* 关合动效结束后不绘制移出视口的抽屉，避免移动端长页面仍显示收起的内容。 */
+.drawer[aria-hidden="true"] {
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 240ms var(--ease-drawer), visibility 0s linear 240ms;
+}
+
 .drawer.drawer-wide {
   width: min(540px, 94vw);
 }
@@ -5279,6 +5286,10 @@ body[data-page=sandbox] .cover,body[data-page=stickers] .cover { --cover-tint: v
   }
   .sidebar::before { content:""; display:block; width:44px; height:4px; background:#c4bfd0; border-radius:4px; margin:0 auto 18px; }
   .sidebar.open { transform:none; }
+  .sidebar[inert]:not(.open) {
+    visibility:hidden;
+    transition:transform 240ms var(--ease-drawer), visibility 0s linear 240ms;
+  }
   .nav-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:10px; }
   .nav-item { border-radius:14px; flex-direction:column; gap:7px; padding:15px 0; background:#eeeaff; }
   .nav-item svg { display:block; width:22px; height:22px; }
@@ -6608,7 +6619,7 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
   overflow-wrap: anywhere;
 }
 @media (max-width: 900px) {
-  body:has(#tab-sandbox.active, #tab-guardrails.active, #tab-cognition.active #life-bond[open], #model-picker-modal.open, #models-sub-dispatch.active #dispatch-save-bar.has-changes, #models-sub-dispatch.active #dispatch-advanced-fold[open], .tab-panel.active :is(input,textarea,select):focus)
+  body:has(#tab-sandbox.active, #tab-notebook.active, #tab-guardrails.active, #tab-cognition.active #life-bond[open], #model-picker-modal.open, #models-sub-dispatch.active #dispatch-save-bar.has-changes, #models-sub-dispatch.active #dispatch-advanced-fold[open], .tab-panel.active :is(input,textarea,select):focus)
     :is(#dock-stool,#pet-actor,#pet-bubble) {
     visibility: hidden;
     pointer-events: none;
