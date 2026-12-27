@@ -317,9 +317,12 @@ class WebUIServer:
 
     async def _handle_get_persona(self, _request: web.Request) -> web.Response:
         text = self.hub.get_persona()
+        path = self.hub.config.persona_path
+        template = path.with_name(f"{path.stem}.example{path.suffix}")
         return web.json_response(
             {
                 "text": text,
+                "template": template.read_text(encoding="utf-8").strip() if template.is_file() else "",
                 "bytes": len(text.encode("utf-8")),
                 "chars": len(text),
                 "backups": self.hub.list_persona_backups(),

@@ -2006,6 +2006,7 @@ async function loadPersona() {
     const d = await api('/api/persona');
     if ($('persona-editor').value !== state.personaSavedText || state.personaSaving) return;
     state.personaSavedText = d.text;
+    state.personaTemplate = d.template || '';
     $('persona-editor').value = d.text;
     updatePersonaStats();
     renderPersonaBackups(d.backups || []);
@@ -2023,6 +2024,7 @@ function updatePersonaStats() {
   const dirty = txt !== state.personaSavedText;
   $('persona-dirty').style.display = dirty ? 'inline-flex' : 'none';
   $('btn-persona-discard').disabled = !dirty;
+  $('btn-persona-template').disabled = !state.personaTemplate || txt === state.personaTemplate;
 }
 
 function renderPersonaBackups(backups) {
@@ -4662,6 +4664,17 @@ function bindEvents() {
         petReact('persona_editing', { targetEl: $('btn-persona-save') });
       }
     }, 650);
+  });
+  $('btn-persona-template').addEventListener('click', async () => {
+    if (!state.personaTemplate || state.personaSaving) return;
+    const editor = $('persona-editor');
+    if (editor.value !== state.personaSavedText && !await askConfirm({
+      title: '用默认模板替换草稿？', desc: '未保存的编辑会丢失。保存后新模板才会生效。', okText: '替换草稿',
+    })) return;
+    editor.value = state.personaTemplate;
+    updatePersonaStats();
+    editor.focus();
+    showToast('默认模板已载入，保存后生效。', 'ok');
   });
   $('btn-persona-save').addEventListener('click', savePersona);
   $('btn-persona-discard').addEventListener('click', () => {

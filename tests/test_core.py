@@ -116,6 +116,10 @@ class CoreTests(unittest.TestCase):
     def test_persona_minimal_and_clean(self) -> None:
         cfg = AppConfig()
         text = load_persona_text(cfg.persona_path)
+        template = cfg.persona_path.with_name("persona_v2.example.md").read_text(encoding="utf-8")
+        for phrase in ("可爱带点傲娇", "中国互联网上的梗", "很长时间没来找自己", "被直接问到 AI 身份时坦诚承认"):
+            self.assertIn(phrase, template)
+        self.assertLess(len(template.encode("utf-8")), 1500)
         byte_len = len(text.encode("utf-8"))
         self.assertLess(byte_len, 1500, f"极简人设应小于 1500 字节，当前为 {byte_len}")
         for required in ("大肥鱼", "鲸鱼尾巴", "女仆小裙子"):

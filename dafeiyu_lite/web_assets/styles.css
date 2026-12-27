@@ -1961,6 +1961,7 @@ html:has(#metric-dialog[open]) { overflow:hidden; }
 
 
 /* ==================== 极简人设工坊 ==================== */
+.persona-actions { flex-wrap:wrap; justify-content:flex-end; }
 .persona-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(290px, 1fr);
