@@ -31,7 +31,7 @@ class RepoAutoUpdaterIntegration(BaseIntegration):
     category = "productivity"
     is_personal_ambient = True
     description = (
-        "绑定 dafeiyu-lite 对应的 GitHub 开源仓库（默认 Zuo-yan/dafeiyu-lite，也可改为你的 Fork 或任意兼容分支）。"
+        "绑定 dafeiyu-lite 对应的 GitHub 开源仓库（默认 lijial74-sudo/-，也可改为你的 Fork 或任意兼容分支）。"
         "检测到新提交后在隔离工作区三路合并，有冲突自动调用模型融合新功能与本地改动，跑通语法、DOM/CSP 与单元测试门禁后自动备份部署并由独立看门狗重启自检，启动失败自动回滚。"
     )
 
@@ -149,7 +149,7 @@ class RepoAutoUpdaterIntegration(BaseIntegration):
                     "badge": "公开仓库 · 开箱即用",
                     "title": "免 Token 自动同步",
                     "items": [
-                        "默认直接绑定开源主仓 Zuo-yan/dafeiyu-lite（main 分支）",
+                        "默认直接绑定开源主仓 lijial74-sudo/-（main 分支）",
                         "无需配置任何 GitHub Token，安装启用即自动巡检",
                         "绝对保护 runtime/、data/stickers/、data/persona_v2.md 与 .env",
                     ],
@@ -167,7 +167,7 @@ class RepoAutoUpdaterIntegration(BaseIntegration):
             "quick_links": [
                 {
                     "label": "前往 dafeiyu-lite 开源主仓库",
-                    "url": "https://github.com/Zuo-yan/dafeiyu-lite",
+                    "url": "https://github.com/lijial74-sudo/-",
                     "desc": "查看最新提交、版本号与更新日志",
                 },
                 {
@@ -179,7 +179,7 @@ class RepoAutoUpdaterIntegration(BaseIntegration):
             "steps": [
                 {
                     "title": "确认仓库地址与分支",
-                    "detail": "公开追踪官方主仓可直接保持默认 https://github.com/Zuo-yan/dafeiyu-lite 与 main；若部署的是自己的 Fork，替换为你的 owner/repo。",
+                    "detail": "公开追踪官方主仓可直接保持默认 https://github.com/lijial74-sudo/- 与 main；若部署的是自己的 Fork，替换为你的 owner/repo。",
                 },
                 {
                     "title": "选择执行策略与重启命令",

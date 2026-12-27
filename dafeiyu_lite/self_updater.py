@@ -35,7 +35,7 @@ from .integrations.plugins import is_newer_version, parse_version_tuple
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REPO_URL = "https://github.com/Zuo-yan/dafeiyu-lite"
+DEFAULT_REPO_URL = "https://github.com/lijial74-sudo/-"
 DEFAULT_BRANCH = "main"
 DEFAULT_RESTART_COMMAND = "sudo -n systemctl restart dafeiyu-lite.service"
 
@@ -96,7 +96,7 @@ class SelfUpdateError(RuntimeError):
 def normalize_repo_url(raw_repo: str, *, allow_local: bool = False) -> tuple[str, str]:
     """标准化仓库地址，返回 `(git_url, github_slug)`。
 
-    - 支持 `owner/repo` 简写（如 `Zuo-yan/dafeiyu-lite`）
+    - 支持 `owner/repo` 简写（如 `lijial74-sudo/-`）
     - 支持 `https://github.com/owner/repo[.git]` 及通用 HTTPS Git 仓库
     - 禁止内网/回环地址（SSRF 防护），单元测试时可通过 `allow_local=True` 放行本地路径/`file://`
     """
@@ -546,7 +546,7 @@ class SelfUpdater:
             "stage": "idle",
             "stage_message": "尚未检查更新",
             "repo_url": DEFAULT_REPO_URL,
-            "repo_slug": "Zuo-yan/dafeiyu-lite",
+            "repo_slug": "lijial74-sudo/-",
             "branch": DEFAULT_BRANCH,
             "local_version": _read_version_file(self.app_root),
             "remote_version": "",

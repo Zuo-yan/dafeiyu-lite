@@ -97,6 +97,14 @@ def _init_sample_upstream_and_live(base_tmp: Path) -> tuple[Path, Path, Path]:
 
 class SelfUpdaterUnitTests(unittest.TestCase):
     def test_normalize_repo_and_branch_and_protection(self) -> None:
+        url_def, slug_def = normalize_repo_url("")
+        self.assertEqual(url_def, "https://github.com/lijial74-sudo/-.git")
+        self.assertEqual(slug_def, "lijial74-sudo/-")
+
+        url_primary, slug_primary = normalize_repo_url("lijial74-sudo/-")
+        self.assertEqual(url_primary, "https://github.com/lijial74-sudo/-.git")
+        self.assertEqual(slug_primary, "lijial74-sudo/-")
+
         url, slug = normalize_repo_url("Zuo-yan/dafeiyu-lite")
         self.assertEqual(url, "https://github.com/Zuo-yan/dafeiyu-lite.git")
         self.assertEqual(slug, "Zuo-yan/dafeiyu-lite")

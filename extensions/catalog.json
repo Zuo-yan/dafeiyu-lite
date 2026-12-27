@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "repo": "Zuo-yan/dafeiyu-lite",
-  "base_raw_url": "https://raw.githubusercontent.com/Zuo-yan/dafeiyu-lite/main/extensions",
+  "repo": "lijial74-sudo/-",
+  "base_raw_url": "https://raw.githubusercontent.com/lijial74-sudo/-/main/extensions",
   "plugins": [
     {
       "plugin_id": "weather",
@@ -140,8 +140,8 @@
         },
         {
           "path": "plugin.py",
-          "sha256": "b041cd871a9aca2a32514ed7be0f2ba24b9b8167c793c1bc1aca00c78b98a0fa",
-          "size": 18767
+          "sha256": "dab713013cc4dc8a8651823dbccbe0f18d6dd635014950f81f4dbf384f058fa6",
+          "size": 18747
         }
       ]
     },

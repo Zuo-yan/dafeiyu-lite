@@ -30,7 +30,7 @@
 以下以 `ubuntu` 用户安装到 `/opt/dafeiyu-lite` 为例（若不传 `--user`，默认取 `$SUDO_USER`）：
 
 ```bash
-git clone https://github.com/Zuo-yan/dafeiyu-lite.git
+git clone https://github.com/lijial74-sudo/-.git
 cd dafeiyu-lite
 sudo bash deploy/install.sh --user ubuntu --dir /opt/dafeiyu-lite
 ```

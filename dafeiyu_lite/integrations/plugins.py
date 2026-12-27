@@ -27,7 +27,7 @@ from .base import BaseIntegration
 logger = logging.getLogger(__name__)
 
 DEFAULT_CATALOG_URL = (
-    "https://raw.githubusercontent.com/Zuo-yan/dafeiyu-lite/main/extensions/catalog.json"
+    "https://raw.githubusercontent.com/lijial74-sudo/-/main/extensions/catalog.json"
 )
 PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 MAX_PLUGIN_BYTES = 2 * 1024 * 1024  # 2 MiB

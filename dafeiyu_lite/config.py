@@ -284,7 +284,7 @@ class AppConfig:
     extensions_catalog_url: str = field(
         default_factory=lambda: os.environ.get(
             "DAFEIYU_EXTENSIONS_CATALOG_URL",
-            "https://raw.githubusercontent.com/Zuo-yan/dafeiyu-lite/main/extensions/catalog.json",
+            "https://raw.githubusercontent.com/lijial74-sudo/-/main/extensions/catalog.json",
         )
     )
     schema_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "data" / "group_reply_schema.json")

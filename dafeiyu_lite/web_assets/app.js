@@ -5310,7 +5310,7 @@ function formatIntegrationSummary(it) {
     return { text: it.configured ? '已授权 · 可查询播放状态与收听记录' : '待绑定 · 打开接入教程，连接 Spotify 账号', cls: '' };
   }
   if (it.service_id === 'repo_auto_updater') {
-    const repo = String(it.config?.repo_url || 'Zuo-yan/dafeiyu-lite').replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
+    const repo = String(it.config?.repo_url || 'lijial74-sudo/-').replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
     const br = String(it.config?.branch || 'main');
     const modeMap = { auto: '全自动合并部署', confirm: '预合并待确认', manual: '手动触发' };
     const mTxt = modeMap[String(it.config?.sync_mode || 'auto')] || '全自动合并部署';
@@ -6086,7 +6086,7 @@ function renderSelfUpdaterPanel(snap) {
     rollback_failed: ['回滚异常', 'warn'],
   };
   const [stLabel, stCls] = statusMap[st] || [st, ''];
-  const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'Zuo-yan/dafeiyu-lite';
+  const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'lijial74-sudo/-';
   const branchLabel = snap.configured_branch || snap.branch || 'main';
   const localVer = snap.local_version || '--';
   const remoteVer = snap.remote_version || '';
