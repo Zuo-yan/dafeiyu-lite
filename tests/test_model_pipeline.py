@@ -245,6 +245,13 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ret["model"], DEEP)
         self.assertTrue(ret["review"]["revised"])
         self.assertEqual(len(self.wire.prompts), 2)
+        calls = self.hub.metrics[-1].trace["calls"]
+        self.assertEqual([c["stage"] for c in calls],
+                         ["query", "preflight", "draft", "postflight", "rewrite", "document"])
+        self.assertIn("first_text_ms", calls[2])
+        self.assertEqual(ret["usage_totals"]["main"]["chars"], sum(map(len, self.wire.prompts)))
+        self.assertIsNone(ret["usage_totals"]["main"]["cached"])
+        self.assertNotIn("燕麦奶", str(calls))
         for x in ("半勺肉桂粉", "燕麦奶", "严禁花生"):
             self.assertIn(x, self.wire.prompts[0])
         for x in ("椰子糕", "蓝色登山包"):

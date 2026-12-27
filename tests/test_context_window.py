@@ -46,3 +46,26 @@ class Coverage(unittest.TestCase):
         self.assertFalse(render(ep, delta=True, known=long.episode_marks).episode_marks)
         changed = replace(ep, content="另一处命中在讲运动")
         self.assertIn("讲运动", render(changed, delta=True, known=long.episode_marks).prompt_text)
+
+
+class Usage(unittest.IsolatedAsyncioTestCase):
+    async def test_counts_only_per_request_usage_and_retries(self):
+        from dafeiyu_lite.inference_metrics import capture_calls, measure_call, summarize_calls, token_counts
+        trace = {}
+        async with capture_calls(trace):
+            with measure_call("draft", mode="full", chars=900) as draft:
+                draft.update(token_counts({"inputTokens": 200, "outputTokens": 31, "cachedReadTokens": 70}))
+            with measure_call("followup", mode="delta", chars=12) as followup:
+                followup.update(token_counts({"last": {"inputTokens": 8, "outputTokens": 3},
+                                              "total": {"inputTokens": 208}}, codex=True))
+            with measure_call("rewrite", mode="delta", chars=20) as rewrite:
+                rewrite.update(token_counts({"input_tokens": 9, "output_tokens": 5}))
+            totals = summarize_calls(trace["calls"])["main"]
+            self.assertEqual((totals["input"], totals["output"], totals["chars"]), (217, 39, 932))
+            self.assertIsNone(totals["cached"])
+            with self.assertRaises(TimeoutError), measure_call("rewrite", mode="full", chars=1200):
+                raise TimeoutError()
+            self.assertFalse(trace["calls"][-1]["ok"])
+            self.assertIsNone(summarize_calls(trace["calls"])["main"]["input"])
+        self.assertIsNone(token_counts({"totalTokens": 900})["input"])
+        self.assertIsNone(token_counts({"inputTokens": True})["input"])

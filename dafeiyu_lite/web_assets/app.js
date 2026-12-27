@@ -1871,10 +1871,24 @@ function metricTraceHtml(t) {
     unconfirmed: '未确认送达', fallback: '已发兜底提示' })[t.delivery]);
   if (t.window) {
     tags.push(({ casual: '闲聊', standard: '常规', deep: '深度' })[t.route] || '固定');
-    tags.push(t.window === 'delta' ? `增量少发 ${t.saved_chars} 字符` : '完整上下文');
-    tags.push(t.fast_path ? '闲聊快速回复' : `记忆 ${t.memories} 条 · 片段 ${t.episodes} 个 · 检索 ${t.recall_ms} ms`);
+    tags.push((t.window === 'delta' ? '增量首稿' : '完整首稿') + ' ' + t.prompt_chars + ' 字符');
+    tags.push(t.fast_path ? '闲聊快速回复' : `记忆 ${t.memories} 条 · 片段召回 ${t.episodes} / 发送 ${t.sent_episodes} · 检索 ${t.recall_ms} ms`);
     if (t.plugin_ms > 0) tags.push(`拓展 ${t.plugin_ms} ms`);
   }
+  const main = t.usage_totals?.main;
+  if (main?.requests) {
+    tags.push('主模型 ' + main.requests + ' 次 · 共 ' + main.chars + ' 字符');
+    tags.push('输入 / 输出 / 缓存读 ' + [main.input, main.output, main.cached].map(n => n ?? '未知').join(' / '));
+    const first = t.calls?.find(c => c.stage === 'draft' && c.ok);
+    if (first?.first_text_ms != null) tags.push('首段 ' + first.first_text_ms + ' ms');
+    if (t.calls?.some(c => c.fallback)) tags.push('已回退全量');
+    for (const [key, label] of [['decision', '决策'], ['embedding', '向量']]) {
+      const info = t.usage_totals[key];
+      if (info?.requests) tags.push(label + ' ' + info.requests + ' 次 · ' + info.ms + ' ms');
+    }
+  }
+  if (t.queue_ms >= 1) tags.push('等待推理 ' + t.queue_ms + ' ms');
+  if (t.qq_total_ms != null) tags.push('QQ 全程 ' + t.qq_total_ms + ' ms');
   const warn = ['partial', 'unconfirmed'].includes(t.delivery);
   return tags.length ? `<div class="metric-note qq-trace ${warn ? 'qq-incomplete' : ''}">${esc(tags.join(' · '))}</div>` : '';
 }

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Sequence
 
 import aiohttp
 
+from .inference_metrics import measure_call, token_counts
 from .context_budget import head_tail
 from .api_resilience import (
     ApiCircuitBreaker,
@@ -269,34 +270,38 @@ class GeminiEmbeddingClient:
                     include_task_type=include_task_type,
                 )
                 try:
-                    async with session.post(url, json=payload, headers=headers) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            vec = self._validated_vector(data.get("embedding") if isinstance(data, dict) else None)
-                            if not vec:
-                                last_err = f"响应向量无效或与请求的 {self.dim} 维不一致"
-                                should_trip_breaker = True
-                                continue
-                            failed_over = idx > 0
-                            if credentials is None:
-                                self.breaker.record_success(creds.provider, failed_over=failed_over)
-                            self.last_error = ""
-                            return EmbeddingResult(
-                                vector=vec,
-                                used=True,
-                                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                                provider=creds.provider,
-                                failed_over=failed_over,
-                            )
-                        body = await resp.text()
-                        ra = parse_retry_after(resp.headers)
-                        if ra is not None:
-                            retry_after = max(retry_after or 0.0, ra)
-                        last_err, cooldown = gemini_error(resp.status, body)
-                        should_trip_breaker |= cooldown
-                        # 仅当存在备用渠道时继续热备尝试，否则立即结束
-                        if idx + 1 >= len(creds_list):
-                            break
+                    with measure_call("query" if task_type == "RETRIEVAL_QUERY" else "document") as call:
+                        async with session.post(url, json=payload, headers=headers) as resp:
+                            call["status"] = resp.status
+                            if resp.status == 200:
+                                data = await resp.json()
+                                if isinstance(data, dict):
+                                    call["input"] = token_counts(data.get("usageMetadata", {}))["input"]
+                                vec = self._validated_vector(data.get("embedding") if isinstance(data, dict) else None)
+                                if not vec:
+                                    last_err = f"响应向量无效或与请求的 {self.dim} 维不一致"
+                                    should_trip_breaker = True
+                                    continue
+                                failed_over = idx > 0
+                                if credentials is None:
+                                    self.breaker.record_success(creds.provider, failed_over=failed_over)
+                                self.last_error = ""
+                                return EmbeddingResult(
+                                    vector=vec,
+                                    used=True,
+                                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                    provider=creds.provider,
+                                    failed_over=failed_over,
+                                )
+                            body = await resp.text()
+                            ra = parse_retry_after(resp.headers)
+                            if ra is not None:
+                                retry_after = max(retry_after or 0.0, ra)
+                            last_err, cooldown = gemini_error(resp.status, body)
+                            should_trip_breaker |= cooldown
+                            # 仅当存在备用渠道时继续热备尝试，否则立即结束
+                            if idx + 1 >= len(creds_list):
+                                break
                 except Exception as err:
                     last_err = type(err).__name__
                     should_trip_breaker = True

@@ -9,6 +9,7 @@ from typing import Iterable
 
 import aiohttp
 
+from .inference_metrics import measure_call, token_counts
 from .context_budget import head_tail
 from .api_resilience import (
     ApiCircuitBreaker,
@@ -228,31 +229,36 @@ class GeminiDecisionClient:
                     endpoints = [self.endpoint] if self.endpoint else _decision_endpoints(creds)
                     channel_ok = False
                     for idx, url in enumerate(endpoints):
+                        stage = "postflight" if "severity" in questions else "preflight"
                         try:
-                            async with session.post(url, json=payload, headers=headers) as resp:
-                                if resp.status == 404 and idx + 1 < len(endpoints):
-                                    continue
-                                if resp.status == 200:
-                                    data = await resp.json()
-                                    answers = data.get("answers") if isinstance(data, dict) else None
-                                    if not isinstance(answers, dict) or not any(
-                                        isinstance(answers.get(k), dict) for k in questions
-                                    ):
-                                        data = None
-                                        last_err = "决策响应缺少对应的答案"
-                                        should_trip_breaker = True
+                            with measure_call(stage) as call:
+                                async with session.post(url, json=payload, headers=headers) as resp:
+                                    call["status"] = resp.status
+                                    if resp.status == 404 and idx + 1 < len(endpoints):
+                                        continue
+                                    if resp.status == 200:
+                                        data = await resp.json()
+                                        if isinstance(data, dict):
+                                            call["input"] = token_counts(data.get("usage", {}))["input"]
+                                        answers = data.get("answers") if isinstance(data, dict) else None
+                                        if not isinstance(answers, dict) or not any(
+                                            isinstance(answers.get(k), dict) for k in questions
+                                        ):
+                                            data = None
+                                            last_err = "决策响应缺少对应的答案"
+                                            should_trip_breaker = True
+                                            break
+                                        used_provider = creds.provider
+                                        failed_over = c_idx > 0
+                                        channel_ok = True
                                         break
-                                    used_provider = creds.provider
-                                    failed_over = c_idx > 0
-                                    channel_ok = True
+                                    body = await resp.text()
+                                    ra = parse_retry_after(resp.headers)
+                                    if ra is not None:
+                                        retry_after = max(retry_after or 0.0, ra)
+                                    last_err, cooldown = gemini_error(resp.status, body)
+                                    should_trip_breaker |= cooldown
                                     break
-                                body = await resp.text()
-                                ra = parse_retry_after(resp.headers)
-                                if ra is not None:
-                                    retry_after = max(retry_after or 0.0, ra)
-                                last_err, cooldown = gemini_error(resp.status, body)
-                                should_trip_breaker |= cooldown
-                                break
                         except Exception as err:
                             last_err = type(err).__name__
                             should_trip_breaker = True

@@ -10,6 +10,7 @@ from pathlib import Path
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaSnapshot
+from ..inference_metrics import first_text, measure_call, token_counts
 from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import LLMBackend, ReplyRequest, ReplyResult
 
@@ -193,7 +194,13 @@ class CodexAppServerBackend(LLMBackend):
                     await self._write_json({"id": msg["id"], "result": {"decision": "decline"}})
                     continue
 
-                if method == "item/completed":
+                if params.get("threadId") and params["threadId"] != tid:
+                    continue
+                if turn_id and params.get("turnId") and params["turnId"] != turn_id:
+                    continue
+                if method == "item/agentMessage/delta":
+                    first_text(params.get("delta", ""))
+                elif method == "item/completed":
                     item = params.get("item") or {}
                     if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
                         final_text = item["text"]
@@ -217,6 +224,7 @@ class CodexAppServerBackend(LLMBackend):
             for attempt in range(2):
                 try:
                     await self._ensure_started()
+                    previous = self._threads.get(req.scope_key)
                     tid = await self._get_or_create_thread(
                         req.scope_key,
                         force_new=(req.reset_scope or attempt > 0),
@@ -225,12 +233,15 @@ class CodexAppServerBackend(LLMBackend):
                     for img_path in req.images:
                         input_items.append({"type": "localImage", "path": str(Path(img_path).resolve())})
 
-                    raw_text, usage = await self._run_turn(
-                        tid,
-                        input_items,
-                        req.schema,
-                        self.config.request_timeout_sec,
-                    )
+                    with measure_call(req.stage, mode="full", chars=len(req.prompt_text), images=len(req.images),
+                                      opened=previous != tid) as call:
+                        raw_text, usage = await self._run_turn(
+                            tid,
+                            input_items,
+                            req.schema,
+                            self.config.request_timeout_sec,
+                        )
+                        call.update(token_counts(usage, codex=True))
                     self._thread_turns[req.scope_key] = self._thread_turns.get(req.scope_key, 0) + 1
                     reply, reply_bubbles, sticker, memory_op = parse_model_output_bubbles(
                         raw_text,

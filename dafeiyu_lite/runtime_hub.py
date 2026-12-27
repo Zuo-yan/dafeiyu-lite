@@ -43,6 +43,7 @@ from .memory_cues import (
     safe_detail,
     wants_episode_detail,
 )
+from .inference_metrics import capture_calls, summarize_calls
 from .life_engine import DafeiyuLifeEngine
 from .memory_backup import (
     MemoryBackupManager,
@@ -2641,6 +2642,7 @@ class RuntimeHub:
         persist_turns: bool = True,
     ) -> dict:
         """执行单轮合规检查、上下文组装、后端推理、表情包解析与记忆写入。"""
+        started = time.perf_counter()
         trace = turn_trace if turn_trace is not None else {}
         # QQ 客户端带入逐句引用键，在收到真实回执后才记录助手回复。网页试聊仍同步落库。
         await_delivery = bool(qq_refs and channel in ("qq_private", "qq_group") and persist_turns)
@@ -2652,8 +2654,10 @@ class RuntimeHub:
         user_recorded = False
         late_failure = None
         try:
-            async with self.limiter.lock:
+            async with self.limiter.lock, capture_calls(trace):
+                trace["queue_ms"] = round((time.perf_counter() - started) * 1000, 1)
                 def _record_failure(err: Exception) -> None:
+                    trace["usage_totals"] = summarize_calls(trace["calls"])
                     detail = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
                     self.metrics.append(
                         TurnMetric(
@@ -2662,7 +2666,7 @@ class RuntimeHub:
                             scope_key=scope_key,
                             backend=self.config.backend,
                             model=self.current_model_label(),
-                            latency_ms=0.0,
+                            latency_ms=round((time.perf_counter() - started) * 1000, 1),
                             sticker="",
                             ok=False,
                             note=type(err).__name__ if await_delivery else detail[:400],
@@ -2823,7 +2827,6 @@ class RuntimeHub:
                     preflight_dec = PreflightDecision(used=False)
                     suggest_web_search = False
                     search_stage = ""
-                    extra_latency_ms = vec_latency_ms
                     recalled = fts_recalled
                     if memory_fast_path:
                         if want_dynamic_d2:
@@ -2852,7 +2855,6 @@ class RuntimeHub:
                             candidate_memories=non_pinned_cands,
                             top_k=self.config.top_k_memories,
                         )
-                        extra_latency_ms += preflight_dec.latency_ms
                         if self.config.decision_memory_rerank and preflight_dec.used and preflight_dec.rejected_memory_ids:
                             rejected = set(preflight_dec.rejected_memory_ids)
                             hybrid_cands = [m for m in hybrid_cands if m.id not in rejected]
@@ -3196,22 +3198,21 @@ class RuntimeHub:
                             send_prompt = full_bundle.prompt_text
                             fallback_prompt = ""
                         try:
-                            res = await self.backend.generate(
-                                ReplyRequest(
-                                    scope_key=backend_scope,
-                                    reset_scope=reset_prompt,
-                                    prompt_text=send_prompt,
-                                    full_prompt_fallback=fallback_prompt,
-                                    schema=full_bundle.schema,
-                                    images=images,
-                                    valid_stickers=valid_aliases,
-                                    allow_memory=allow_memory,
-                                    allow_sticker_hint=allow_sticker,
-                                    model_override=cand_model if self.config.backend == "agy_acp" else "",
-                                )
+                            draft_request = ReplyRequest(
+                                scope_key=backend_scope,
+                                reset_scope=reset_prompt,
+                                prompt_text=send_prompt,
+                                full_prompt_fallback=fallback_prompt,
+                                schema=full_bundle.schema,
+                                images=images,
+                                valid_stickers=valid_aliases,
+                                allow_memory=allow_memory,
+                                allow_sticker_hint=allow_sticker,
+                                model_override=cand_model if self.config.backend == "agy_acp" else "",
                             )
-                            sent_prompt_chars = len(send_prompt)
-                            used_delta_window = is_warm
+                            res = await self.backend.generate(draft_request)
+                            used_delta_window = is_warm and not draft_request.used_fallback
+                            sent_prompt_chars = len(send_prompt if used_delta_window else full_bundle.prompt_text)
                             sent_bundle = delta_bundle if used_delta_window else full_bundle
                             self.backend.record_session_injection(
                                 backend_scope,
@@ -3364,7 +3365,7 @@ class RuntimeHub:
                                 fu_res = await self.backend.generate(
                                     ReplyRequest(
                                         scope_key=backend_scope,
-                                        prompt_text=fu_bundle.prompt_text,
+                                        stage="followup", prompt_text=fu_bundle.prompt_text,
                                         schema=fu_bundle.schema,
                                         images=images,
                                         valid_stickers=valid_aliases,
@@ -3373,7 +3374,6 @@ class RuntimeHub:
                                         model_override=res.model_name if self.config.backend == "agy_acp" else "",
                                     )
                                 )
-                                extra_latency_ms += fu_res.latency_ms
                                 res = fu_res
                             except Exception as fu_err:
                                 integration_action_info["followup_error"] = type(fu_err).__name__
@@ -3421,7 +3421,6 @@ class RuntimeHub:
                     review_res.search_stage = search_stage
 
                 # 罕见大错分流：按诊断（可选要求先调用原生 search_web）打回主模型重答，硬限最多 1 次防死循环
-                rewrite_latency_ms = 0.0
                 if review_res.action == "rewrite":
                     try:
                         rw_runtime_note = self._format_runtime_note(
@@ -3463,7 +3462,7 @@ class RuntimeHub:
                         rw_res = await self.backend.generate(
                             ReplyRequest(
                                 scope_key=backend_scope,
-                                prompt_text=rw_bundle.prompt_text,
+                                stage="rewrite", prompt_text=rw_bundle.prompt_text,
                                 schema=rw_bundle.schema,
                                 images=images,
                                 valid_stickers=valid_aliases,
@@ -3472,7 +3471,6 @@ class RuntimeHub:
                                 model_override=res.model_name if self.config.backend == "agy_acp" else "",
                             )
                         )
-                        rewrite_latency_ms = rw_res.latency_ms
                         res = rw_res
                         review_res.final_reply = rw_res.reply
                         review_res.revised = True
@@ -3493,7 +3491,6 @@ class RuntimeHub:
                     self._prompt_scopes.pop(backend_scope, None)
                 final_bubbles = list(res.reply_bubbles) if res.reply_bubbles else ([final_reply] if final_reply else [])
                 review_badge = review_res.metric_badge()
-                total_latency_ms = round(res.latency_ms + extra_latency_ms + review_res.latency_ms + rewrite_latency_ms, 1)
 
                 # 解析选中的表情包（冷却轮强制为空；正常轮支持别名精准匹配 + FTS5 语义兜底）
                 chosen_sticker: StickerRecord | None = None
@@ -3726,7 +3723,11 @@ class RuntimeHub:
                 if routed_reason:
                     note_parts.append(f"已路由({primary_model} -> {res.model_name}: {routed_reason})")
                 metric_note = " · ".join(note_parts)[:240]
+                total_latency_ms = round((time.perf_counter() - started) * 1000, 1)
                 trace.update(
+                    usage_totals=summarize_calls(trace["calls"]),
+                    prompt_chars=sent_prompt_chars,
+                    sent_episodes=len(sent_bundle.episode_marks),
                     route=dyn_plan.task_level if dyn_plan.used else "fixed",
                     routed=bool(routed_reason),
                     window="delta" if used_delta_window else "full",
@@ -3772,6 +3773,7 @@ class RuntimeHub:
                     "routed_from": primary_model if routed_reason else "",
                     "routed_reason": routed_reason,
                     "usage": res.usage,
+                    "usage_totals": trace["usage_totals"],
                     "recalled_memories": len(pinned_memories) + len(recalled),
                     "candidate_stickers": len(candidates),
                     "review": review_res.to_dict(),

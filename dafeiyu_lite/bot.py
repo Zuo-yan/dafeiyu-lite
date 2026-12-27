@@ -596,10 +596,13 @@ class DafeiyuLiteClient(botpy.Client):
                 urls = self.hub.store.consume_pending_images(*item.key, now=batch.started)
         refs = tuple((idx, part.content, f"附带{len(part.image_urls)}张图" if part.image_urls else "")
                      for part in batch.parts for idx in part.indexes)
+        loop = asyncio.get_running_loop()
+        trace = {"messages": len(batch.parts), "delivery": "pending",
+                 "inbox_ms": round((loop.time() - batch.started) * 1000, 1)}
         await self._process_ready_message(
-            item=item, merged_text=text, merged_urls=urls, qq_refs=refs,
-            trace={"messages": len(batch.parts), "delivery": "pending"},
+            item=item, merged_text=text, merged_urls=urls, qq_refs=refs, trace=trace,
         )
+        trace["qq_total_ms"] = round((loop.time() - batch.started) * 1000, 1)
 
     async def _quick_reply(self, item: Incoming, refs: tuple, *, text: str = "",
                            suggestions: tuple[str, ...] = (), sticker: str = "", file_name: str = "",
@@ -765,6 +768,7 @@ class DafeiyuLiteClient(botpy.Client):
         chunks = prepare_qq_bubbles(raw, scope_type=scope_type, has_sticker=has_media or has_sticker,
                                     reserved=reserved)
         sent_parts: list[Receipt] = []
+        send_started = asyncio.get_running_loop().time()
         for seq, chunk in enumerate(chunks, start=1 + reserved):
             if sent_parts:
                 await asyncio.sleep(human_bubble_delay_sec(chunk))
@@ -772,6 +776,8 @@ class DafeiyuLiteClient(botpy.Client):
                                    reply_to_idx=reply_to_idx if private and not sent_parts else "")
             if not sent:
                 break
+            if not sent_parts:
+                trace["first_send_ms"] = round((asyncio.get_running_loop().time() - send_started) * 1000, 1)
             sent_parts.append(sent)
 
         image = None
@@ -787,6 +793,8 @@ class DafeiyuLiteClient(botpy.Client):
                                                      private=private, sequence=seq)
                 if image:
                     sticker = res["sticker"]
+        if image and not sent_parts:
+            trace["first_send_ms"] = round((asyncio.get_running_loop().time() - send_started) * 1000, 1)
         if not chunks and not image:
             # 纯配图上传失败时仍给用户明确反馈。已尝试的富媒体序号不复用。
             attempted_media = has_media or has_sticker

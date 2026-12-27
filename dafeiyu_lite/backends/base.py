@@ -24,6 +24,8 @@ class ReplyRequest:
     reset_scope: bool = False
     model_override: str = ""
     full_prompt_fallback: str = ""
+    stage: str = "draft"
+    used_fallback: bool = False
 
 
 @dataclass(slots=True)

@@ -14,6 +14,7 @@ from typing import Callable
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot
+from ..inference_metrics import first_text, measure_call, token_counts
 from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import ReplyRequest, ReplyResult
 from .window import WindowBackend, SessionMeta as _SessionMeta
@@ -441,6 +442,7 @@ class AgyAcpBackend(WindowBackend):
                         if su == "agent_message_chunk":
                             content = update.get("content") or {}
                             if content.get("type") == "text" and isinstance(content.get("text"), str):
+                                first_text(content["text"])
                                 chunks.append(content["text"])
                         elif (
                             su == "tool_call"
@@ -730,14 +732,19 @@ class AgyAcpBackend(WindowBackend):
                         prompt_blocks.append(self._encode_image_block(Path(img_path)))
 
                     search_queries: list[str] = []
-                    result, raw_text = await self._rpc_call(
-                        "session/prompt",
-                        {"sessionId": sid, "prompt": prompt_blocks},
-                        timeout=self.config.request_timeout_sec,
-                        expected_session_id=sid,
-                        search_queries_out=search_queries,
-                    )
-                    usage = result.get("usage") or {}
+                    req.used_fallback = bool(opened_new and req.full_prompt_fallback)
+                    mode = "delta" if req.full_prompt_fallback and not opened_new else "full"
+                    with measure_call(req.stage, mode=mode, chars=len(effective_prompt), images=len(req.images),
+                                      opened=opened_new, fallback=req.used_fallback) as call:
+                        result, raw_text = await self._rpc_call(
+                            "session/prompt",
+                            {"sessionId": sid, "prompt": prompt_blocks},
+                            timeout=self.config.request_timeout_sec,
+                            expected_session_id=sid,
+                            search_queries_out=search_queries,
+                        )
+                        usage = result.get("usage") or {}
+                        call.update(token_counts(usage))
                     meta = self._session_meta.get(req.scope_key)
                     if isinstance(usage.get("totalTokens"), int):
                         self._session_tokens[req.scope_key] = int(usage["totalTokens"])
