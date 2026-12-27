@@ -197,6 +197,10 @@ class WebUIServer:
         app.router.add_post("/api/gemini-credentials", self._handle_save_gemini_credentials)
         app.router.add_post("/api/gemini-credentials/test", self._handle_test_gemini_credentials)
         app.router.add_delete("/api/gemini-credentials", self._handle_clear_gemini_credentials)
+        app.router.add_get("/api/reminders", self._handle_reminders)
+        app.router.add_post("/api/reminders", self._handle_update_reminders)
+        app.router.add_get("/api/notebook", self._handle_notebook)
+        app.router.add_post("/api/notebook", self._handle_update_notebook)
         app.router.add_get("/api/cognition", self._handle_get_cognition)
         app.router.add_get("/api/cognition/regions", self._handle_get_cognition_regions)
         app.router.add_post("/api/cognition/profile", self._handle_save_cognition_profile)
@@ -1328,13 +1332,21 @@ class WebUIServer:
         return web.json_response({"ok": True, **self.hub.watch_hub.snapshot(limit_events=24)})
 
     async def _handle_mark_watch_events_read(self, request: web.Request) -> web.Response:
-        body = await request.json() if request.can_read_body else {}
-        ids = body.get("event_ids") if isinstance(body, dict) else None
-        if isinstance(ids, list) and ids:
-            clean_ids = [int(x) for x in ids if str(x).isdigit()]
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "请求内容无效"}, status=400)
+        if body == {}:
+            # 保留控制台原有的全部已读请求。显式空列表只表示没有选中动态。
+            marked = self.hub.store.dismiss_all_watch_events()
         else:
-            clean_ids = [int(ev["id"]) for ev in self.hub.watch_hub.list_events(unread_only=True, limit=100)]
-        marked = self.hub.watch_hub.mark_delivered(clean_ids, via="dismissed")
+            ids = body.get("event_ids") if isinstance(body, dict) else None
+            if not isinstance(ids, list) or len(ids) > 500 or any(
+                type(i) not in (str, int) or not re.fullmatch(r"[0-9]{1,19}", str(i))
+                or not 0 < int(i) < 2**63 for i in ids
+            ):
+                return web.json_response({"ok": False, "error": "无效的动态编号列表"}, status=400)
+            marked = self.hub.watch_hub.mark_delivered([int(i) for i in ids], via="dismissed")
         return web.json_response({"ok": True, "marked": marked, **self.hub.watch_hub.snapshot(limit_events=24)})
 
     async def _handle_self_updater_status(self, _request: web.Request) -> web.Response:
@@ -1398,6 +1410,48 @@ class WebUIServer:
             return web.json_response({"ok": True, "credentials": summary})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_reminders(self, _request: web.Request) -> web.Response:
+        result = await asyncio.to_thread(
+            self.hub.reminders.snapshot, self.hub.get_user_now()[0], ready=self.hub.qq_ready,
+        )
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def _handle_update_reminders(self, request: web.Request) -> web.Response:
+        if request.content_type != "application/json":
+            return web.json_response({"error": "需要 JSON 请求。"}, status=415)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请检查提醒参数。")
+            message = await asyncio.to_thread(self.hub.reminders.change, body, self.hub.get_user_now()[0])
+        except (json.JSONDecodeError, UnicodeError):
+            return web.json_response({"error": "提醒请求格式不正确。"}, status=400)
+        except ValueError as err:
+            return web.json_response({"error": str(err)}, status=400)
+        return web.json_response({"ok": True, "message": message}, headers={"Cache-Control": "no-store"})
+
+    async def _handle_notebook(self, request: web.Request) -> web.Response:
+        # 不接收外部作用域参数，始终以当前绑定为准。
+        try:
+            result = await asyncio.to_thread(self.hub.notebook.snapshot, request.query.get("day", ""))
+        except ValueError:
+            return web.json_response({"error": "请填写有效的日记日期。"}, status=400)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def _handle_update_notebook(self, request: web.Request) -> web.Response:
+        if request.content_type != "application/json":
+            return web.json_response({"error": "需要 JSON 请求。"}, status=415)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请检查手账参数。")
+            message = self.hub.notebook.change(body)
+        except (json.JSONDecodeError, UnicodeError):
+            return web.json_response({"error": "手账请求格式不正确。"}, status=400)
+        except ValueError as err:
+            return web.json_response({"error": str(err)}, status=400)
+        return web.json_response({"ok": True, "message": message}, headers={"Cache-Control": "no-store"})
 
     async def _handle_get_cognition(self, _request: web.Request) -> web.Response:
         return web.json_response(self.hub.get_cognition_snapshot())
@@ -1492,8 +1546,10 @@ class WebUIServer:
         try:
             res = await self.hub.refresh_cognition_impression()
             return web.json_response({**res, "status": self.hub.get_status_snapshot()})
-        except Exception as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except Exception:
+            return web.json_response({"ok": False, "error": "手账刷新失败，请稍后重试"}, status=500)
 
     async def _handle_get_life(self, _request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "life": self.hub.get_life_snapshot()})

@@ -59,6 +59,7 @@ class IntegrationHost:
     is_bot_weather_enabled: Callable[[], bool] = lambda: False
     get_self_updater: Callable[[], Any] = lambda: None
     get_watch_hub: Callable[[], Any] = lambda: None
+    allow_group_weather: Callable[[], bool] = lambda: True
 
 
 class BaseIntegration(ABC):

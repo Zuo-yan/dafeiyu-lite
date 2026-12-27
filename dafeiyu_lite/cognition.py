@@ -15,6 +15,7 @@ from typing import Any
 import aiohttp
 
 from .api_secrets import mask_secret
+from .memory_cues import safe_detail
 from .integrations.base import ActionResult
 
 logger = logging.getLogger(__name__)
@@ -267,8 +268,11 @@ def default_cognition_profile(
 def _deep_merge(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
     for k, v in (incoming or {}).items():
-        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
-            out[k] = _deep_merge(out[k], v)
+        if k in out and isinstance(out[k], dict):
+            if isinstance(v, dict):
+                out[k] = _deep_merge(out[k], v)
+        elif k in out and isinstance(out[k], bool) and type(v) is not bool:
+            continue
         else:
             out[k] = copy.deepcopy(v)
     return out
@@ -436,7 +440,7 @@ class MapServiceClient:
         return {
             "provider": "amap",
             "formatted_address": str(hit.get("formatted_address") or address).strip(),
-            "city_label": "·".join(pub_parts) or city or prov or address[:24],
+            "city_label": "·".join(pub_parts),
             "province": prov,
             "city": city or prov,
             "district": dist,
@@ -496,7 +500,7 @@ class MapServiceClient:
         return {
             "provider": "google",
             "formatted_address": str(hit.get("formatted_address") or address).strip(),
-            "city_label": "·".join(pub_parts) or address[:24],
+            "city_label": "·".join(pub_parts),
             "province": admin1,
             "city": locality or admin1,
             "district": sublocality,
@@ -836,7 +840,10 @@ class OwnerCognitionManager:
             pass
 
     def get_profile(self) -> dict[str, Any]:
-        return copy.deepcopy(self._profile)
+        profile = copy.deepcopy(self._profile)
+        profile["impression"].pop("source_digest", None)
+        profile["impression"].pop("source_last_turn", None)
+        return profile
 
     def sync_from_config(
         self,
@@ -874,6 +881,18 @@ class OwnerCognitionManager:
         if not isinstance(payload, dict):
             raise ValueError("无效的认知档案数据")
 
+        # 校验或落盘失败时，运行中也继续沿用上次成功保存的档案。
+        previous = self._profile
+        self._profile = copy.deepcopy(previous)
+        try:
+            self._apply_profile(payload)
+            self._save()
+        except Exception:
+            self._profile = previous
+            raise
+        return self.get_profile()
+
+    def _apply_profile(self, payload: dict[str, Any]) -> None:
         if isinstance(payload.get("owner"), dict):
             o_in = payload["owner"]
             owner = self._profile["owner"]
@@ -888,14 +907,11 @@ class OwnerCognitionManager:
                 if rv != owner.get("region_value"):
                     owner["region_value"] = rv
                     pub = format_region_public_label(rv)
-                    if pub and "city_label" not in o_in:
-                        owner["city_label"] = pub
-                    # 切换大区时若未同时传入新坐标，则清空旧坐标以免天气沿用旧坐标
-                    if "lat" not in o_in and "lon" not in o_in:
-                        owner["lat"] = None
-                        owner["lon"] = None
-                        owner["gcj_lat"] = None
-                        owner["gcj_lon"] = None
+                    owner["city_label"] = pub or "中国（北京时间）"
+                    owner["formatted_address"] = ""
+                    owner["detail_address"] = ""
+                    for key in ("lat", "lon", "gcj_lat", "gcj_lon"):
+                        owner[key] = None
             if "city_label" in o_in:
                 cl = str(o_in.get("city_label") or "").strip()[:60]
                 if cl:
@@ -904,22 +920,29 @@ class OwnerCognitionManager:
                     owner["city_label"] = format_region_public_label(owner["region_value"]) or owner["city_label"]
             if "detail_address" in o_in:
                 da = str(o_in.get("detail_address") or "").strip()[:160]
-                if da != owner.get("detail_address") and "lat" not in o_in:
+                if da != owner.get("detail_address"):
                     owner["formatted_address"] = ""
+                    for key in ("lat", "lon", "gcj_lat", "gcj_lon"):
+                        owner[key] = None
                 owner["detail_address"] = da
             if "formatted_address" in o_in:
                 owner["formatted_address"] = str(o_in.get("formatted_address") or "").strip()[:200]
             for coord_k in ("lat", "lon", "gcj_lat", "gcj_lon"):
                 if coord_k in o_in:
                     raw_c = o_in.get(coord_k)
-                    owner[coord_k] = round(float(raw_c), 6) if raw_c not in (None, "") else None
+                    owner[coord_k] = self._coordinate(coord_k, raw_c)
+            for lat, lon in (("lat", "lon"), ("gcj_lat", "gcj_lon")):
+                if (owner[lat] is None) != (owner[lon] is None):
+                    raise ValueError("经纬度必须成对提供")
             if "timezone" in o_in:
                 tz = str(o_in.get("timezone") or "").strip()[:64]
                 if tz:
                     owner["timezone"] = tz
             if "group_location_visibility" in o_in:
-                vis = str(o_in.get("group_location_visibility") or "city").strip().lower()
-                owner["group_location_visibility"] = vis if vis in VALID_GROUP_LOC_VIS else "city"
+                vis = str(o_in["group_location_visibility"]).strip().lower()
+                if vis not in VALID_GROUP_LOC_VIS:
+                    raise ValueError("群聊位置可见范围无效")
+                owner["group_location_visibility"] = vis
 
         if isinstance(payload.get("bot"), dict):
             b_in = payload["bot"]
@@ -939,7 +962,7 @@ class OwnerCognitionManager:
             for coord_k in ("lat", "lon"):
                 if coord_k in b_in:
                     raw_c = b_in.get(coord_k)
-                    bot[coord_k] = round(float(raw_c), 6) if raw_c not in (None, "") else None
+                    bot[coord_k] = self._coordinate(coord_k, raw_c)
             if "bot_weather_enabled" in b_in:
                 bot["bot_weather_enabled"] = bool(b_in.get("bot_weather_enabled"))
 
@@ -979,6 +1002,9 @@ class OwnerCognitionManager:
         if isinstance(payload.get("impression"), dict):
             i_in = payload["impression"]
             imp = self._profile["impression"]
+            for flag in ("inject_to_prompt", "locked"):
+                if flag in i_in and type(i_in[flag]) is not bool:
+                    raise ValueError("印象开关必须是布尔值")
             if "manual_note" in i_in:
                 imp["manual_note"] = str(i_in.get("manual_note") or "").strip()[:300]
             if "inject_to_prompt" in i_in:
@@ -992,8 +1018,14 @@ class OwnerCognitionManager:
             if "bond_title" in i_in and str(i_in.get("bond_title") or "").strip():
                 imp["bond_title"] = str(i_in.get("bond_title") or "").strip()[:40]
 
-        self._save()
-        return self.get_profile()
+    @staticmethod
+    def _coordinate(key: str, value: Any) -> float | None:
+        if value in (None, ""):
+            return None
+        n = float(value)
+        if not math.isfinite(n) or abs(n) > (90 if key.endswith("lat") else 180):
+            raise ValueError("地图坐标超出范围")
+        return round(n, 6)
 
     def apply_geocoded_owner_location(
         self,
@@ -1002,20 +1034,25 @@ class OwnerCognitionManager:
         detail_address: str = "",
         region_value: str = "",
     ) -> dict[str, Any]:
-        owner = self._profile["owner"]
-        if region_value and region_value.strip():
-            owner["region_value"] = region_value.strip()[:120]
-        if detail_address:
-            owner["detail_address"] = detail_address.strip()[:160]
-        owner["formatted_address"] = str(geo.get("formatted_address") or "").strip()[:200]
-        if geo.get("city_label"):
-            owner["city_label"] = str(geo["city_label"]).strip()[:60]
-        owner["lat"] = round(float(geo["lat"]), 6)
-        owner["lon"] = round(float(geo["lon"]), 6)
-        owner["gcj_lat"] = round(float(geo.get("gcj_lat", geo["lat"])), 6)
-        owner["gcj_lon"] = round(float(geo.get("gcj_lon", geo["lon"])), 6)
-        self._save()
-        return self.get_profile()
+        if geo.get("lat") in ("", None) or geo.get("lon") in ("", None):
+            raise ValueError("地图未返回有效坐标")
+        region = region_value.strip() or self._profile["owner"]["region_value"]
+        return self.update_profile({"owner": {
+            "region_value": region, "detail_address": detail_address,
+            "formatted_address": geo.get("formatted_address", ""),
+            "city_label": geo.get("city_label") or format_region_public_label(region) or "中国（北京时间）",
+            "lat": geo["lat"], "lon": geo["lon"],
+            "gcj_lat": geo.get("gcj_lat", geo["lat"]), "gcj_lon": geo.get("gcj_lon", geo["lon"]),
+        }})
+
+    def impression_cutoff(self) -> int | None:
+        imp = self._profile["impression"]
+        if imp.get("inject_to_prompt") and imp.get("source_digest") and type(imp.get("source_last_turn")) is int:
+            return imp.get("source_last_turn", 0)
+        return None
+
+    def impression_matches(self, fingerprint: str) -> bool:
+        return bool(fingerprint and self._profile["impression"].get("source_digest") == fingerprint)
 
     def update_generated_impression(
         self,
@@ -1027,23 +1064,27 @@ class OwnerCognitionManager:
         tags: list[str],
         source_memory_count: int = 0,
         source_turn_count: int = 0,
+        source_digest: str = "",
+        source_last_turn: int = 0,
     ) -> dict[str, Any]:
-        imp = self._profile["impression"]
-        if bond_title.strip():
-            imp["bond_title"] = bond_title.strip()[:36]
-        if mood.strip():
-            imp["mood"] = mood.strip()[:20]
-        if mood_note.strip():
-            imp["mood_note"] = mood_note.strip()[:90]
-        if summary.strip():
-            imp["summary"] = summary.strip()[:380]
-        clean_tags = [str(t).strip()[:16] for t in (tags or []) if str(t).strip()][:8]
-        if clean_tags:
-            imp["tags"] = clean_tags
-        imp["updated_at"] = time.time()
-        imp["source_memory_count"] = int(source_memory_count)
-        imp["source_turn_count"] = int(source_turn_count)
-        self._save()
+        fields = (bond_title, mood, mood_note, summary)
+        if (not isinstance(tags, list) or not tags
+                or not all(isinstance(v, str) and safe_detail(v) for v in (*fields, *tags))):
+            raise ValueError("印象内容不完整或包含敏感信息，已保留原手账")
+        previous = self._profile["impression"]
+        self._profile["impression"] = {
+            **previous, "bond_title": bond_title.strip()[:36], "mood": mood.strip()[:20],
+            "mood_note": mood_note.strip()[:90], "summary": summary.strip()[:380],
+            "tags": list(dict.fromkeys(t.strip()[:16] for t in tags))[:8],
+            "updated_at": time.time(), "source_memory_count": int(source_memory_count),
+            "source_last_turn": source_last_turn,
+            "source_turn_count": int(source_turn_count), "source_digest": source_digest,
+        }
+        try:
+            self._save()
+        except Exception:
+            self._profile["impression"] = previous
+            raise
         return self.get_profile()
 
     def is_impression_due(self, *, now: float | None = None) -> bool:
@@ -1063,9 +1104,30 @@ class OwnerCognitionManager:
         """返回脱敏后的城市/区级公开地名（绝不包含详细街道门牌）。"""
         owner = self._profile["owner"]
         city = str(owner.get("city_label") or "").strip()
-        if city:
-            return city
-        return format_region_public_label(str(owner.get("region_value") or "")) or "中国（北京时间）"
+        region = format_region_public_label(str(owner.get("region_value") or ""))
+        for label in (city, region):
+            if not safe_detail(label):
+                continue
+            if any(owner.get(k) and (owner[k] in label or label == owner[k][:24])
+                   for k in ("detail_address", "formatted_address")):
+                continue
+            return label
+        return "中国（北京时间）"
+
+    def group_location(self) -> str:
+        owner = self._profile["owner"]
+        if owner.get("group_location_visibility") == "hidden":
+            return "各自所在地"
+        label = self.get_public_user_location()
+        parts = label.split("·")
+        # 直辖市不带区名，省市两级之后也不再展示区县。
+        if parts[0].endswith("市"):
+            return parts[0]
+        return "·".join(parts[:2])
+
+    def group_weather_allowed(self) -> bool:
+        return (self._profile["owner"].get("group_location_visibility") == "city"
+                and self.group_location() == self.get_public_user_location())
 
     def get_user_region_value(self) -> str:
         return str(self._profile["owner"].get("region_value") or "").strip()
@@ -1124,7 +1186,7 @@ class OwnerCognitionManager:
             cnt += 1
         return cnt
 
-    def build_prompt_note(self, *, scope_type: str, is_owner: bool) -> str:
+    def build_prompt_note(self, *, scope_type: str, is_owner: bool, impression_current: bool = False) -> str:
         """零冗余增量模式：仅注入显式偏离人设卡的微调项与私聊专属住址，未改项一字不塞。"""
         owner = self._profile["owner"]
         tuning = self._profile["tuning"]
@@ -1178,7 +1240,7 @@ class OwnerCognitionManager:
             manual_note = str(imp.get("manual_note") or "").strip()
             if manual_note:
                 lines.append(f"- 主人补充备注：{manual_note}")
-            if bool(imp.get("inject_to_prompt", False)):
+            if impression_current and imp.get("inject_to_prompt", False):
                 imp_summary = str(imp.get("summary") or "").strip()
                 if imp_summary and float(imp.get("updated_at") or 0.0) > 0:
                     tags = "、".join(imp.get("tags") or [])

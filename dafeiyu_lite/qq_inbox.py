@@ -11,6 +11,8 @@ from typing import Awaitable, Callable
 from .context_budget import MAX_INPUT_CHARS as MAX_TEXT
 from .qq_media import MAX_IMAGES
 from .qq_play import PRIVATE_ACTIONS
+from .private_notebook import notebook_command
+from .reminder_text import command as reminder_command
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,7 @@ def event_text(data: dict, *, has_images: bool) -> tuple[str, str]:
                      if isinstance(v := fields.get(k), str) and v.strip()]
             if parts:
                 return "（对方分享了一张卡片）" + " · ".join(dict.fromkeys(parts)), "card"
-        return text or "（对方分享了一张卡片，未提供内容）", "card"
+        return "（对方分享了一张卡片，未提供内容）", "card"
     if typ in ("101", "102"):
         # 不把转发的聊天记录当作主人本人下达的指令。
         return "", "unsupported"
@@ -99,10 +101,11 @@ class Incoming:
 
     @property
     def standalone(self) -> bool:
-        return bool(self.kind != "text" or (self.scope_type == "private" and self.content in PRIVATE_ACTIONS)
+        return bool(self.kind != "text" or len(self.content) > MAX_TEXT or reminder_command(self.content)
+                    or (self.scope_type == "private" and (
+                        self.content in PRIVATE_ACTIONS or notebook_command(self.content) is not None))
                     or self.quoted or self.ref_msg_id or self.ref_raw_text
-                    or self.content == "表情包测试" or self.content.startswith(("发表情包 ", "/"))
-                    or len(self.content) > MAX_TEXT)
+                    or self.content == "表情包测试" or self.content.startswith(("发表情包 ", "/")))
 
 
 @dataclass(slots=True)

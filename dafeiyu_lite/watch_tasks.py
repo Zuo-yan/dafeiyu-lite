@@ -274,24 +274,34 @@ class WatchTaskHub:
                         continue
                 pid = str(task.get("plugin_id") or "").strip()
                 entry = integrations.get_service_entry(pid) if hasattr(integrations, "get_service_entry") else None
-                if entry is None:
+                if not entry or not entry[1].get("enabled", False) or not hasattr(entry[0], "poll_watch_task"):
+                    if force_task_id is not None:
+                        errors.append("对应拓展未安装、未启用或不支持巡检")
                     continue
                 svc, cfg, secrets = entry
-                if not cfg.get("enabled", False):
-                    continue
-                if not hasattr(svc, "poll_watch_task"):
+
+                # 其他任务等待响应时，当前任务也可能被暂停、删除或重新配置。
+                if self.store.get_watch_task(task["id"]) != task:
                     continue
                 try:
                     result = await svc.poll_watch_task(task, cfg, secrets)
                 except NotImplementedError:
+                    if force_task_id is not None:
+                        errors.append("对应拓展不支持巡检")
                     continue
                 except Exception as err:
-                    msg = f"{type(err).__name__}: {err}"
+                    if self.store.get_watch_task(task["id"]) != task:
+                        continue
+                    msg = f"巡检失败（{type(err).__name__}）"
                     self.store.update_watch_task_state(task["id"], last_checked_at=ts, last_error=msg, now=ts)
                     errors.append(f"{task.get('target_label')}: {msg}")
-                    logger.warning("巡检盯梢任务 %s (%s) 失败: %s", task.get("id"), pid, err)
+                    logger.warning("巡检盯梢任务 %s (%s) 失败: %s", task.get("id"), pid, type(err).__name__)
                     continue
 
+                if self.store.get_watch_task(task["id"]) != task:
+                    if force_task_id is not None:
+                        errors.append("任务已变更，本次巡检结果已跳过")
+                    continue
                 checked += 1
                 res_dict = result if isinstance(result, dict) else {}
                 new_cursor = res_dict.get("cursor")
@@ -304,7 +314,7 @@ class WatchTaskHub:
                     inserted = self.add_events(task_id=task["id"], plugin_id=pid, events=raw_events, now=ts)
                     new_events_total += len(inserted)
 
-                next_status = "paused" if pause_task else (task.get("status") if not err_msg else None)
+                next_status = "paused" if pause_task else None
                 self.store.update_watch_task_state(
                     task["id"],
                     status=next_status,
@@ -335,10 +345,7 @@ class WatchTaskHub:
     def snapshot(self, *, limit_events: int = 20) -> dict[str, Any]:
         tasks = self.store.list_watch_tasks()
         events = self.store.list_watch_events(limit=limit_events)
-        unread_by_task: dict[int, int] = {}
-        for ev in self.store.list_watch_events(unread_only=True, limit=100):
-            tid = int(ev.get("task_id") or 0)
-            unread_by_task[tid] = unread_by_task.get(tid, 0) + 1
+        unread_by_task = self.store.unread_watch_counts()
         enriched_tasks: list[dict[str, Any]] = []
         for t in tasks:
             item = dict(t)
@@ -347,5 +354,5 @@ class WatchTaskHub:
         return {
             "tasks": enriched_tasks,
             "events": events,
-            "unread_count": self.count_unread(),
+            "unread_count": sum(unread_by_task.values()),
         }

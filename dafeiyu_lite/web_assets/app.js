@@ -9,6 +9,7 @@ const TAB_TITLES = {
   overview: '运行总览',
   models: '模型与接口',
   cognition: '认知与印象',
+  notebook: '私聊手账',
   persona: '极简人设工坊',
   stickers: '表情包库',
   memories: '记忆与上下文',
@@ -22,6 +23,7 @@ const COVER_COPY = {
   overview: ['Overview', '运行总览', '查看引擎、订阅余量与两地时间。'],
   models: ['Engine', '模型与接口', '切换推理引擎，管理路由、审核与接口凭据。'],
   cognition: ['Profile', '认知与印象', '看看她眼中的你，调整陪伴方式。'],
+  notebook: ['Notebook', '私聊手账', '翻日记、教黑话，或约好下次提醒和关心你的时间。'],
   persona: ['Persona', '人设工坊', '写下大肥鱼的性格、语气和故事。'],
   stickers: ['Stickers', '表情收藏', '整理表情、情绪标签和适用场景。'],
   memories: ['Memory', '记忆与上下文', '回顾对话，整理值得记住的事。'],
@@ -303,6 +305,7 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     loadModelsConfig();
   }
   if (tabName === 'cognition') loadCognition();
+  if (tabName === 'notebook') window.FishNotebook?.load();
   if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
@@ -1836,7 +1839,9 @@ function renderPluginTraceBadges(trace, { showUnused = true } = {}) {
   return badges.join('');
 }
 
+let healthRevision = 0;
 function renderQQHealth(health) {
+  healthRevision++;
   if (!health) return;
   const badge = $('qq-loop-badge');
   const slow = health.lag_ms >= 500;
@@ -1853,7 +1858,7 @@ function renderQQHealth(health) {
     `卡顿 ≥ 500 ms 共 ${health.stalls} 次`,
   ];
   for (const [key, label] of Object.entries({
-    partial: '部分送达', unconfirmed: '未确认送达', expired: '过期或无标识',
+    partial: '部分送达', fallback: '兜底提示', unconfirmed: '未确认送达', expired: '过期或无标识',
     busy: '队列已满', typing_errors: '输入提示失败',
   })) {
     if (health[key]) summary.push(`${label} ${health[key]} 次`);
@@ -1869,10 +1874,32 @@ function metricTraceHtml(t) {
     unconfirmed: '未确认送达', fallback: '已发兜底提示' })[t.delivery]);
   if (t.window) {
     tags.push(({ casual: '闲聊', standard: '常规', deep: '深度' })[t.route] || '固定');
-    tags.push(t.window === 'delta' ? `增量少发 ${t.saved_chars} 字符` : '完整上下文');
-    tags.push(t.fast_path ? '闲聊快速回复' : `记忆 ${t.memories} 条 · 片段 ${t.episodes} 个 · 检索 ${t.recall_ms} ms`);
+    tags.push((t.window === 'delta' ? '增量首稿' : '完整首稿') + ' ' + t.prompt_chars + ' 字符');
+    tags.push(t.fast_path ? '闲聊快速回复' : `记忆 ${t.memories} 条 · 片段召回 ${t.episodes} / 发送 ${t.sent_episodes} · 检索 ${t.recall_ms} ms`);
+    if (t.parallel_fts) tags.push('全文与向量并行');
+    if (t.budget_chars) {
+      const tier = ({ compact: '精简', normal: '日常', detail: '详细', fixed: '固定' })[t.budget_mode];
+      tags.push((tier || '非置顶') + '目标 ' + t.budget_chars + ' 字 / ' + t.budget_items + ' 条');
+    }
+    if (t.early_rotation) tags.push('首段变慢，已提前换窗');
     if (t.plugin_ms > 0) tags.push(`拓展 ${t.plugin_ms} ms`);
   }
+  const main = t.usage_totals?.main;
+  if (main?.requests) {
+    tags.push('主模型 ' + main.requests + ' 次 · 共 ' + main.chars + ' 字符');
+    tags.push('输入 / 输出 / 缓存读 ' + [main.input, main.output, main.cached].map(n => n ?? '未知').join(' / '));
+    const first = t.calls?.find(c => c.stage === 'draft' && c.ok);
+    if (first?.generation_index) tags.push('窗口第 ' + first.generation_index + ' 次生成');
+    if (first?.first_text_ms != null) tags.push('首段 ' + first.first_text_ms + ' ms');
+    if (t.calls?.some(c => c.fallback)) tags.push('已回退全量');
+    for (const [key, label] of [['decision', '决策'], ['embedding', '向量']]) {
+      const info = t.usage_totals[key];
+      if (info?.requests) tags.push(label + ' ' + info.requests + ' 次 · ' + info.ms + ' ms');
+    }
+  }
+  if (t.queue_ms >= 1) tags.push('等待推理 ' + t.queue_ms + ' ms');
+  if (t.first_send_ms != null) tags.push('首条发送至回执 ' + t.first_send_ms + ' ms');
+  if (t.qq_total_ms != null) tags.push('QQ 全程 ' + t.qq_total_ms + ' ms');
   const warn = ['partial', 'unconfirmed'].includes(t.delivery);
   return tags.length ? `<div class="metric-note qq-trace ${warn ? 'qq-incomplete' : ''}">${esc(tags.join(' · '))}</div>` : '';
 }
@@ -2331,6 +2358,15 @@ async function loadScopeData() {
   await Promise.all([loadMemories(), loadTurns(), loadMemoryLifecycle(), loadMemoryBackups()]);
 }
 
+function renderReconcileStatus(info) {
+  const badge = $('mem-reconcile-badge');
+  if (!badge || !info) return;
+  const waiting = info.pending ? '待处理 ' + info.pending + ' 条' : '暂无待处理';
+  const retry = info.retrying ? ' · 其中 ' + info.retrying + ' 条稍后重试' : '';
+  badge.textContent = (info.enabled ? '自动核对：' : '核对已暂停 · ') + waiting + retry;
+  badge.className = 'badge tabular' + (info.retrying ? ' warn' : info.enabled && !info.pending ? ' ok' : '');
+}
+
 function renderMemoryLifecycle(data) {
   if (!data) return;
   const w = data.window || {};
@@ -2347,6 +2383,7 @@ function renderMemoryLifecycle(data) {
     $('mem-volume-badge').textContent = `非置顶 ${vol.count ?? 0}/${vol.min_memories ?? 100} 条 · ${vol.total_chars ?? 0}/${vol.min_chars ?? 8000} 字`;
     $('mem-volume-badge').className = `badge tabular ${over ? 'warn' : ''}`;
   }
+  renderReconcileStatus(data.reconcile);
   const tc = data.tier_classification || {};
   if ($('mem-classify-badge')) {
     const intervalH = tc.interval_hours || 72;
@@ -2419,7 +2456,7 @@ function renderMemoryGraphAndDossiers(gd) {
   if ($('mem-graph-dossiers')) $('mem-graph-dossiers').textContent = String(dossiers.length);
   if ($('mem-graph-ready')) $('mem-graph-ready').textContent = String(readyGroups.length);
   if ($('mem-graph-indexed-meta')) $('mem-graph-indexed-meta').textContent = `已入图 ${indexedCnt} 条活跃记忆`;
-  if ($('mem-graph-budget-meta')) $('mem-graph-budget-meta').textContent = `O(1) 动态预算 ≤ ${budgetChars} 字`;
+  if ($('mem-graph-budget-meta')) $('mem-graph-budget-meta').textContent = ((gd.adaptive ? '按话题分配' : '固定预算') + ' · 非置顶目标 ' + budgetChars + ' 字');
   if ($('mem-graph-summary-badge')) {
     $('mem-graph-summary-badge').textContent = `${edgesCnt} 边 · ${entitiesCnt} 实体 · ${dossiers.length} 张实体卡`;
     $('mem-graph-summary-badge').className = `badge tabular ${edgesCnt > 0 ? 'ok' : 'gemini'}`;
@@ -3646,6 +3683,9 @@ function applyGuardrailFields(g) {
   $('gr-max-hour').value = g.max_requests_per_hour;
   $('gr-max-turns').value = g.max_turns;
   $('gr-top-k').value = g.top_k_memories;
+  $('gr-memory-chars').value = g.memory_prompt_char_budget ?? 480;
+  $('gr-adaptive-memory').checked = g.adaptive_memory_enabled !== false;
+  $('gr-adaptive-window').checked = g.adaptive_window_enabled === true;
   $('gr-media-win').value = g.media_link_window_sec;
   $('gr-qq-private-ms').value = g.qq_private_merge_ms;
   $('gr-qq-group-ms').value = g.qq_group_merge_ms;
@@ -3655,7 +3695,10 @@ function applyGuardrailFields(g) {
   $('gr-model-cooldown').value = g.model_cooldown_sec ?? 120;
   $('gr-max-stk').value = g.max_sticker_candidates;
   $('gr-stk-gap').value = g.sticker_min_gap_turns ?? 2;
+  if ($('gr-codex-delta')) $('gr-codex-delta').checked = g.codex_incremental_enabled === true;
+  if ($('gr-continuation-delta')) $('gr-continuation-delta').checked = g.continuation_delta_enabled !== false;
   if ($('gr-incremental-window')) $('gr-incremental-window').checked = g.incremental_window_enabled !== false;
+  $('gr-auto-reconcile').checked = g.memory_auto_reconcile_enabled !== false;
   if ($('gr-consolidation-enabled')) $('gr-consolidation-enabled').checked = g.consolidation_enabled !== false;
   if ($('gr-window-max-tokens')) $('gr-window-max-tokens').value = g.window_max_tokens ?? 30000;
   if ($('gr-window-max-turns')) $('gr-window-max-turns').value = g.window_max_turns ?? 25;
@@ -3687,6 +3730,7 @@ function applyReviewFields(g) {
   $('gr-decision-model').value = g.decision_model || '';
   if ($('gr-review-mode')) $('gr-review-mode').value = g.post_review_mode || 'smart';
   if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
+  if ($('gr-decision-limit')) $('gr-decision-limit').value = g.decision_candidate_limit ?? 40;
   if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
   if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
   if ($('gr-embedding-enabled')) $('gr-embedding-enabled').checked = g.embedding_enabled !== false;
@@ -4151,6 +4195,7 @@ async function saveReviewConfig() {
         post_review_mode: $('gr-review-mode')?.value || 'smart',
         decision_model: $('gr-decision-model').value.trim(),
         decision_enabled: !!$('gr-decision-enabled')?.checked,
+        decision_candidate_limit: Number($('gr-decision-limit')?.value || 40),
         decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
         web_search_enabled: !!$('gr-web-search-enabled')?.checked,
         embedding_enabled: !!$('gr-embedding-enabled')?.checked,
@@ -4186,6 +4231,9 @@ async function saveGuardrails() {
         max_requests_per_hour: Number($('gr-max-hour').value),
         max_turns: Number($('gr-max-turns').value),
         top_k_memories: Number($('gr-top-k').value),
+        memory_prompt_char_budget: Number($('gr-memory-chars').value),
+        adaptive_memory_enabled: $('gr-adaptive-memory').checked,
+        adaptive_window_enabled: $('gr-adaptive-window').checked,
         media_link_window_sec: Number($('gr-media-win').value),
         qq_private_merge_ms: Number($('gr-qq-private-ms').value),
         qq_group_merge_ms: Number($('gr-qq-group-ms').value),
@@ -4194,8 +4242,11 @@ async function saveGuardrails() {
         model_cooldown_sec: Number($('gr-model-cooldown').value),
         max_sticker_candidates: Number($('gr-max-stk').value),
         sticker_min_gap_turns: Number($('gr-stk-gap').value),
+        codex_incremental_enabled: !!$('gr-codex-delta')?.checked,
+        continuation_delta_enabled: !!$('gr-continuation-delta')?.checked,
         incremental_window_enabled: !!$('gr-incremental-window')?.checked,
         consolidation_enabled: !!$('gr-consolidation-enabled')?.checked,
+        memory_auto_reconcile_enabled: $('gr-auto-reconcile').checked,
         window_max_tokens: Number($('gr-window-max-tokens')?.value || 30000),
         window_max_turns: Number($('gr-window-max-turns')?.value || 25),
         window_max_age_hours: Number($('gr-window-max-age')?.value || 48),
@@ -4412,6 +4463,7 @@ function setTimezoneField(id, value) {
 }
 
 function bindEvents() {
+  window.FishNotebook?.init();
   for (const id of ['gr-bot-tz', 'gr-user-tz']) {
     const input = $(id);
     const preset = $(id + '-preset');
@@ -4926,7 +4978,17 @@ function bindEvents() {
     else window.DafeiyuPet?.enterSleep?.();
   });
   $('btn-cog-refresh-imp')?.addEventListener('click', refreshCognitionImpression);
-  $('btn-cog-save-all')?.addEventListener('click', saveCognitionProfile);
+  $('btn-cog-save-all')?.addEventListener('click', () => saveCognitionProfile());
+  $('btn-cog-save-imp')?.addEventListener('click', () => saveCognitionProfile(true));
+  for (const event of ['input', 'change']) {
+    $('tab-cognition')?.addEventListener(event, (e) => {
+      const id = e.target.id || '';
+      if (id.startsWith('cog-imp-')) markCognitionEdit('impression');
+      else if (e.target.closest('#cog-region-cascader')) markCognitionEdit('region');
+      else if (id.startsWith('cog-') && !id.endsWith('-key')) markCognitionEdit('profile');
+      else if (id.startsWith('life-')) markCognitionEdit('life');
+    });
+  }
   $('btn-cog-tune-reset')?.addEventListener('click', resetCognitionTuningDefaults);
   $('btn-cog-geocode')?.addEventListener('click', geocodeOwnerAddress);
   $('btn-cog-amap-save')?.addEventListener('click', () => saveCognitionMapKey('amap'));
@@ -6276,7 +6338,9 @@ async function loadIntegrations() {
   }
 }
 
-function renderWatchTasks(data) {
+let watchRevision = 0;
+function renderWatchTasks(data, background = false) {
+  watchRevision++;
   const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
   const events = Array.isArray(data?.events) ? data.events : [];
   const unread = Number(data?.unread_count || 0);
@@ -6293,7 +6357,7 @@ function renderWatchTasks(data) {
     unreadBadge.className = unread > 0 ? 'badge badge-ok' : 'badge';
   }
   if (markBtn) markBtn.hidden = unread <= 0;
-  if (card && unread > 0 && !card.open) card.open = true;
+  if (!background && card && unread > 0 && !card.open) card.open = true;
 
   if (listEl) {
     if (!tasks.length) {
@@ -6349,8 +6413,10 @@ function renderWatchTasks(data) {
 }
 
 async function loadWatchTasks(notify = false) {
+  const request = ++watchRevision;
   try {
     const data = await api('/api/watch-tasks');
+    if (request !== watchRevision) return;
     renderWatchTasks(data);
     if (notify) showToast('已刷新盯梢任务与动态列表', 'ok');
   } catch (e) {
@@ -6377,6 +6443,8 @@ async function pollWatchTaskNow(taskId, btn) {
     const errs = Array.isArray(res.poll?.errors) ? res.poll.errors : [];
     if (errs.length) {
       showToast(`巡检提示：${errs[0]}`, 'info');
+    } else if (!res.poll?.checked) {
+      showToast(res.poll?.skipped === 'busy' ? '已有巡检正在进行，请稍后重试' : '任务已变更，本次未执行巡检', 'info');
     } else {
       showToast(n > 0 ? `刚抓到 ${n} 条新动态，将在聊天合适时顺口提一嘴` : '已完成增量检查，暂无新动态', 'ok');
     }
@@ -6792,6 +6860,7 @@ function updateCognitionSliderLabels() {
 }
 
 function resetCognitionTuningDefaults() {
+  markCognitionEdit('profile');
   if ($('cog-tune-clinginess')) $('cog-tune-clinginess').value = '0';
   if ($('cog-tune-teasing')) $('cog-tune-teasing').value = '0';
   if ($('cog-tune-warmth')) $('cog-tune-warmth').value = '0';
@@ -7008,16 +7077,26 @@ async function saveBondSettings(event) {
   }
 }
 
-function renderLifePanel(life) {
+let lifeRevision = 0;
+function renderLifePanel(life, liveOnly = false) {
+  lifeRevision++;
   if (!life || typeof life !== 'object') return;
   const v = life.vitals || {};
   const cur = life.current_slot || {};
-  renderBond(life);
+  if (!liveOnly || (!$('bond-met-input')?.dataset.observed && life.companion?.met)) renderBond(life);
   const pro = life.proactive || {};
 
   const placeName = life.bot_location || '驻地';
   if ($('life-clock-badge')) {
     $('life-clock-badge').textContent = `${placeName} ${life.bot_clock_hm || '--:--'}`;
+  }
+  if (life.mood_label) {
+    if ($('cog-mood-badge')) {
+      $('cog-mood-badge').textContent = life.mood_label;
+      $('cog-mood-badge').className = 'badge ' + (life.mood_badge_cls || 'ok');
+    }
+    if ($('nav-cognition-badge')) $('nav-cognition-badge').textContent = life.mood_label.slice(0, 6);
+    if ($('cog-mood-note') && life.bubble_line) $('cog-mood-note').textContent = life.bubble_line;
   }
   if ($('life-mood-badge')) {
     $('life-mood-badge').textContent = life.mood_label || '惬意在线';
@@ -7054,7 +7133,7 @@ function renderLifePanel(life) {
     if (!mh.length) {
       mhEl.innerHTML = '<li class="life-mood-empty">聊几句或点上方按钮互动后，这里会记录大肥鱼每次心情波动的原因~</li>';
     } else {
-      const srcNames = { llm: '聊天语境', rule: '对话互动', interact: '控制台互动', group: '群聊影响', private: '私聊影响' };
+      const srcNames = { llm: '聊天语境', rule: '对话互动', interact: '陪伴互动', group: '群聊影响', private: '私聊影响' };
       mhEl.innerHTML = mh.slice(0, 6).map((item) => {
         const dMood = Number(item.mood_delta || 0);
         const dSat = Number(item.satiety_delta || 0);
@@ -7126,6 +7205,8 @@ function renderLifePanel(life) {
     }
   }
 
+  // 后台刷新只更新近况，保留尚未保存的主动消息设置。
+  if (liveOnly || cognitionEdits.life) return;
   const authorized = !!life.qq_push_authorized;
   $('life-push-options').hidden = !authorized;
   $('life-qq-limit').textContent = authorized
@@ -7183,6 +7264,7 @@ async function interactWithLife(action, btnEl) {
 }
 
 async function saveLifeSettings() {
+  const revision = cognitionEdits.life;
   const btn = $('btn-life-save-settings');
   if (btn) btn.disabled = true;
   try {
@@ -7201,6 +7283,7 @@ async function saveLifeSettings() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    if (revision === cognitionEdits.life) cognitionEdits.life = 0;
     if (res.cognition) renderCognition(res.cognition);
     else if (res.life) renderLifePanel(res.life);
     showToast('私聊搭话设置已保存', 'ok');
@@ -7208,6 +7291,15 @@ async function saveLifeSettings() {
     showToast(`保存生活设置失败：${e.message}`, 'err');
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+// 只回填没有编辑过的区块。异步保存期间继续输入时，保留较新的草稿。
+const cognitionEdits = { profile: 0, impression: 0, region: 0, life: 0 };
+function markCognitionEdit(section) {
+  cognitionEdits[section]++;
+  if (section === 'impression' && $('btn-cog-save-imp')) {
+    $('btn-cog-save-imp').textContent = '保存印象设置 · 未保存';
   }
 }
 
@@ -7225,18 +7317,7 @@ function renderCognition(snap) {
   const life = snap.life || null;
 
   if ($('cog-bond-title')) $('cog-bond-title').textContent = imp.bond_title || '海屿手账的专属主人';
-  const liveMood = (life && life.enabled && life.mood_label) ? life.mood_label : (imp.mood || '元气值班中');
-  const liveMoodCls = (life && life.enabled && life.mood_badge_cls) ? life.mood_badge_cls : 'ok';
-  const liveBubble = (life && life.enabled && life.bubble_line)
-    ? life.bubble_line
-    : (imp.mood_note || '正在小岛上晃尾巴，等主人随时来聊天~');
-  if ($('cog-mood-badge')) {
-    $('cog-mood-badge').textContent = liveMood;
-    $('cog-mood-badge').className = `badge ${liveMoodCls}`;
-  }
-  if ($('nav-cognition-badge')) $('nav-cognition-badge').textContent = liveMood.slice(0, 6);
-  if ($('cog-mood-note')) $('cog-mood-note').textContent = liveBubble;
-  if (life) renderLifePanel(life);
+  if (life) renderLifePanel(life, !!cognitionEdits.life);
   if ($('cog-impression-summary')) $('cog-impression-summary').textContent = imp.summary || '';
   if ($('cog-impression-tags')) {
     const tags = Array.isArray(imp.tags) ? imp.tags : [];
@@ -7245,13 +7326,29 @@ function renderCognition(snap) {
       : '<span class="muted" style="font-size:12px;">暂无印象标签</span>';
   }
   if ($('cog-impression-meta')) {
-    const upd = imp.updated_at ? `上次更新 ${formatEpoch(imp.updated_at)}` : '尚未生成（可点击左侧「让大肥鱼重写印象」）';
     const ms = snap.memory_stats || {};
-    $('cog-impression-meta').textContent = `${upd} · 采样记忆 ${ms.total_sampled ?? 0} 条（仅页面展示，不重复回灌 Prompt）`;
+    const counts = imp.updated_at
+      ? [imp.source_memory_count, imp.source_turn_count]
+      : [ms.total_sampled, ms.recent_turns];
+    const upd = imp.updated_at ? '上次生成 ' + formatEpoch(imp.updated_at) : '尚未生成 · 可用素材';
+    const use = !imp.inject_to_prompt ? '仅页面展示' : (snap.impression_current ? '主人私聊可参考' : '重写后可供私聊参考');
+    $('cog-impression-meta').textContent = upd + ' · ' + (counts[0] ?? 0) + ' 条记忆 · '
+      + (counts[1] ?? 0) + ' 条主人发言 · ' + use;
   }
-  if ($('cog-imp-locked')) $('cog-imp-locked').checked = !!imp.locked;
-  if ($('cog-imp-auto-hours')) $('cog-imp-auto-hours').value = String(imp.auto_refresh_hours ?? 72);
-  if ($('cog-imp-manual-note')) $('cog-imp-manual-note').value = imp.manual_note || '';
+  if (!cognitionEdits.impression) {
+    if ($('cog-imp-locked')) $('cog-imp-locked').checked = !!imp.locked;
+    if ($('cog-imp-inject')) $('cog-imp-inject').checked = !!imp.inject_to_prompt;
+    const period = $('cog-imp-auto-hours');
+    if (period) {
+      const hours = String(imp.auto_refresh_hours ?? 72);
+      if (![...period.options].some(opt => opt.value === hours)) {
+        period.add(new Option('每 ' + hours + ' 小时自动刷新', hours));
+      }
+      period.value = hours;
+    }
+    if ($('cog-imp-manual-note')) $('cog-imp-manual-note').value = imp.manual_note || '';
+    if ($('btn-cog-save-imp')) $('btn-cog-save-imp').textContent = '保存印象设置';
+  }
 
   if ($('cog-weather-owner')) {
     $('cog-weather-owner').textContent = w.owner?.summary
@@ -7262,16 +7359,18 @@ function renderCognition(snap) {
       || (bot.bot_weather_enabled ? '等待刷新大肥鱼所在地天气…' : '已关闭大肥鱼所在地天气感知');
   }
 
-  if ($('cog-owner-nickname')) $('cog-owner-nickname').value = owner.nickname || '';
-  if ($('cog-detail-address')) $('cog-detail-address').value = owner.detail_address || '';
-  if ($('cog-user-tz')) $('cog-user-tz').value = owner.timezone || 'Asia/Shanghai';
-  if ($('cog-group-vis')) $('cog-group-vis').value = owner.group_location_visibility || 'city';
-  if ($('cog-bot-loc')) $('cog-bot-loc').value = bot.location_label || '';
-  if ($('cog-bot-tz')) $('cog-bot-tz').value = bot.timezone || 'Asia/Shanghai';
-  if ($('cog-bot-weather-enabled')) $('cog-bot-weather-enabled').checked = bot.bot_weather_enabled !== false;
+  if (!cognitionEdits.profile) {
+    if ($('cog-owner-nickname')) $('cog-owner-nickname').value = owner.nickname || '';
+    if ($('cog-detail-address')) $('cog-detail-address').value = owner.detail_address || '';
+    if ($('cog-user-tz')) $('cog-user-tz').value = owner.timezone || 'Asia/Shanghai';
+    if ($('cog-group-vis')) $('cog-group-vis').value = owner.group_location_visibility || 'city';
+    if ($('cog-bot-loc')) $('cog-bot-loc').value = bot.location_label || '';
+    if ($('cog-bot-tz')) $('cog-bot-tz').value = bot.timezone || 'Asia/Shanghai';
+    if ($('cog-bot-weather-enabled')) $('cog-bot-weather-enabled').checked = bot.bot_weather_enabled !== false;
+  }
 
   const cascader = $('cog-region-cascader');
-  if (cascader) {
+  if (cascader && !cognitionEdits.region) {
     const regVal = owner.region_value || owner.city_label || 'CN|北京市|东城区';
     cascader.dataset.wcValue = regVal;
     if ($('cog-region-value')) $('cog-region-value').value = regVal;
@@ -7287,8 +7386,10 @@ function renderCognition(snap) {
     }
   }
 
-  if ($('cog-map-provider')) $('cog-map-provider').value = maps.provider || 'auto';
-  if ($('cog-map-nearby-enabled')) $('cog-map-nearby-enabled').checked = maps.nearby_enabled !== false;
+  if (!cognitionEdits.profile) {
+    if ($('cog-map-provider')) $('cog-map-provider').value = maps.provider || 'auto';
+    if ($('cog-map-nearby-enabled')) $('cog-map-nearby-enabled').checked = maps.nearby_enabled !== false;
+  }
 
   const amap = sec.amap || {};
   const google = sec.google || {};
@@ -7312,16 +7413,19 @@ function renderCognition(snap) {
     $('cog-maps-ready-badge').className = `badge ${snap.maps_ready ? 'ok' : (sec.any_configured ? 'gemini' : '')}`;
   }
 
-  if ($('cog-tune-clinginess')) $('cog-tune-clinginess').value = String(tuning.clinginess ?? 0);
-  if ($('cog-tune-teasing')) $('cog-tune-teasing').value = String(tuning.teasing ?? 0);
-  if ($('cog-tune-warmth')) $('cog-tune-warmth').value = String(tuning.warmth ?? 0);
-  const rlNorm = (tuning.reply_length === 'balanced' || !tuning.reply_length) ? 'default' : tuning.reply_length;
-  const spNorm = (tuning.sleep_reminder_policy === 'respect_memory' || !tuning.sleep_reminder_policy) ? 'default' : tuning.sleep_reminder_policy;
-  if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = rlNorm;
-  if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = spNorm;
-  if ($('cog-tune-life-influence')) $('cog-tune-life-influence').value = tuning.life_influence || 'gentle';
-  if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = tuning.proactive_care !== false;
-  if ($('cog-tune-directives')) $('cog-tune-directives').value = tuning.custom_directives || '';
+  if (!cognitionEdits.profile) {
+    if ($('cog-tune-clinginess')) $('cog-tune-clinginess').value = String(tuning.clinginess ?? 0);
+    if ($('cog-tune-teasing')) $('cog-tune-teasing').value = String(tuning.teasing ?? 0);
+    if ($('cog-tune-warmth')) $('cog-tune-warmth').value = String(tuning.warmth ?? 0);
+    const rlNorm = (tuning.reply_length === 'balanced' || !tuning.reply_length) ? 'default' : tuning.reply_length;
+    const spNorm = (tuning.sleep_reminder_policy === 'respect_memory' || !tuning.sleep_reminder_policy) ? 'default' : tuning.sleep_reminder_policy;
+    if ($('cog-tune-reply-len')) $('cog-tune-reply-len').value = rlNorm;
+    if ($('cog-tune-sleep-policy')) $('cog-tune-sleep-policy').value = spNorm;
+    if ($('cog-tune-life-influence')) $('cog-tune-life-influence').value = tuning.life_influence || 'gentle';
+    if ($('cog-tune-proactive-care')) $('cog-tune-proactive-care').checked = tuning.proactive_care !== false;
+    if ($('cog-tune-directives')) $('cog-tune-directives').value = tuning.custom_directives || '';
+  }
+
   const pvText = String(snap.prompt_preview_private || '').trim();
   if ($('cog-prompt-preview')) {
     $('cog-prompt-preview').textContent = pvText || '当前零冗余：未额外注入任何重复指令，完全遵循「极简人设工坊」与长期记忆。';
@@ -7342,15 +7446,19 @@ async function loadCognition() {
   }
 }
 
-async function saveCognitionProfile() {
-  const btn = $('btn-cog-save-all');
-  if (btn) btn.disabled = true;
+async function saveCognitionProfile(onlyImpression = false) {
+  if (!state.cognitionSnap) return showToast('请等待认知档案加载完成', 'err');
+  const btn = $(onlyImpression ? 'btn-cog-save-imp' : 'btn-cog-save-all');
+  const buttons = [$('btn-cog-save-all'), $('btn-cog-save-imp')].filter(Boolean);
+  const revisions = { ...cognitionEdits };
+  buttons.forEach(b => { b.disabled = true; });
   try {
     const payload = {
       sync_weather: !!$('cog-sync-weather')?.checked,
       owner: {
         nickname: $('cog-owner-nickname')?.value.trim() || '',
-        region_value: $('cog-region-value')?.value.trim() || '',
+        // 旧版自由文本地区可能没有对应选项，未操作地区时不要把默认首项写回。
+        region_value: revisions.region ? $('cog-region-value')?.value.trim() : undefined,
         detail_address: $('cog-detail-address')?.value.trim() || '',
         timezone: $('cog-user-tz')?.value.trim() || 'Asia/Shanghai',
         group_location_visibility: $('cog-group-vis')?.value || 'city',
@@ -7377,23 +7485,27 @@ async function saveCognitionProfile() {
       impression: {
         manual_note: $('cog-imp-manual-note')?.value.trim() || '',
         locked: !!$('cog-imp-locked')?.checked,
+        inject_to_prompt: !!$('cog-imp-inject')?.checked,
         auto_refresh_hours: Number($('cog-imp-auto-hours')?.value || 72),
       },
     };
     const res = await api('/api/cognition/profile', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(onlyImpression ? { impression: payload.impression, sync_weather: false } : payload),
     });
+    for (const section of onlyImpression ? ['impression'] : ['profile', 'region', 'impression']) {
+      if (cognitionEdits[section] === revisions[section]) cognitionEdits[section] = 0;
+    }
     if (res.snapshot) renderCognition(res.snapshot);
-    showToast('主人档案与性格调教已保存，时空与天气已联动同步', 'ok');
+    showToast(onlyImpression ? '印象设置已保存' : '档案、印象与微调已保存', 'ok');
     petReact('cognition_saved', { targetEl: btn });
     await refreshAll({ silent: true });
   } catch (e) {
     showToast(`保存失败：${e.message}`, 'err');
     petReact('error', { targetEl: btn });
   } finally {
-    if (btn) btn.disabled = false;
+    buttons.forEach(b => { b.disabled = false; });
   }
 }
 
@@ -7482,7 +7594,7 @@ async function geocodeOwnerAddress() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         address: addr,
-        region_value: $('cog-region-value')?.value.trim() || '',
+        region_value: cognitionEdits.region ? $('cog-region-value')?.value.trim() : undefined,
         provider: $('cog-map-provider')?.value || 'auto',
         sync_weather: !!$('cog-sync-weather')?.checked,
       }),
@@ -7526,6 +7638,10 @@ async function testCognitionNearby() {
 }
 
 async function refreshCognitionImpression() {
+  if (cognitionEdits.impression) return showToast('请先保存印象设置，再用新设置重写', 'err');
+  if (state.cognitionSnap?.profile?.impression?.locked && !await askConfirm({
+    title: '手动重写已锁定的印象？', desc: '重写会替换当前手账，自动重写仍保持锁定。', okText: '确认重写',
+  })) return;
   const btn = $('btn-cog-refresh-imp');
   if (btn) {
     btn.disabled = true;
@@ -7549,6 +7665,48 @@ async function refreshCognitionImpression() {
   }
 }
 
+function canAutoSync(tab) {
+  if (document.hidden || tab !== state.activeTab || !$('auto-sync').checked || $('backdrop').classList.contains('open')) return false;
+  return tab !== 'integrations' || (state.intCatalogFilter === 'installed' && !state.activeIntDrawerId
+    && !$('watch-tasks-list')?.querySelector('button:disabled, button:focus'));
+}
+
+async function syncActivePanel() {
+  const tab = state.activeTab;
+  if (!canAutoSync(tab)) return;
+  if (tab === 'overview' || tab === 'models') return refreshAll({ silent: true });
+  // 网络返回时再次核对页面和版本，避免旧读请求盖过投喂、标记已读等刚完成的操作。
+  try {
+    if (tab === 'integrations') {
+      const revision = watchRevision;
+      const data = await api('/api/watch-tasks');
+      if (revision === watchRevision && canAutoSync(tab)) renderWatchTasks(data, true);
+    } else if (tab === 'memories' && state.selectedScope) {
+      const scope = state.selectedScope;
+      const data = await api('/api/memory/lifecycle?scope=' + encodeURIComponent(scope));
+      if (scope === state.selectedScope && canAutoSync(tab)) renderReconcileStatus(data.reconcile);
+    } else if (tab === 'guardrails') {
+      const revision = healthRevision;
+      const data = await api('/api/guardrails');
+      if (revision === healthRevision && canAutoSync(tab)) renderQQHealth(data.qq_health);
+    } else if (tab === 'cognition' && state.cognitionSnap) {
+      const revision = lifeRevision;
+      const data = await api('/api/life');
+      if (revision !== lifeRevision || !canAutoSync(tab) || !data.life) return;
+      state.cognitionSnap.life = data.life;
+      if (data.life.impression_updated_at != null
+          && data.life.impression_updated_at !== state.cognitionSnap.profile?.impression?.updated_at) {
+        const snap = await api('/api/cognition');
+        if (revision === lifeRevision && canAutoSync(tab)) renderCognition(snap);
+      } else {
+        renderLifePanel(data.life, true);
+      }
+    }
+  } catch {
+    // 保留上次成功的快照，等下一轮同步。手动刷新仍会提示具体错误。
+  }
+}
+
 /* ==================== 启动引导 ==================== */
 (async function init() {
   bindEvents();
@@ -7560,10 +7718,7 @@ async function refreshCognitionImpression() {
   $('auto-sync').addEventListener('change', (e) => {
     try { localStorage.setItem('dafeiyu.autoSync', e.target.checked ? 'on' : 'off'); } catch {}
   });
-  setInterval(() => {
-    if (!document.hidden && (state.activeTab === 'overview' || state.activeTab === 'models') && $('auto-sync').checked && !$('backdrop').classList.contains('open'))
-      refreshAll({ silent: true });
-  }, 30000);
+  setInterval(syncActivePanel, 30000);
   setInterval(() => {
     if (!document.hidden && state.activeTab === 'overview') tickSpacetimeClocks();
   }, 1000);

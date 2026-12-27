@@ -245,6 +245,16 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ret["model"], DEEP)
         self.assertTrue(ret["review"]["revised"])
         self.assertEqual(len(self.wire.prompts), 2)
+        calls = self.hub.metrics[-1].trace["calls"]
+        self.assertEqual([c["stage"] for c in calls],
+                         ["query", "preflight", "draft", "postflight", "rewrite", "document"])
+        self.assertIn("first_text_ms", calls[2])
+        self.assertEqual(calls[4]["mode"], "delta")
+        self.assertIn("内部纠偏", self.wire.prompts[1])
+        self.assertNotIn("半勺肉桂粉", self.wire.prompts[1])
+        self.assertEqual(ret["usage_totals"]["main"]["chars"], sum(map(len, self.wire.prompts)))
+        self.assertIsNone(ret["usage_totals"]["main"]["cached"])
+        self.assertNotIn("燕麦奶", str(calls))
         for x in ("半勺肉桂粉", "燕麦奶", "严禁花生"):
             self.assertIn(x, self.wire.prompts[0])
         for x in ("椰子糕", "蓝色登山包"):
@@ -260,6 +270,41 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.hub.sync_vectors_once())["memories_updated"], 0)
         self.assertEqual(self.store.recent_turns(OWNER)[-1].content, ret["reply"])
         self.hub.backend.check_quota.assert_awaited_once_with(defer_refresh=True)
+
+    async def test_followup_delta_then_lost_window_restores_tool_result_without_replaying(self):
+        from dafeiyu_lite.integrations.base import ActionResult
+        action = {"service": "fixture", "action": "read"}
+        self.hub.integrations.execute_op = AsyncMock(return_value=ActionResult(
+            ok=True, summary="合成观测值为二十度", needs_followup=True))
+        self.wire.frames = [
+            {"reply": ["我看看"], "integration_op": action},
+            {"reply": ["快四十度了"], "integration_op": action},
+            {"reply": ["二十度"]},
+        ]
+        self.revise = True
+        generate = self.hub.backend.generate
+
+        async def lose_on_rewrite(req):
+            if req.stage == "rewrite":
+                self.assertIsNotNone(req.expected_window)
+                await self.hub.backend.reset_scope(OWNER)
+            return await generate(req)
+
+        self.hub.backend.generate = lose_on_rewrite
+        question = "能读一下模拟观测站的温度吗"
+        result = await self.turn(question)
+        self.assertEqual(result["reply"], "二十度")
+        self.hub.integrations.execute_op.assert_awaited_once()
+        self.assertEqual(len(self.wire.prompts), 3)
+        _, followup, rewrite = self.wire.prompts
+        self.assertNotIn(question, followup)
+        self.assertIn(question, rewrite)
+        for prompt in (followup, rewrite):
+            self.assertIn("合成观测值", prompt)
+        main = [c for c in self.hub.metrics[-1].trace["calls"] if c["stage"] in ("draft","followup","rewrite")]
+        self.assertEqual([c["mode"] for c in main], ["full", "delta", "full"])
+        self.assertTrue(main[-1]["fallback"])
+        self.assertNotIn(OWNER, self.hub._prompt_scopes)
 
     async def test_private_and_group_boundary_through_embedding_review_and_warm_sessions(self):
         self.store.add_memory(OWNER, "私下那副耳机配枫叶小挂件", trigger_tags="耳机")
@@ -291,6 +336,73 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("枫叶小挂件", str(self.checks))
         self.assertNotIn("枫叶小挂件", str(self.embed_calls))
         self.assertEqual(len(self.store.list_memories(ROOM)), 1)
+
+    async def test_slow_window_waits_for_normal_turn_and_rotates_with_full_context(self):
+        config = self.hub.update_guardrails({"adaptive_window_enabled": True, "window_max_turns": 12,
+                                             "memory_prompt_char_budget": 600})
+        self.assertTrue(config["adaptive_window_enabled"])
+        self.assertEqual(config["memory_prompt_char_budget"], 600)
+        self.store.add_memory(OWNER, "猫咪叫小棉花", pinned=True)
+        await self.turn("在吗")
+        first = self.wire.session_no
+        backend = self.hub.backend
+        meta = backend._session_meta[OWNER]
+        meta.turns_in_window = 7
+        # 注入合成首段时钟；本地假服务的真实返回过快，不作为延迟证据。
+        for ms in [300, 350, 300, 1900, 2100, 2000]:
+            backend.observe_draft(OWNER, meta.model_id, dict(stage="draft", mode="delta", ok=True,
+                                                            chars=100, first_text_ms=ms))
+        detail = await self.turn("我上次说的话你还记得吗")
+        self.assertEqual(detail["window"]["mode"], "delta")
+        self.assertEqual(detail["window"]["budget_chars"], 600)
+        self.assertEqual(self.wire.session_no, first)
+        backend.observe_draft(OWNER, meta.model_id, dict(stage="draft", mode="delta", ok=True,
+                                                        chars=100, first_text_ms=1900))
+        # 固定记忆预算不应取消换窗策略对纠错消息的保护。
+        self.hub.config.adaptive_memory_enabled = False
+        correction = await self.turn("纠正一下，我不吃花生")
+        self.assertEqual(correction["window"]["mode"], "delta")
+        self.assertEqual(self.wire.session_no, first)
+        backend.observe_draft(OWNER, meta.model_id, dict(stage="draft", mode="delta", ok=True,
+                                                        chars=100, first_text_ms=1900))
+        ordinary = await self.turn("早呀")
+        self.assertTrue(ordinary["window"]["early_rotation"])
+        self.assertEqual(ordinary["window"]["mode"], "full")
+        self.assertGreater(self.wire.session_no, first)
+        self.assertIn("猫咪叫小棉花", self.wire.prompts[-1])
+        self.assertEqual((await self.turn("在吗"))["window"]["mode"], "delta")
+
+    async def test_fts_overlaps_embedding_and_rechecks_active_ids(self):
+        self.cfg.group_memory_to_private = False
+        old = self.store.add_memory(OWNER, "奶茶只加芋圆")
+        live = self.store.add_memory(OWNER, "奶茶要常温")
+        foreign = self.store.add_memory(ROOM, "群里的奶茶节")
+        loop = asyncio.get_running_loop()
+        prefetched = asyncio.Event()
+        prefetch = self.store.prefetch_memory_ids
+        embed = self.hub.embedding_client.embed_content
+
+        def lookup(*args, **kwargs):
+            ids = prefetch(*args, **kwargs)
+            self.assertIn(old, ids)
+            self.assertIn(live, ids)
+            loop.call_soon_threadsafe(prefetched.set)
+            return (*ids, foreign)  # 即使给出别的会话的 ID 也不能拿到正文
+
+        async def delayed(**kwargs):
+            await asyncio.wait_for(prefetched.wait(), 2)
+            self.store.archive_memory(OWNER, old)
+            return await embed(**kwargs)
+
+        with patch.object(self.store, "prefetch_memory_ids", side_effect=lookup) as query, \
+                patch.object(self.hub.embedding_client, "embed_content", side_effect=delayed):
+            await self.turn("我平时怎么喝奶茶")
+        query.assert_called_once()
+        self.assertTrue(self.hub.metrics[-1].trace["parallel_fts"])
+        self.assertIn("奶茶要常温", self.wire.prompts[0])
+        for secret in ["群里的奶茶节", "奶茶只加芋圆"]:
+            self.assertNotIn(secret, self.wire.prompts[0])
+            self.assertNotIn(secret, str(self.checks))
 
     async def test_rate_limits_skip_following_requests_keep_local_fts_and_mood(self):
         self.store.add_memory(OWNER, "喝拿铁习惯加杏仁奶", tier="sonnet")
@@ -350,6 +462,34 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         duplicate = await self.turn("请记住，" + detail)
         self.assertFalse(duplicate["memory_saved"])
         self.assertEqual(len(self.store.list_memories(OWNER)), 3)
+
+    async def test_retire_previous_preference_even_on_trivial_chat(self):
+        mid = self.store.add_memory(OWNER, "咖啡店总点橙皮拿铁")
+        await self.turn("咖啡店的拿铁选哪一种")
+        self.assertIn("橙皮拿铁", self.wire.prompts[-1])
+        self.assertEqual((await self.turn("在吗"))["window"]["mode"], "delta")
+        old = self.wire.session_no
+        self.store.archive_memory(OWNER, mid)
+        self.assertEqual((await self.turn("在吗"))["window"]["mode"], "full")
+        self.assertGreater(self.wire.session_no, old)
+        self.assertNotIn("橙皮拿铁", self.wire.prompts[-1])
+
+    async def test_decision_references_each_candidate_once_and_caps_only_remote_ranking(self):
+        for n in range(12):
+            self.store.add_memory(OWNER, f"模拟咖啡店{n:02d}号")
+        self.store.add_memory(OWNER, "过期的咖啡店资料", expires_at=1)
+        self.assertEqual(self.hub.get_guardrails()["decision_candidate_limit"], 40)
+        self.hub.update_guardrails({"decision_candidate_limit": 8})
+        await self.turn("说说之前的咖啡店")
+        ranking = self.checks[0]
+        ids = [key[4:] for key in ranking["questions"] if key.startswith("mem_")]
+        self.assertEqual(len(ids), 8)
+        for mid in ids:
+            self.assertIn(f"[#{mid}]", ranking["questions"]["mem_" + mid]["instructions"])
+            self.assertEqual(ranking["input"].count(f"[#{mid}]"), 1)
+        self.assertNotIn("模拟咖啡店", str(ranking["questions"]))
+        self.assertNotIn("过期的咖啡店资料", str(self.checks))
+        self.assertNotIn("过期的咖啡店资料", self.wire.prompts[0])
 
     async def test_partial_decision_retains_unscored_memory_and_legacy_payload(self):
         mid = self.store.add_memory(OWNER, "咖啡总点生椰拿铁")

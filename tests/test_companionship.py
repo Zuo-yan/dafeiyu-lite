@@ -654,6 +654,26 @@ class ConversationFlow(unittest.IsolatedAsyncioTestCase):
         self.hub.update_life_settings({"sharing": {"group_memory_to_private": False}})
         self.assertEqual(self.hub.life._state["pending_group_hurt"], {})
 
+    async def test_old_proactive_receipt_does_not_consume_a_new_group_event(self):
+        self.hub.config.strict_tos_mode = False
+        life = self.hub.life
+        life.update_settings({"proactive": {"group_hurt_enabled": True, "quiet_start_hour": 1, "quiet_end_hour": 1}})
+        await self.turn("你太笨了", owner=False, group=True)
+        first = life.pending_hurt_at()
+
+        async def receive_during_send(**kwargs):
+            await self.turn("垃圾机器人", owner=False, group=True)
+            return {"id": "receipt"}
+
+        self.client.api.post_c2c_message.side_effect = receive_during_send
+        with patch.dict(os.environ, {"QQ_PROACTIVE_AUTHORIZED": "true"}):
+            result = await self.client._check_and_send_proactive_life(now_utc=dt.datetime.now(UTC) + dt.timedelta(minutes=10))
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNotNone(life.pending_hurt_at())
+        self.assertGreater(life.pending_hurt_at(), first)
+        await self.turn("你怎么了？")
+        self.assertIn("刚发生的事", self.be.requests[-1].prompt_text)
+
     async def test_only_separately_authorized_qq_deployments_can_attempt(self):
         self.hub.config.strict_tos_mode = False
         now = dt.datetime.now(UTC)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from ..guardrails import QuotaSnapshot
 
@@ -24,6 +24,21 @@ class ReplyRequest:
     reset_scope: bool = False
     model_override: str = ""
     full_prompt_fallback: str = ""
+    stage: str = "draft"
+    used_fallback: bool = False
+    expected_window: object | None = None
+    full_prompt_factory: Callable[[], str] | None = field(default=None, repr=False)
+
+    def resolve(self, opened: bool) -> tuple[str, tuple[Path, ...], str]:
+        """在 I/O 锁内确认会话代次后再决定正文。只有同轮续答可以省略原图。"""
+        delta = bool(self.full_prompt_fallback or self.full_prompt_factory)
+        self.used_fallback = opened and delta
+        if self.used_fallback:
+            text = self.full_prompt_factory() if self.full_prompt_factory else self.full_prompt_fallback
+            return text, self.images, "full"
+        if delta:
+            return self.prompt_text, self.images if self.stage == "draft" else (), "delta"
+        return self.prompt_text, self.images, "full"
 
 
 @dataclass(slots=True)

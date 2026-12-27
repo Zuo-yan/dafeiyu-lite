@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -120,7 +121,10 @@ def collect_review_memories(
     max_chars: int = 3200,
 ) -> list[MemoryRecord]:
     """收集送入 Decision 2 质检的本作用域记忆（严格物理隔离、在预算内尽力全量覆盖）。"""
-    all_active = store.list_memories(scope_key, status="active")
+    now = time.time()
+    active = {m.id: m for m in store.list_memories(scope_key, status="active")
+              if m.scope_key == scope_key and (not m.expires_at or m.expires_at > now)}
+    all_active = list(active.values())
     if not all_active:
         return []
 
@@ -129,10 +133,10 @@ def collect_review_memories(
 
     def _push_all(items: Iterable[MemoryRecord]) -> None:
         for rec in items:
-            if rec.scope_key != scope_key or rec.id in seen:
+            if rec.scope_key != scope_key or rec.id in seen or rec.id not in active:
                 continue
             seen.add(rec.id)
-            ordered.append(rec)
+            ordered.append(active[rec.id])
 
     _push_all(pinned_memories)
     _push_all(draft_missed_memories)

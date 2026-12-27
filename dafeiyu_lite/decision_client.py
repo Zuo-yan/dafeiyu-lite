@@ -9,6 +9,7 @@ from typing import Iterable
 
 import aiohttp
 
+from .inference_metrics import measure_call, token_counts
 from .context_budget import head_tail
 from .api_resilience import (
     ApiCircuitBreaker,
@@ -228,31 +229,37 @@ class GeminiDecisionClient:
                     endpoints = [self.endpoint] if self.endpoint else _decision_endpoints(creds)
                     channel_ok = False
                     for idx, url in enumerate(endpoints):
+                        stage = "postflight" if "severity" in questions else "preflight"
                         try:
-                            async with session.post(url, json=payload, headers=headers) as resp:
-                                if resp.status == 404 and idx + 1 < len(endpoints):
-                                    continue
-                                if resp.status == 200:
-                                    data = await resp.json()
-                                    answers = data.get("answers") if isinstance(data, dict) else None
-                                    if not isinstance(answers, dict) or not any(
-                                        isinstance(answers.get(k), dict) for k in questions
-                                    ):
-                                        data = None
-                                        last_err = "决策响应缺少对应的答案"
-                                        should_trip_breaker = True
+                            with measure_call(stage) as call:
+                                call["candidates"] = sum(key.startswith("mem_") for key in questions)
+                                async with session.post(url, json=payload, headers=headers) as resp:
+                                    call["status"] = resp.status
+                                    if resp.status == 404 and idx + 1 < len(endpoints):
+                                        continue
+                                    if resp.status == 200:
+                                        data = await resp.json()
+                                        if isinstance(data, dict):
+                                            call["input"] = token_counts(data.get("usage", {}))["input"]
+                                        answers = data.get("answers") if isinstance(data, dict) else None
+                                        if not isinstance(answers, dict) or not any(
+                                            isinstance(answers.get(k), dict) for k in questions
+                                        ):
+                                            data = None
+                                            last_err = "决策响应缺少对应的答案"
+                                            should_trip_breaker = True
+                                            break
+                                        used_provider = creds.provider
+                                        failed_over = c_idx > 0
+                                        channel_ok = True
                                         break
-                                    used_provider = creds.provider
-                                    failed_over = c_idx > 0
-                                    channel_ok = True
+                                    body = await resp.text()
+                                    ra = parse_retry_after(resp.headers)
+                                    if ra is not None:
+                                        retry_after = max(retry_after or 0.0, ra)
+                                    last_err, cooldown = gemini_error(resp.status, body)
+                                    should_trip_breaker |= cooldown
                                     break
-                                body = await resp.text()
-                                ra = parse_retry_after(resp.headers)
-                                if ra is not None:
-                                    retry_after = max(retry_after or 0.0, ra)
-                                last_err, cooldown = gemini_error(resp.status, body)
-                                should_trip_breaker |= cooldown
-                                break
                         except Exception as err:
                             last_err = type(err).__name__
                             should_trip_breaker = True
@@ -337,7 +344,7 @@ class GeminiDecisionClient:
         if not self.is_available():
             return PreflightDecision(used=False)
 
-        cands = list(candidate_memories)[:40]
+        cands = list(candidate_memories)[:self.config.decision_candidate_limit] if self.config.decision_memory_rerank else []
         questions: dict[str, dict] = {}
         if self.config.web_search_enabled:
             questions["need_web_search"] = {
@@ -372,11 +379,10 @@ class GeminiDecisionClient:
             }
         if self.config.decision_memory_rerank and cands:
             for m in cands:
-                snippet = (m.content or "").strip().replace("\n", " ")[:80]
                 questions[f"mem_{m.id}"] = {
                     "type": "noul",
                     "instructions": (
-                        f"记忆 [#{m.id}]（{snippet}）是否与理解或准确回应当前用户消息相关"
+                        f"候选记忆 [#{m.id}] 是否与理解或准确回应当前用户消息相关"
                         "（包括需避开的禁忌、个人习惯、设备或背景，即使对方有语音同音错别字）？"
                     ),
                 }

@@ -2813,6 +2813,13 @@ tbody tr:hover td {
   transform: translateX(0);
 }
 
+/* 关合动效结束后不绘制移出视口的抽屉，避免移动端长页面仍显示收起的内容。 */
+.drawer[aria-hidden="true"] {
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 240ms var(--ease-drawer), visibility 0s linear 240ms;
+}
+
 .drawer.drawer-wide {
   width: min(540px, 94vw);
 }
@@ -5279,6 +5286,10 @@ body[data-page=sandbox] .cover,body[data-page=stickers] .cover { --cover-tint: v
   }
   .sidebar::before { content:""; display:block; width:44px; height:4px; background:#c4bfd0; border-radius:4px; margin:0 auto 18px; }
   .sidebar.open { transform:none; }
+  .sidebar[inert]:not(.open) {
+    visibility:hidden;
+    transition:transform 240ms var(--ease-drawer), visibility 0s linear 240ms;
+  }
   .nav-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:10px; }
   .nav-item { border-radius:14px; flex-direction:column; gap:7px; padding:15px 0; background:#eeeaff; }
   .nav-item svg { display:block; width:22px; height:22px; }
@@ -6608,7 +6619,7 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
   overflow-wrap: anywhere;
 }
 @media (max-width: 900px) {
-  body:has(#tab-sandbox.active, #tab-guardrails.active, #tab-cognition.active #life-bond[open], #model-picker-modal.open, #models-sub-dispatch.active #dispatch-save-bar.has-changes, #models-sub-dispatch.active #dispatch-advanced-fold[open], .tab-panel.active :is(input,textarea,select):focus)
+  body:has(#tab-sandbox.active, #tab-notebook.active, #tab-guardrails.active, #tab-cognition.active #life-bond[open], #model-picker-modal.open, #models-sub-dispatch.active #dispatch-save-bar.has-changes, #models-sub-dispatch.active #dispatch-advanced-fold[open], .tab-panel.active :is(input,textarea,select):focus)
     :is(#dock-stool,#pet-actor,#pet-bubble) {
     visibility: hidden;
     pointer-events: none;
@@ -9088,6 +9099,77 @@ html[data-theme="dark"] #quick-nav {
 .qq-guide p { margin: 6px 0; }
 .qq-trace { margin-top: 6px; min-width: 168px; max-width: 300px; }
 .qq-incomplete { color: var(--md-sys-color-error); }
+
+/* 主人私聊手账沿用控制台的表单、主题和焦点样式。 */
+#tab-notebook [hidden] { display:none !important; }
+#tab-notebook :where(.book-grid,.book-fields,.book-item,.book-row) > * { min-width:0; }
+.book-toolbar, .book-row, .book-chips, .book-item {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px; justify-content:space-between;
+}
+.book-chips { justify-content:flex-start; gap:6px; }
+.book-chips:empty { display:none; }
+.book-grid {
+  display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); align-items:start; gap:18px;
+}
+.book-grid > .card { display:flex; flex-direction:column; gap:16px; margin:0; }
+.book-grid :is(p,h2,h3) { margin:0; overflow-wrap:anywhere; }
+.book-grid .card-desc { line-height:1.7; }
+#book-day { flex:1; min-width:140px; max-width:230px; }
+.book-paper {
+  background:linear-gradient(135deg, var(--accent-soft),var(--surface-soft) 74%);
+  border-radius:20px; padding:22px; min-height:190px; line-height:1.75;
+}
+.book-paper svg { float:right; color:var(--accent); }
+.book-paper h3 { font-size:19px; line-height:1.4; padding:10px 0; }
+#book-lines { clear:both; }
+.book-line { border-top:var(--rule); padding:12px 0; }
+.book-line time { color:var(--accent); font-weight:600; font-size:13px; }
+.book-line p { font-size:15px; }
+.book-form { padding:14px; background:var(--surface-soft); border-radius:16px; display:grid; gap:10px; }
+.book-fields { display:grid; grid-template-columns: minmax(100px,0.4fr) minmax(0,1fr); gap:10px; }
+.book-list { max-height:465px; overflow:auto; scrollbar-width:thin; }
+.book-item { border-top:var(--rule); padding:12px 0; }
+.book-copy { flex:1 1 140px; overflow-wrap:anywhere; }
+.book-copy > strong { display:block; margin:4px 0; }
+.book-copy p { color:var(--muted); line-height:1.55; }
+.book-item .row { gap:4px; margin-left:auto; }
+@media (max-width:1140px) { .book-grid { grid-template-columns:minmax(0,1fr); } }
+@media (max-width:500px) {
+  .book-paper { padding:14px; }
+  .book-grid > .card { gap:12px; }
+  .book-fields { grid-template-columns:minmax(0,1fr); }
+}
+
+/* 与手账同一套颜色和按钮。长事项换行，窄屏工具栏与操作项允许分行。 */
+#book-tabs { min-width:0; max-width:100%; }
+#book-tabs .seg-tab { white-space:normal; overflow-wrap:anywhere; }
+.book-status { margin:12px 0 16px; line-height:1.6; }
+#task-form { grid-template-columns:minmax(0, 1fr); line-height:1.6; }
+#task-value { width:100%; min-width:0; min-height:78px; resize:vertical; font:inherit; }
+#task-samples .filter-pill { white-space:normal; text-align:left; height:auto; overflow-wrap:anywhere; }
+#task-submit { margin-left:auto; }
+#task-feedback {
+  background:var(--accent-soft); border-radius:14px; padding:12px 14px; line-height:1.65;
+  white-space:pre-line; overflow-wrap:anywhere;
+}
+#task-feedback.is-error { color:var(--md-sys-color-error); background:var(--md-sys-color-error-container); }
+.task-list { max-height:640px; overflow:auto; scrollbar-width:thin; }
+.task-item {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:8px; overflow-wrap:anywhere;
+  border-top:var(--rule); padding:16px 0; line-height:1.5;
+}
+.task-item time { font-size:14px; color:var(--accent); }
+.task-item strong, .task-subtitle { font-size:16px; font-weight:600; }
+.task-item .task-due { color:var(--md-sys-color-on-tertiary-container); background:var(--md-sys-color-tertiary-container); }
+.task-item .book-chips { margin-top:4px; }
+.task-empty { display:grid; align-content:center; gap:6px; text-align:center; }
+@media (max-width:600px) {
+  #book-tabs { display:grid; width:100%; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #book-tabs .seg-tab { padding-inline:6px; }
+  #book-refresh { margin-left:auto; }
+  .task-list { max-height:none; }
+  #task-form .book-row .btn { white-space:normal; height:auto; min-height:36px; }
+}
 
 /* ==========================================================================
    肥鱼海屿手账 + 海边毛玻璃视觉主题覆写（保留 v0.43.0 全量布局与功能）

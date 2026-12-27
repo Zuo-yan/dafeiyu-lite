@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import unittest
@@ -401,7 +402,7 @@ class CoreTests(unittest.TestCase):
             stk_dir = tmp_path / "stickers"
             data = tmp_path / "data"
             data.mkdir()
-            with sqlite3.connect(data / "MaiBot.db") as db:
+            with closing(sqlite3.connect(data / "MaiBot.db")) as db, db:
                 db.execute("""CREATE TABLE images(id INTEGER PRIMARY KEY, description TEXT,
                     full_path TEXT, query_count INTEGER, image_type TEXT, is_registered INTEGER,
                     is_banned INTEGER, no_file_flag INTEGER)""")
@@ -4424,6 +4425,7 @@ class CoreTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    @patch.dict(os.environ, {"QQ_OWNER_PRIVATE_OPENID": "owner_1"})
     def test_owner_cognition_maps_privacy_weather_sync_and_impression(self) -> None:
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
@@ -4728,7 +4730,8 @@ class CoreTests(unittest.TestCase):
                         d_imp = await r_imp.json()
                         self.assertTrue(d_imp["ok"])
                         self.assertEqual(d_imp["snapshot"]["profile"]["impression"]["bond_title"], "深夜频道头号搭档")
-                        self.assertEqual(d_imp["status"]["cognition_mood"], "开心贴贴中")
+                        self.assertEqual(d_imp["status"]["cognition_mood"], d_imp["snapshot"]["life"]["mood_label"])
+                        self.assertEqual(d_imp["snapshot"]["profile"]["impression"]["mood"], "开心贴贴中")
 
                         # 区域级联数据端点可用
                         r_reg = await client.get("/api/cognition/regions")

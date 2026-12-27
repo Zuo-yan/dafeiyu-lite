@@ -306,6 +306,56 @@ class LiteStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_turns_scope_id ON turns(scope_key, id DESC);
 
+                CREATE TABLE IF NOT EXISTS notebook_options (
+                    scope_key TEXT PRIMARY KEY,
+                    revision TEXT NOT NULL,
+                    words_enabled INTEGER NOT NULL DEFAULT 1,
+                    diary_enabled INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS notebook_words (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    norm TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    meaning TEXT NOT NULL,
+                    UNIQUE (scope_key,kind,norm)
+                );
+                CREATE TABLE IF NOT EXISTS notebook_diary (
+                    turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+                    scope_key TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    hm TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_diary_scope_day ON notebook_diary(scope_key,day,turn_id DESC);
+
+                CREATE TABLE IF NOT EXISTS reminder_options (
+                    scope_key TEXT PRIMARY KEY,
+                    revision TEXT NOT NULL,
+                    push_enabled INTEGER NOT NULL DEFAULT 0,
+                    care_enabled INTEGER NOT NULL DEFAULT 0,
+                    last_care_day TEXT NOT NULL DEFAULT '',
+                    last_push_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS reminder_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    due_at REAL NOT NULL,
+                    anchor_at REAL NOT NULL,
+                    timezone TEXT NOT NULL,
+                    repeat TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    push_attempted INTEGER NOT NULL DEFAULT 0,
+                    claim TEXT NOT NULL DEFAULT '',
+                    lease_until REAL NOT NULL DEFAULT 0,
+                    delivered_at REAL NOT NULL DEFAULT 0,
+                    delivered_via TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reminder_due ON reminder_tasks(scope_key,state,due_at);
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS turn_details_fts USING fts5(tokens, tokenize='unicode61');
                 CREATE TRIGGER IF NOT EXISTS delete_turn_detail AFTER DELETE ON turns WHEN OLD.role='user'
                 BEGIN
@@ -327,6 +377,17 @@ class LiteStore:
                 CREATE INDEX IF NOT EXISTS idx_memories_scope_status ON memories(scope_key, status, id DESC);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_scope_active_content
                     ON memories(scope_key, content) WHERE status = 'active';
+
+                CREATE TABLE IF NOT EXISTS memory_reconcile_queue (
+                    memory_id INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                    retry_at REAL NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TRIGGER IF NOT EXISTS cancel_inactive_reconcile AFTER UPDATE OF status ON memories
+                WHEN NEW.status != 'active'
+                BEGIN
+                    DELETE FROM memory_reconcile_queue WHERE memory_id = NEW.id;
+                END;
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                     memory_id UNINDEXED,
@@ -644,6 +705,7 @@ class LiteStore:
         sticker: str = "",
         created_at: float | None = None,
         message_refs: Sequence[tuple[str, str, str]] = (),
+        diary_stamp: tuple[str, str] | None = None,
     ) -> None:
         ts = time.time() if created_at is None else float(created_at)
         clean_media = [
@@ -679,6 +741,14 @@ class LiteStore:
             )
             if not exclude_recall and not clean_media and not reply_to_msg_id:
                 self.index_turn_detail(db, inserted.lastrowid, scope_key, role, content, image_note, sender_id)
+                if (diary_stamp and role == "user" and sender_id and scope_key == f"private:{sender_id}"
+                        and not image_note):
+                    # 和原始发言在同一个事务内落库，尊重推理过程中主人暂停日记的操作。
+                    db.execute(
+                        """INSERT INTO notebook_diary(turn_id,scope_key,day,hm)
+                           SELECT ?,scope_key,?,? FROM notebook_options WHERE scope_key=? AND diary_enabled=1""",
+                        (inserted.lastrowid, *diary_stamp, scope_key),
+                    )
             # 连发按一轮记忆，但 QQ 可逐句引用。原始 id 和 REFIDX 必须共用同一条隐私规则。
             refs = message_refs or ([(msg_id, content, image_note)] if msg_id else [])
             if refs:
@@ -690,18 +760,18 @@ class LiteStore:
                       "" if exclude_recall else note, ts, inserted.lastrowid) for key, body, note in refs if key],
                 )
 
-    def recent_turns(self, scope_key: str, limit: int = 12) -> list[TurnRecord]:
+    def recent_turns(self, scope_key: str, limit: int = 12, *, through_id: int | None = None) -> list[TurnRecord]:
         with closing(self._connect()) as db:
             rows = db.execute(
                 """
                 SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
                        content, image_note, media_files, sticker, created_at, exclude_recall
                 FROM turns
-                WHERE scope_key = ?
+                WHERE scope_key = ? AND id <= ?
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (scope_key, limit),
+                (scope_key, through_id if through_id is not None else 2**63 - 1, limit),
             ).fetchall()
         return [
             TurnRecord(
@@ -1327,6 +1397,7 @@ class LiteStore:
         pending_mythos: bool | None = None,
         tier_locked: bool | None = None,
         expires_at: float | None = None,
+        respect_lock: bool = False,
     ) -> int | None:
         """将旧记忆标记为 superseded 并写入更正后的新记忆，绝不跨作用域修改。"""
         text = new_content.strip()
@@ -1342,7 +1413,7 @@ class LiteStore:
                 """,
                 (target_id, scope_key),
             ).fetchone()
-            if not old:
+            if not old or (respect_lock and (old["pinned"] or old["tier_locked"])):
                 return None
             if db.execute("SELECT 1 FROM memories WHERE scope_key=? AND status='active' AND content=? AND id<>?",
                           (scope_key, text, target_id)).fetchone():
@@ -1428,6 +1499,7 @@ class LiteStore:
         pending_mythos: bool | None = None,
         tier_locked: bool | None = None,
         expires_at: float | None = None,
+        respect_lock: bool = False,
     ) -> MemoryRecord | None:
         """原地更新活跃记忆的层级（Mythos/Opus/Sonnet）、评分、主语、置顶、手动锁、有效期或触发词，不产生 superseded 历史版本。"""
         with closing(self._connect()) as db, db:
@@ -1435,7 +1507,7 @@ class LiteStore:
                 "SELECT * FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
                 (memory_id, scope_key),
             ).fetchone()
-            if not row:
+            if not row or (respect_lock and (row["pinned"] or row["tier_locked"])):
                 return None
             old_tier = int(row["tier"]) if row["tier"] in (1, 2, 3) else (TIER_MYTHOS if row["pinned"] else TIER_OPUS)
             if tier is not None:
@@ -1467,7 +1539,8 @@ class LiteStore:
                 else trigger_tags.strip()[:160]
             )
             toks = _tokenize_zh(f"{row['content']} {next_subject} {next_tags}".strip())
-            ts = time.time()
+            # 自动调整重要度不会让几个月前的事实变成「今天刚更新」。
+            ts = float(row["updated_at"]) if respect_lock else time.time()
             db.execute(
                 """
                 UPDATE memories
@@ -1492,6 +1565,18 @@ class LiteStore:
             )
             updated = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             return self._row_to_memory(updated) if updated else None
+
+    def impression_candidates(self, scope_key: str) -> list[MemoryRecord]:
+        """只取有限候选，给近期更新的普通细节留位置，避免常驻档案占满手账。"""
+        with closing(self._connect()) as db:
+            where = """SELECT * FROM memories WHERE scope_key = ? AND status = 'active'
+                       AND (expires_at <= 0 OR expires_at > ?) """
+            args = (scope_key, time.time())
+            ranked = db.execute(where + "ORDER BY tier, importance DESC, updated_at DESC, id DESC LIMIT 48",
+                                args).fetchall()
+            recent = db.execute(where + "ORDER BY updated_at DESC, id DESC LIMIT 24", args).fetchall()
+        rows = [r for r in ranked if r["pinned"] or r["tier"] == 1][:12] + recent[:6] + ranked + recent[6:]
+        return [self._row_to_memory(r) for r in {r["id"]: r for r in rows}.values()]
 
     def list_pinned_memories(self, scope_key: str, *, limit: int = 12) -> list[MemoryRecord]:
         """列出指定作用域的 Mythos 核心常驻记忆（tier = 1 / pinned = 1）。"""
@@ -1555,7 +1640,7 @@ class LiteStore:
         """统计指定作用域可参与自动分级的未锁定活跃记忆条数。"""
         with closing(self._connect()) as db:
             row = db.execute(
-                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = 'active' AND tier_locked = 0",
+                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = 'active' AND tier_locked = 0 AND pinned = 0",
                 (scope_key,),
             ).fetchone()
         return int(row["cnt"] or 0) if row else 0
@@ -1774,35 +1859,39 @@ class LiteStore:
         limit: int = 6,
     ) -> list[MemoryRecord]:
         """仅基于草稿文本做严格 FTS5 匹配（不保底补位），用于精准探测主轮漏召回记忆。"""
-        terms = _extract_query_terms(draft_text)
-        if not terms:
+        with closing(self._connect()) as db:
+            return self._lexical_candidates(db, scope_key, draft_text, set(exclude_ids), limit)
+
+    def _lexical_candidates(self, db: sqlite3.Connection, scope_key: str, query: str,
+                            exclude_set: set[int], limit: int) -> list[MemoryRecord]:
+        terms = _extract_query_terms(query)
+        if not terms or limit <= 0:
             return []
-        exclude_set = set(exclude_ids)
         fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
         results: list[MemoryRecord] = []
-        with closing(self._connect()) as db:
-            try:
-                fts_rows = db.execute(
-                    """
-                    SELECT m.*
-                    FROM memories_fts f
-                    CROSS JOIN memories m ON m.id = f.memory_id
-                    WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
-                      AND memories_fts MATCH ?
-                    ORDER BY bm25(memories_fts), m.pinned DESC, m.id DESC
-                    LIMIT ?
-                    """,
-                    (scope_key, scope_key, fts_query, limit + len(exclude_set)),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
-            for r in fts_rows:
-                rec = self._row_to_memory(r)
-                if rec.id in exclude_set:
-                    continue
-                results.append(rec)
-                if len(results) >= limit:
-                    break
+        try:
+            fts_rows = db.execute(
+                """
+                SELECT m.*
+                FROM memories_fts f
+                CROSS JOIN memories m ON m.id = f.memory_id
+                WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                  AND (m.expires_at <= 0 OR m.expires_at > ?)
+                  AND memories_fts MATCH ?
+                ORDER BY bm25(memories_fts), m.pinned DESC, m.id DESC
+                LIMIT ?
+                """,
+                (scope_key, scope_key, time.time(), fts_query, limit + len(exclude_set)),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        for r in fts_rows:
+            rec = self._row_to_memory(r)
+            if rec.id in exclude_set:
+                continue
+            results.append(rec)
+            if len(results) >= limit:
+                break
         return results
 
     def list_memories(
@@ -1869,6 +1958,25 @@ class LiteStore:
             db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (memory_id,))
             db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (memory_id,))
             return bool(cur.rowcount)
+
+    def window_memories_current(self, scope_key: str, versions: dict[int, tuple[float, int, int]]) -> bool:
+        """只检查已展示记录的版本、层级和有效期，不读取聊天或记忆正文。"""
+        if not versions:
+            return True
+        ids = tuple(versions)
+        with closing(self._connect()) as db:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = db.execute(
+                    f"""SELECT id, updated_at, tier, importance FROM memories
+                        WHERE scope_key = ? AND status = 'active' AND id IN ({placeholders})
+                        AND (expires_at <= 0 OR expires_at > ?)""",
+                    (scope_key, *batch, time.time()),
+                ).fetchall()
+                if len(rows) != len(batch) or any(tuple(row)[1:] != versions[row["id"]] for row in rows):
+                    return False
+        return True
 
     def get_memory_by_id(self, scope_key: str, memory_id: int) -> MemoryRecord | None:
         """按作用域与 ID 获取单条记忆（含 active / superseded / archived）。"""
@@ -2067,6 +2175,45 @@ class LiteStore:
                 })
         return swept
 
+    def enqueue_memory_reconcile(self, scope_key: str, memory_id: int) -> bool:
+        """队列只存本地行号和重试信息。取消、覆盖还原或删除原记忆时同步移除。"""
+        with closing(self._connect()) as db, db:
+            return db.execute(
+                """INSERT OR IGNORE INTO memory_reconcile_queue(memory_id)
+                   SELECT id FROM memories WHERE scope_key=? AND id=? AND status='active'
+                   AND pinned=0 AND tier_locked=0 AND category!='entity_dossier'""",
+                (scope_key, memory_id),
+            ).rowcount > 0
+
+    def due_memory_reconciles(self, scope_key: str, *, now: float, limit: int = 3) -> list[tuple[str, int]]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT m.scope_key, m.id FROM memory_reconcile_queue q JOIN memories m ON m.id=q.memory_id
+                   WHERE q.retry_at<=? AND (?='' OR m.scope_key=?)
+                   ORDER BY q.retry_at, q.memory_id LIMIT ?""", (now, scope_key, scope_key, limit),
+            )
+            return [(r[0], r[1]) for r in rows]
+
+    def finish_memory_reconcile(self, memory_id: int, *, failed_at: float | None = None) -> None:
+        with closing(self._connect()) as db, db:
+            if failed_at is None:
+                db.execute("DELETE FROM memory_reconcile_queue WHERE memory_id=?", (memory_id,))
+            else:
+                # 失败延后 15 分钟起重试，最长 6 小时，不阻塞其他条目。
+                db.execute(
+                    """UPDATE memory_reconcile_queue SET retry_at=? + MIN(21600, 900 * (1 << MIN(attempts, 5))),
+                       attempts=attempts+1 WHERE memory_id=?""", (failed_at, memory_id),
+                )
+
+    def pending_memory_reconciles(self, scope_key: str, *, now: float) -> tuple[int, int]:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                """SELECT COUNT(*), COUNT(CASE WHEN q.retry_at>? THEN 1 END)
+                   FROM memory_reconcile_queue q JOIN memories m ON m.id=q.memory_id
+                   WHERE m.scope_key=?""", (now, scope_key),
+            ).fetchone()
+            return row[0], row[1]
+
     def find_similar_memories_for_reconcile(
         self,
         scope_key: str,
@@ -2076,6 +2223,7 @@ class LiteStore:
         model: str = "",
         dim: int = 0,
         exclude_ids: Iterable[int] = (),
+        before_id: int | None = None,
         subject: str = "",
         min_vec_score: float = 0.62,
         min_token_jaccard: float = 0.34,
@@ -2100,11 +2248,11 @@ class LiteStore:
                 FROM memories m
                 LEFT JOIN memory_vectors v
                   ON v.memory_id = m.id AND v.model = ? AND v.dim = ?
-                WHERE m.scope_key = ? AND m.status = 'active'{lock_clause}
+                WHERE m.scope_key = ? AND m.status = 'active'{lock_clause} AND (? IS NULL OR m.id < ?)
                 ORDER BY m.updated_at DESC, m.id DESC
                 LIMIT 260
                 """,
-                (model, int(dim), scope_key),
+                (model, int(dim), scope_key, before_id, before_id),
             ).fetchall()
             for r in rows:
                 mid = int(r["id"])
@@ -2535,6 +2683,14 @@ class LiteStore:
             parts.append(f"描述：{rec.description}")
         return "；".join(parts)
 
+    def cached_memory_vector(self, memory_id: int, *, model: str, dim: int, content_hash: str) -> array.array | None:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT vec FROM memory_vectors WHERE memory_id=? AND model=? AND dim=? AND content_hash=?",
+                (memory_id, model, dim, content_hash),
+            ).fetchone()
+        return unpack_vector(row[0]) if row else None
+
     def upsert_memory_vector(
         self,
         memory_id: int,
@@ -2691,7 +2847,7 @@ class LiteStore:
                 """
                 SELECT * FROM memories
                 WHERE scope_key = ? AND status = 'active'
-                  AND pinned = 0 AND tier_locked = 0
+                  AND pinned = 0 AND tier_locked = 0 AND expires_at = 0
                   AND TRIM(COALESCE(subject, '')) != ''
                 ORDER BY
                   CASE WHEN category = 'entity_dossier' THEN 0 ELSE 1 END,
@@ -2851,8 +3007,9 @@ class LiteStore:
                 FROM memory_graph_edges g
                 JOIN memories m ON m.id = g.memory_id
                 WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                  AND (m.expires_at <= 0 OR m.expires_at > ?)
                 """,
-                (scope_key, scope_key),
+                (scope_key, scope_key, time.time()),
             ).fetchall()
             if not edge_rows:
                 return []
@@ -2876,6 +3033,27 @@ class LiteStore:
             }
             return [(rec_map[mid], sc) for mid, sc in ranked if mid in rec_map]
 
+    def prefetch_memory_ids(self, scope_key: str, cues: str, *, exclude_ids: Iterable[int],
+                            limit: int = 24) -> tuple[int, ...]:
+        """向量请求在途时完成 FTS 排序。只交付候选编号，稍后重新检查有效性。"""
+        return tuple(m.id for m in self.search_memories_for_draft(
+            scope_key, cues, exclude_ids=exclude_ids, limit=limit,
+        ))
+
+    @staticmethod
+    def _live_candidates(db: sqlite3.Connection, scope_key: str, ids: Sequence[int],
+                         excluded: set[int]) -> list[MemoryRecord]:
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.execute(
+            f"""SELECT * FROM memories WHERE scope_key = ? AND status = 'active'
+                AND id IN ({placeholders}) AND (expires_at <= 0 OR expires_at > ?)""",
+            (scope_key, *ids, time.time()),
+        )
+        by_id = {r["id"]: LiteStore._row_to_memory(r) for r in rows if r["id"] not in excluded}
+        return [by_id[mid] for mid in ids if mid in by_id]
+
     def hybrid_search_memories(
         self,
         scope_key: str,
@@ -2890,14 +3068,18 @@ class LiteStore:
         include_fallback: bool = True,
         sender_label: str = "",
         is_owner: bool = False,
+        prefetched_ids: tuple[int, ...] | None = None,
     ) -> tuple[list[MemoryRecord], dict[int, float]]:
         """三路 RRF 融合：向量语义检索 + FTS5 字面检索 + SQLite 海马体 2 跳图谱联想 + 重要度/说话人加权。"""
-        if query_vec is None or not query_vec:
-            base_recs = (
-                self.search_memories_for_draft(scope_key, query_text, exclude_ids=exclude_ids, limit=limit)
-                if not include_fallback
-                else self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_ids)
-            )
+        exclude_set = set(exclude_ids)
+        if not query_vec:
+            if include_fallback:
+                base_recs = self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_set)
+            elif prefetched_ids is not None:
+                with closing(self._connect()) as db:
+                    base_recs = self._live_candidates(db, scope_key, prefetched_ids[:limit], exclude_set)
+            else:
+                base_recs = self.search_memories_for_draft(scope_key, query_text, exclude_ids=exclude_set, limit=limit)
             if not query_text.strip():
                 return base_recs, {}
             # 无向量降级路径也启用本地 2 跳海马体图谱扩展（补齐多跳隐式关联，零网络耗时）
@@ -2906,7 +3088,7 @@ class LiteStore:
                 scope_key,
                 query_text,
                 seed_memory_ids=seed_ids,
-                exclude_ids=exclude_ids,
+                exclude_ids=exclude_set,
                 limit=max(6, limit // 2),
             )
             if not graph_hits:
@@ -2919,7 +3101,6 @@ class LiteStore:
                     seen.add(rec.id)
             return merged[:limit], {}
 
-        exclude_set = set(exclude_ids)
         records_by_id: dict[int, MemoryRecord] = {}
         vec_scores: dict[int, float] = {}
         fts_ranked: list[int] = []
@@ -2935,9 +3116,9 @@ class LiteStore:
                 FROM memories m
                 JOIN memory_vectors v ON v.memory_id = m.id
                 WHERE m.scope_key = ? AND m.status = 'active'
-                  AND v.model = ? AND v.dim = ?
+                  AND (m.expires_at <= 0 OR m.expires_at > ?) AND v.model = ? AND v.dim = ?
                 """,
-                (scope_key, model, int(dim)),
+                (scope_key, now_ts, model, int(dim)),
             )
             for r in v_rows:
                 mid = int(r["id"])
@@ -2956,34 +3137,14 @@ class LiteStore:
                     records_by_id[row["id"]] = self._row_to_memory(row)
                 vec_ranked = [mid for mid in candidates if mid in records_by_id]
 
-            # 2) FTS5 精确/2-gram 字面检索
-            terms = _extract_query_terms(query_text)
-            if terms:
-                fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
-                try:
-                    fts_rows = db.execute(
-                        """
-                        SELECT m.*
-                        FROM memories_fts f
-                        CROSS JOIN memories m ON m.id = f.memory_id
-                        WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
-                          AND memories_fts MATCH ?
-                        ORDER BY bm25(memories_fts), m.id DESC
-                        LIMIT ?
-                        """,
-                        (scope_key, scope_key, fts_query, 12 + len(exclude_set)),
-                    ).fetchall()
-                    for r in fts_rows:
-                        mid = int(r["id"])
-                        if mid in exclude_set:
-                            continue
-                        records_by_id.setdefault(mid, self._row_to_memory(r))
-                        if mid not in fts_ranked:
-                            fts_ranked.append(mid)
-                            if len(fts_ranked) >= 12:
-                                break
-                except sqlite3.OperationalError:
-                    pass
+            # 空元组也表示检索已结束，不能因为零命中再查一次。
+            if prefetched_ids is None:
+                lexical = self._lexical_candidates(db, scope_key, query_text, exclude_set, 12)
+            else:
+                lexical = self._live_candidates(db, scope_key, prefetched_ids, exclude_set)[:12]
+            for rec in lexical:
+                records_by_id.setdefault(rec.id, rec)
+                fts_ranked.append(rec.id)
 
             # 3) 可选：最新 3 条 learned/manual 保底（防止刚教的新梗短问句漏召回）
             if include_fallback:
@@ -3617,9 +3778,10 @@ class LiteStore:
                 f"SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM memories WHERE scope_key = ? AND status = 'active'{pin_clause}",
                 (scope_key,),
             ).fetchone()
+            # 单条更正、过期清理和档案卡也写撤销日志，不能用它们重置整库整理进度。
             last_row = db.execute(
-                "SELECT MAX(created_at) FROM consolidation_logs WHERE scope_key = ? AND reverted = 0",
-                (scope_key,),
+                "SELECT CAST(value AS REAL) FROM kv_state WHERE key=?",
+                (f"memory_bulk_scan_at:{scope_key}",),
             ).fetchone()
             latest_at = float(last_row[0] or 0.0) if last_row else 0.0
             new_row = db.execute(
@@ -3691,7 +3853,7 @@ class LiteStore:
                 (scope_key, *uniq_ids),
             ).fetchall()
             valid_ids = sorted(int(r["id"]) for r in rows)
-            if len(valid_ids) < 2:
+            if len(valid_ids) < 2 or (respect_lock and len(valid_ids) != len(uniq_ids)):
                 return None
 
             max_imp = max((int(r["importance"] or 5) for r in rows), default=5)
@@ -3779,7 +3941,7 @@ class LiteStore:
                 (scope_key, *uniq_ids),
             ).fetchall()
             valid_ids = [int(r["id"]) for r in rows]
-            if not valid_ids:
+            if not valid_ids or (respect_lock and len(valid_ids) != len(uniq_ids)):
                 return None
             # 防止与其它未被替换的活跃记忆完全撞车
             vp = ",".join("?" for _ in valid_ids)
@@ -4056,7 +4218,7 @@ class LiteStore:
         interval = max(60, min(86400, int(poll_interval_sec or 600)))
         params_str = json.dumps(params or {}, ensure_ascii=False)
         cursor_str = json.dumps(cursor or {}, ensure_ascii=False)
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             existing = db.execute(
                 "SELECT * FROM watch_tasks WHERE plugin_id = ? AND task_type = ? AND target_key = ?",
                 (pid, ttype, tkey),
@@ -4088,12 +4250,12 @@ class LiteStore:
         return self._row_to_watch_task(row)
 
     def get_watch_task(self, task_id: int) -> dict[str, Any] | None:
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             row = db.execute("SELECT * FROM watch_tasks WHERE id = ?", (int(task_id),)).fetchone()
         return self._row_to_watch_task(row) if row is not None else None
 
     def get_watch_task_by_target(self, plugin_id: str, task_type: str, target_key: str) -> dict[str, Any] | None:
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             row = db.execute(
                 "SELECT * FROM watch_tasks WHERE plugin_id = ? AND task_type = ? AND target_key = ?",
                 (str(plugin_id or "").strip(), str(task_type or "generic").strip(), str(target_key or "").strip().lower()),
@@ -4110,7 +4272,7 @@ class LiteStore:
             clauses.append("status = ?")
             args.append(str(status).strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             rows = db.execute(
                 f"SELECT * FROM watch_tasks {where} ORDER BY created_at ASC, id ASC",
                 args,
@@ -4155,7 +4317,7 @@ class LiteStore:
             sets.append("last_error = ?")
             args.append(str(last_error)[:240])
         args.append(int(task_id))
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             cur = db.execute(f"UPDATE watch_tasks SET {', '.join(sets)} WHERE id = ?", args)
             if cur.rowcount == 0:
                 return None
@@ -4163,7 +4325,7 @@ class LiteStore:
         return self._row_to_watch_task(row) if row is not None else None
 
     def delete_watch_task(self, task_id: int) -> bool:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("DELETE FROM watch_events WHERE task_id = ?", (int(task_id),))
             cur = db.execute("DELETE FROM watch_tasks WHERE id = ?", (int(task_id),))
             return cur.rowcount > 0
@@ -4182,8 +4344,12 @@ class LiteStore:
         ts = time.time() if now is None else float(now)
         pid = str(plugin_id or "").strip()
         inserted_ids: list[int] = []
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
+            if not db.execute("SELECT 1 FROM watch_tasks WHERE id=? AND plugin_id=?", (task_id, pid)).fetchone():
+                return []
             for ev in events:
+                if not isinstance(ev, dict):
+                    continue
                 uid = str(ev.get("event_uid") or "").strip()
                 summary = str(ev.get("summary") or "").strip()
                 if not uid or not summary:
@@ -4258,7 +4424,7 @@ class LiteStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim = max(1, min(100, int(limit or 20)))
         args.append(lim)
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             rows = db.execute(
                 f"SELECT * FROM watch_events {where} ORDER BY created_at DESC, id DESC LIMIT ?",
                 args,
@@ -4288,15 +4454,29 @@ class LiteStore:
         ts = time.time() if now is None else float(now)
         via_clean = str(via or "chat_mention").strip()[:32]
         marks = ",".join("?" for _ in clean_ids)
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             cur = db.execute(
                 f"UPDATE watch_events SET delivered_via = ?, delivered_at = ? WHERE id IN ({marks}) AND delivered_via = ''",
                 [via_clean, ts, *clean_ids],
             )
             return int(cur.rowcount)
 
+    def unread_watch_counts(self) -> dict[int, int]:
+        """按任务统计全部未读，不受列表分页上限影响。"""
+        with closing(self._connect()) as db:
+            return dict(db.execute(
+                "SELECT task_id, COUNT(*) FROM watch_events WHERE delivered_via='' GROUP BY task_id"
+            ))
+
+    def dismiss_all_watch_events(self) -> int:
+        with closing(self._connect()) as db, db:
+            return db.execute(
+                "UPDATE watch_events SET delivered_via='dismissed', delivered_at=? WHERE delivered_via=''",
+                (time.time(),),
+            ).rowcount
+
     def count_unread_watch_events(self, *, plugin_id: str = "") -> int:
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             if plugin_id:
                 row = db.execute(
                     "SELECT COUNT(*) AS c FROM watch_events WHERE delivered_via = '' AND plugin_id = ?",

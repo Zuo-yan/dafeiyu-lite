@@ -20,6 +20,7 @@ from dafeiyu_lite.guardrails import QuotaSnapshot
 from dafeiyu_lite.qq_delivery import TypingNotice, send_text
 from dafeiyu_lite.qq_inbox import MAX_TEXT, QQInbox, expired
 from dafeiyu_lite.qq_media import extract_media_and_ref, scene_indexes
+from dafeiyu_lite.reminder_text import command as reminder_command
 from dafeiyu_lite.runtime_hub import RuntimeHub
 
 OWNER = "private:owner"
@@ -112,6 +113,168 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(3):
             while self.client._inbox.tasks or self.client._inbox.pending:
                 await asyncio.sleep(0.005)
+
+    def due_task(self, *, push=False):
+        now = self.hub.get_user_now()[0]
+        board = self.hub.reminders
+        if push:
+            board.change(dict(op="options", push_enabled=True, care_enabled=False,
+                              revision=board.snapshot(now)["revision"]), now)
+        board.change(reminder_command("1分钟后提醒我去看铃兰"), now - dt.timedelta(minutes=2), chat_scope=OWNER)
+
+    def reminder_tasks(self):
+        return self.hub.reminders.snapshot(self.hub.get_user_now()[0])["tasks"]
+
+    async def test_reminder_single_native_event_private_bound_and_replay_protected(self):
+        self.cfg.qq_private_merge_ms = 500
+        await self.emit("new", "明早八点提醒我拿雨衣")
+        await self.emit("new", "明早八点提醒我拿雨衣")
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("下次私聊", self.sent[-1][1]["content"])
+        await self.emit("list", "提醒列表")
+        self.assertIn("拿雨衣", self.sent[-1][1]["content"])
+        await self.emit("group", "提醒列表", group=True)
+        self.assertNotIn("拿雨衣", self.sent[-1][1]["content"])
+        self.assertFalse(self.model.requests)
+        self.assertNotIn("拿雨衣", str(self.store.recent_turns(OWNER)))
+        self.assertEqual(self.store.lookup_ref(OWNER, "new").content, "")
+        self.assertEqual(self.store.lookup_ref(OWNER, "outref-1==").content, "")
+        self.cfg.qq_private_merge_ms = 0
+        await self.emit("quote", "取消提醒 1", message_type=103,
+                        message_scene={"ext": ["ref_msg_idx=in-new=="]})
+        await self.emit("asr", attachments=[{"content_type": "voice", "asr_refer_text": "取消提醒 1"}])
+        await self.emit("unknown", "取消提醒 1", attachments=[{"content_type": "file"}])
+        await self.emit("room", "取消提醒 1", group=True)
+        self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+        await self.emit("finish", "完成提醒 1")
+        self.assertEqual(self.reminder_tasks()[0]["state"], "done")
+
+    async def test_local_reminder_during_model_outage_and_care_from_split_text(self):
+        self.due_task()
+        with patch.object(self.hub, "chat_turn", new=AsyncMock(side_effect=TimeoutError)):
+            await self.emit("offline", "今天好呀")
+        self.assertEqual(self.sent[-1][1]["msg_id"], "offline")
+        self.assertEqual(self.sent[-1][1]["msg_seq"], 2)
+        self.assertIn("去看铃兰", self.sent[-1][1]["content"])
+        self.assertEqual(self.reminder_tasks()[0]["via"], "reply")
+        board = self.hub.reminders
+        now = self.hub.get_user_now()[0]
+        board.change(dict(op="options", care_enabled=True, push_enabled=False,
+                          revision=board.snapshot(now)["revision"]), now)
+        self.cfg.qq_private_merge_ms = 60
+        await self.emit("plan", "我明天有面试")
+        await self.emit("feeling", "有点紧张")
+        await self.drain()
+        self.assertEqual(self.reminder_tasks()[0]["kind"], "auto")
+        self.assertEqual(len(self.model.requests), 1)
+
+    async def test_due_delivery_keeps_regular_reply_and_leaves_no_raw_refs(self):
+        self.due_task()
+        await self.emit("group", "你好", group=True)
+        self.assertEqual(len(self.sent), 1)
+        await self.emit("hello", "今天好呀")
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.sent[-2][1]["content"], "我在听。")
+        self.assertIn("去看铃兰", self.sent[-1][1]["content"])
+        self.assertEqual(self.sent[-1][1]["msg_id"], "hello")
+        self.assertEqual(self.sent[-1][1]["msg_seq"], 2)
+        self.assertEqual(self.reminder_tasks()[0]["via"], "reply")
+        self.assertNotIn("去看铃兰", str(self.store.recent_turns(OWNER)))
+        self.assertEqual(self.store.lookup_ref(OWNER, "out-3").content, "")
+        await self.emit("again", "再聊一会儿吧")
+        self.assertEqual(len(self.sent), 4)
+        self.assertNotIn("去看铃兰", self.model.requests[-1].prompt_text)
+
+    async def test_no_spare_slot_or_no_receipt_does_not_lose_reminders(self):
+        self.due_task()
+        self.model.bubbles = ("今天", "我", "很", "开心")
+        with patch("dafeiyu_lite.bot.human_bubble_delay_sec", return_value=0):
+            await self.emit("busy", "好呀")
+        self.assertEqual(len(self.sent), 4)
+        self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+        self.model.bubbles = ("好哦",)
+        self.responses = [{"id": "ok"}, {}]
+        await self.emit("again", "你还在吗")
+        self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+        await self.emit("third", "好啦")
+        self.assertEqual(self.reminder_tasks()[0]["state"], "notified")
+        self.assertEqual(self.sent[-1][1]["msg_id"], "third")
+
+    async def test_proactive_only_with_both_switches_sdk_receipt_and_current_recipient(self):
+        self.hub.qq_ready = True
+        with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED="1"):
+            self.due_task(push=True)
+            self.assertFalse(await self.client._send_due(GROUP))
+            with patch.dict(os.environ, QQ_OWNER_PRIVATE_OPENID="someone-else"):
+                self.assertFalse(await self.client._send_due(OWNER))
+            with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED=""):
+                self.assertFalse(await self.client._send_due(OWNER))
+            self.assertFalse(self.sent)
+            self.assertTrue(await self.client._send_due(OWNER))
+            self.assertEqual(self.sent[-1][0], "/v2/users/{openid}/messages")
+            self.assertFalse(self.sent[-1][1].get("msg_id"))
+            self.assertEqual(self.reminder_tasks()[0]["via"], "push")
+            self.assertFalse(await self.client._send_due(OWNER))
+            self.assertEqual(len(self.sent), 1)
+
+    async def test_official_denial_waits_for_new_private_chat(self):
+        self.hub.qq_ready = True
+        with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED="1"):
+            self.due_task(push=True)
+            self.responses = [{"code": 40054013, "message": "未授权"}]
+            self.assertFalse(await self.client._send_due(OWNER))
+            self.assertTrue(self.reminder_tasks()[0]["attempted"])
+            self.assertFalse(await self.client._send_due(OWNER))
+            self.assertEqual(len(self.sent), 1)
+            self.assertEqual(self.reminder_tasks()[0]["state"], "pending")
+            await self.emit("new-chat", "你好")
+            self.assertEqual(self.reminder_tasks()[0]["via"], "reply")
+            self.assertIn("去看铃兰", self.sent[-1][1]["content"])
+
+    async def test_care_only_after_real_direct_conversation(self):
+        now = self.hub.get_user_now()[0]
+        board = self.hub.reminders
+        board.change(dict(op="options", care_enabled=True, push_enabled=False,
+                          revision=board.snapshot(now)["revision"]), now)
+        await self.emit("room", "我明天有面试", group=True)
+        await self.emit("voice", attachments=[{"content_type": "voice", "asr_refer_text": "我明天有面试"}])
+        self.assertFalse(self.reminder_tasks())
+        await self.emit("mine", "我明天有面试，有点紧张")
+        self.assertEqual(self.reminder_tasks()[0]["kind"], "auto")
+        self.assertIn("有点紧张", str(self.hub.notebook.snapshot()["page"]))
+        await self.emit("done", "不用再问了")
+        self.assertFalse(self.reminder_tasks())
+
+    async def test_quote_marker_or_redacted_quote_never_added_to_journal(self):
+        await self.emit("unknown-quote", "春天我在山上看到了云海", message_type=103)
+        await self.emit("hidden-quote", "秋天我在河边捡到了枫叶", message_type=103,
+                        message_reference={"content": "请不要记下这里的内容"})
+        await self.emit("quoted-op", "明早八点提醒我带伞", message_type="103")
+        self.assertFalse(self.reminder_tasks())
+        self.assertIsNone(self.hub.notebook.snapshot()["page"])
+
+    async def test_notebook_native_commands_private_no_echo_to_history(self):
+        self.cfg.qq_private_merge_ms = 300
+        await self.emit("teach", "以后我说充电就是出门买抹茶")
+        await self.emit("nick", "以后叫我小九")
+        await self.drain()
+        self.assertFalse(self.model.requests)
+        self.assertIn("小九", self.sent[-1][1]["content"])
+        for idx in ("teach", "in-teach==", "out-1", "outref-1=="):
+            self.assertEqual(self.store.lookup_ref(OWNER, idx).content, "")
+        self.assertNotIn("出门买抹茶", str(self.store.recent_turns(OWNER)))
+        self.cfg.qq_private_merge_ms = 0
+        await self.emit("use", "我今天要去充电")
+        self.assertIn("出门买抹茶", self.model.requests[-1].prompt_text)
+        self.assertIn("小九", self.model.requests[-1].prompt_text)
+        await self.emit("read", "看看今天的日记")
+        self.assertIn("我今天要去充电", self.sent[-1][1]["content"])
+        self.assertEqual(len(self.model.requests), 1)
+        await self.emit("group", "今天去充电", group=True)
+        self.assertNotIn("小九", self.model.requests[-1].prompt_text)
+        self.assertNotIn("出门买抹茶", self.model.requests[-1].prompt_text)
+        await self.emit("asr", attachments=[{"content_type": "voice", "asr_refer_text": "以后叫我小八"}])
+        self.assertEqual(self.hub.notebook.vocabulary(OWNER, "").nickname, "小九")
 
     async def test_three_messages_one_inference_latest_anchor_and_all_references(self):
         self.cfg.qq_private_merge_ms = 100
@@ -208,6 +371,33 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
             await self.emit("c", "再讲一个")
         self.assertEqual([(r["msg_type"], r["msg_seq"]) for _, r in self.sent], [(0, 1), (6, 1), (0, 2), (0, 1)])
         self.assertEqual(self.sent[1][1]["input_notify"]["input_type"], 1)
+
+    async def test_owner_memory_auto_update_recalled_after_restart_without_group_leak(self):
+        old = self.store.add_memory(OWNER, "主人喜欢喝冰美式咖啡提神", subject="主人")
+        self.model.op = {"action": "add", "content": "主人每天下午喜欢喝冰美式咖啡提神加双份浓缩",
+                         "subject": "主人"}
+        await self.emit("new-pref", "我的冰美式现在要加双份浓缩了")
+        self.assertEqual(self.hub.get_memory_lifecycle_status(OWNER)["reconcile"]["pending"], 1)
+        await self.hub.close()
+        self.hub = self.client.hub = RuntimeHub(self.cfg, load_persisted=False)
+        self.store = self.hub.store
+        self.model = self.hub.backend = LocalModel()
+        self.hub.schedule_vector_sync = lambda **kw: False
+        updated = "主人每天下午喜欢喝双份浓缩冰美式咖啡提神"
+        self.model.complete_text = AsyncMock(return_value=(json.dumps({
+            "decision": "update", "merge_ids": [old], "content": updated, "trigger_tags": "咖啡,下午"
+        }), "test", 2, {}))
+        self.hub._started = True
+        self.hub.cognition.is_impression_due = lambda **kw: False
+        self.hub.life.claim_daily_enrichment = lambda **kw: False
+        self.hub.integrations.refresh_ambient_caches = AsyncMock()
+        await self.hub._run_lifecycle_tick()
+        self.assertEqual(self.hub.get_memory_lifecycle_status(OWNER)["reconcile"]["pending"], 0)
+        self.assertEqual(self.store.get_memory_by_id(OWNER, old).status, "superseded")
+        await self.emit("recall", "下午喝咖啡，我一般怎么点？")
+        self.assertIn(updated, self.model.requests[-1].prompt_text)
+        await self.emit("public", "下午喝咖啡，我一般怎么点？", group=True)
+        self.assertNotIn("双份浓缩", self.model.requests[-1].prompt_text)
 
     async def test_asr_and_cards_cannot_trigger_write_or_permanent_memory(self):
         self.model.op = {"action": "add", "content": "不应记住这个转写"}
@@ -518,6 +708,147 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         self.assertIn("白鲸港今晚起雾，能见度 300 米", self.model.requests[1].prompt_text)
         self.assertNotIn("天气站 390，晴朗", self.model.requests[1].prompt_text)
         self.assertNotIn("白鲸港", json.dumps(self.hub.get_status_snapshot()["recent_metrics"], ensure_ascii=False))
+
+    async def test_no_lost_turn_after_review_failure_and_replay(self):
+        with patch.object(self.hub.post_reviewer, "review", side_effect=RuntimeError("synthetic failure")):
+            await self.emit("late", "我在等你的答复")
+        self.assertEqual([t.role for t in self.store.recent_turns(OWNER)], ["user", "assistant"])
+        self.assertEqual(self.hub.qq_health.counts.delivered, 0)
+        self.assertEqual(self.hub.qq_health.counts.fallback, 1)
+        self.assertEqual(self.hub.metrics[-1].trace["delivery"], "fallback")
+        self.assertFalse(self.hub.metrics[-1].ok)
+        self.assertNotIn(OWNER, self.hub._prompt_scopes)
+        self.assertEqual(self.store.lookup_ref(OWNER, "outref-1==").content, "")
+        self.client._seen_incoming.clear()
+        await self.emit("late", "我在等你的答复")
+        self.assertEqual(len(self.sent), 1)
+        await self.emit("next", "再试一下")
+        self.assertEqual(self.sent[-1][1]["content"], "我在听。")
+
+    async def test_hurt_survives_rejection_and_ignores_indirect_speech(self):
+        self.cfg.strict_tos_mode = False
+        await self.emit("voice", group=True, sender="guest", attachments=[
+            {"content_type": "voice", "asr_refer_text": "垃圾机器人"}])
+        self.assertFalse(self.hub.life._state.get("pending_group_hurt"))
+        await self.emit("hurt", "垃圾机器人", group=True, sender="guest")
+        self.assertTrue(self.hub.life._state.get("pending_group_hurt"))
+        self.responses = [{"code": 40034005, "message": "已过期"}]
+        await self.emit("fail", "你怎么了？")
+        self.assertIn("刚发生的事", self.model.requests[-1].prompt_text)
+        self.assertTrue(self.hub.life._state.get("pending_group_hurt"))
+        self.model.bubbles = ("刚才在群里有点委屈。",)
+        await self.emit("again", "你怎么了？")
+        self.assertIn("刚发生的事", self.model.requests[-1].prompt_text)
+        self.assertFalse(self.hub.life._state.get("pending_group_hurt"))
+
+    async def test_naked_quote_and_conflicting_reference(self):
+        self.model.op = {"action": "add", "content": "错误的第三方信息"}
+        self.model.integration_op = {"service": "spotify", "action": "pause"}
+        self.hub.integrations.execute_op = AsyncMock(return_value=None)
+        await self.emit("ref-only", message_type=103,
+                        message_scene={"ext": ["ref_msg_idx=correct"]},
+                        message_reference={"message_id": "wrong", "content": "不相关的转发"},
+                        msg_elements=[{"msg_idx": "correct", "content": "引用的原话"}])
+        self.assertIn("引用的原话", self.model.requests[-1].prompt_text)
+        self.assertNotIn("不相关的转发", self.model.requests[-1].prompt_text)
+        self.hub.integrations.execute_op.assert_not_called()
+        self.assertFalse(self.store.list_memories(OWNER))
+
+    async def test_card_previews_and_unstructured_payload_stay_private(self):
+        pic = {"content_type": "image/jpeg", "url": "https://example.invalid/private.jpg"}
+        with patch("dafeiyu_lite.bot.download_images", new=AsyncMock(return_value=[])) as download:
+            await self.emit("unknown", "不可转交的卡片原文", message_type=3, attachments=[pic])
+            self.assertNotIn("不可转交", self.model.requests[-1].prompt_text)
+            self.assertEqual(download.await_args.args[1], ())
+        urls, _, _, text = extract_media_and_ref({"message_type": 103, "msg_elements": [
+            {"message_type": 3, "content": "定位", "attachments": [pic]}]})
+        self.assertEqual((urls, text), ((), ""))
+
+    async def test_notice_unsupported_does_not_lose_body(self):
+        self.responses = [{"code": 40034011, "message": "suggest_prompt 参数无效"}]
+        await self.emit("n", message_type=104)
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotIn("suggest_prompt", self.sent[-1][1])
+        self.assertEqual(self.sent[0][1]["msg_seq"], self.sent[-1][1]["msg_seq"])
+        self.assertEqual(self.hub.qq_health.counts.delivered, 1)
+
+    async def test_long_reply_truncated_by_gateway_is_partial_but_split_is_complete(self):
+        self.model.bubbles = ("海" * 600,)
+        self.responses = [{"code": 40054007}, {"id": "cut"}]
+        await self.emit("long", "讲个故事")
+        counts = self.hub.qq_health.counts
+        self.assertEqual((counts.partial, counts.delivered), (1, 0))
+        self.assertEqual(self.hub.metrics[-1].trace["delivery"], "partial")
+        self.assertEqual(self.store.recent_turns(OWNER)[-1].content, "海" * 449 + "…")
+        self.assertEqual(self.store.lookup_ref(OWNER, "cut").content, self.sent[-1][1]["content"])
+        self.model.bubbles = ("风" * 1050,)
+        with patch("dafeiyu_lite.bot.human_bubble_delay_sec", return_value=0):
+            await self.emit("split", "再讲一个")
+        self.assertEqual(len(self.sent), 4)
+        self.assertEqual((counts.partial, counts.delivered), (1, 1))
+        self.assertEqual(self.hub.metrics[-1].trace["delivery"], "ok")
+
+    async def test_long_watch_digest_fits_gateway_and_advances(self):
+        self.add_updates(*(c * 179 for c in "甲乙丙丁"))
+
+        async def limited(route, *, json):
+            if len(json["content"]) > 450:
+                return {"code": 40054007}
+            return await self.respond(route, json=json)
+
+        self.client.http.request.side_effect = limited
+        await self.emit("first", "看看未读动态")
+        text = self.sent[-1][1]["content"]
+        self.assertLessEqual(len(text), 450)
+        self.assertEqual(text.count("…"), 3)
+        self.assertTrue(all(c in text for c in "乙丙丁"))
+        self.assertEqual(self.hub.watch_hub.count_unread(), 1)
+        await self.emit("second", "看看未读动态")
+        self.assertIn("甲" * 179, self.sent[-1][1]["content"])
+        self.assertEqual(self.hub.watch_hub.count_unread(), 0)
+
+    async def test_watch_dashboard_counts_and_bulk_read_validation(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.webui import WebUIServer
+
+        self.add_updates(*(f"动态{i}" for i in range(121)))
+        async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:
+            snap = await (await client.get("/api/watch-tasks")).json()
+            self.assertEqual(snap["tasks"][0]["unread_count"], 121)
+            url = "/api/watch-tasks/events/mark-read"
+            self.assertEqual((await client.post(url)).status, 400)
+            for data in ({"event_ids": "bad"}, {"event_ids": [False]}, {"ev_ids": []}, {"event_ids": [2**65]}):
+                self.assertEqual((await client.post(url, json=data)).status, 400)
+            empty = await (await client.post(url, json={"event_ids": []})).json()
+            self.assertEqual(empty["marked"], 0)
+            await self.emit("page", "看看未读动态")
+            data = await (await client.get("/api/watch-tasks")).json()
+            self.assertEqual(data["unread_count"], 118)
+            self.assertEqual(data["tasks"][0]["unread_count"], 118)
+            all_read = await (await client.post(url, json={})).json()
+            self.assertEqual(all_read["marked"], 118)
+            self.assertEqual(all_read["unread_count"], 0)
+            self.assertEqual(all_read["events"][0]["delivered_via"], "chat_query")
+
+    async def test_watch_poll_cannot_reactivate_or_orphan(self):
+        watch = self.hub.watch_hub
+        task = watch.upsert_task(plugin_id="local", task_type="feed", target_key="sea", target_label="sea")
+        tid = task["id"]
+        async def poll(*args):
+            watch.set_task_status(tid, "paused")
+            return {"events": [{"event_uid": "late", "summary": "已暂停"}]}
+        svc = SimpleNamespace(poll_watch_task=poll)
+        mgr = SimpleNamespace(get_service_entry=lambda _: (svc, {"enabled": True}, {}))
+        await watch.poll_due_tasks(mgr)
+        self.assertEqual(watch.get_task(tid)["status"], "paused")
+        self.assertEqual(watch.count_unread(), 0)
+        watch.set_task_status(tid, "active")
+        async def delete(*args):
+            watch.delete_task(tid)
+            return {"events": [{"event_uid": "gone", "summary": "任务已删除"}]}
+        svc.poll_watch_task = delete
+        await watch.poll_due_tasks(mgr)
+        self.assertEqual(watch.count_unread(), 0)
 
 
 class QQProtocol(unittest.IsolatedAsyncioTestCase):
