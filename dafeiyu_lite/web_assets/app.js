@@ -5026,6 +5026,7 @@ function bindEvents() {
     updateBondGuide();
   });
   $('btn-life-save-settings')?.addEventListener('click', saveLifeSettings);
+  document.addEventListener('visibilitychange', refreshWebCooldown);
   $('life-interact-bar')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-life-act]');
     if (btn) interactWithLife(btn.dataset.lifeAct, btn);
@@ -7078,9 +7079,32 @@ async function saveBondSettings(event) {
 }
 
 let lifeRevision = 0;
+let interactionBusy = false;
+let webReadyAt = 0;
+let webTimer;
+function refreshWebCooldown() {
+  clearTimeout(webTimer);
+  const remaining = Math.max(0, Math.ceil((webReadyAt - Date.now()) / 1000));
+  const bar = $('life-interact-bar');
+  if (!bar) return;
+  for (const btn of bar.querySelectorAll('[data-life-act]')) {
+    btn.disabled = interactionBusy || remaining > 0;
+  }
+  const clock = [Math.floor(remaining / 3600), Math.floor(remaining / 60) % 60, remaining % 60]
+    .map(n => String(n).padStart(2, '0')).join(':');
+  $('life-cooldown').textContent = remaining ? clock + ' 后可用' : '每 24 小时一次';
+  if (remaining && state.activeTab === 'cognition' && !document.hidden) {
+    webTimer = setTimeout(refreshWebCooldown, 1000);
+  }
+}
+
 function renderLifePanel(life, liveOnly = false) {
   lifeRevision++;
   if (!life || typeof life !== 'object') return;
+  if (Number.isFinite(life.web_interaction_remaining_sec)) {
+    webReadyAt = Date.now() + life.web_interaction_remaining_sec * 1000;
+    refreshWebCooldown();
+  }
   const v = life.vitals || {};
   const cur = life.current_slot || {};
   if (!liveOnly || (!$('bond-met-input')?.dataset.observed && life.companion?.met)) renderBond(life);
@@ -7133,35 +7157,19 @@ function renderLifePanel(life, liveOnly = false) {
     if (!mh.length) {
       mhEl.innerHTML = '<li class="life-mood-empty">聊几句或点上方按钮互动后，这里会记录大肥鱼每次心情波动的原因~</li>';
     } else {
-      const srcNames = { llm: '聊天语境', rule: '对话互动', interact: '陪伴互动', group: '群聊影响', private: '私聊影响' };
+      const srcNames = { llm: '聊天语境', rule: '对话互动', interact: '网页互动', life: '日常生活', group: '群聊影响', private: '私聊影响' };
       mhEl.innerHTML = mh.slice(0, 6).map((item) => {
-        const dMood = Number(item.mood_delta || 0);
-        const dSat = Number(item.satiety_delta || 0);
-        const dEng = Number(item.energy_delta || 0);
-        let deltaTag = item.empathy === 'caring' ? '暖心陪伴' : (item.mood_label || '心境更新');
-        let deltaCls = item.empathy === 'caring' ? 'claude' : 'gemini';
-        if (dMood > 0) {
-          deltaTag = `心情 +${dMood}`;
-          deltaCls = 'ok';
-        } else if (dMood < 0) {
-          deltaTag = `心情 ${dMood}`;
-          deltaCls = 'warn';
-        } else if (dSat > 0) {
-          deltaTag = `饱食 +${dSat}`;
-          deltaCls = 'ok';
-        } else if (dSat < 0) {
-          deltaTag = `嘴馋 ${dSat}`;
-          deltaCls = 'warn';
-        } else if (dEng > 0) {
-          deltaTag = `精力 +${dEng}`;
-          deltaCls = 'ok';
-        }
-        const hm = item.at ? formatEpoch(item.at).slice(-8, -3) : '--:--';
+        const changes = [['心情', item.mood_delta], ['饱食', item.satiety_delta],
+          ['精力', item.energy_delta], ['陪伴', item.warmth_delta]]
+          .filter(([,n]) => Number.isFinite(n) && n !== 0)
+          .map(([name,n]) => '<span class="badge ' + (n > 0 ? 'ok' : 'warn') + '">' +
+            name + ' ' + (n > 0 ? '+' : '') + n + '</span>').join('');
+        const hm = item.at ? formatEpoch(item.at) : '--:--';
         const srcLabel = srcNames[item.source] || '对话';
         return `
           <li class="life-mood-log-item">
             <div class="life-mood-log-top">
-              <span class="badge ${deltaCls}">${esc(deltaTag)}</span>
+              ${changes || '<span class="badge">心境记录</span>'}
               <span class="life-mood-log-src">${esc(srcLabel)} · ${esc(item.mood_label || '')}</span>
               <span class="life-mood-log-time tabular">${esc(hm)}</span>
             </div>
@@ -7241,15 +7249,16 @@ function renderLifePanel(life, liveOnly = false) {
 }
 
 async function interactWithLife(action, btnEl) {
-  if (btnEl) btnEl.disabled = true;
+  if (interactionBusy || webReadyAt > Date.now()) return;
+  interactionBusy = true;
+  refreshWebCooldown();
   try {
     const res = await api('/api/life/interact', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action }),
     });
-    if (res.cognition) renderCognition(res.cognition);
-    else if (res.life) renderLifePanel(res.life);
+    if (res.life) renderLifePanel(res.life, true);
     showToast(res.reply || '大肥鱼收到啦！', 'ok');
     if (action === 'nap') {
       window.DafeiyuPet?.enterSleep?.();
@@ -7257,9 +7266,13 @@ async function interactWithLife(action, btnEl) {
       petReact(`life_${action}`, { targetEl: btnEl });
     }
   } catch (e) {
-    showToast(`互动失败：${e.message}`, 'err');
+    showToast(e.message, 'err');
+    // 另一个页面可能已经操作过，按服务器剩余时间校准，同时保留待保存的设置。
+    const fresh = await api('/api/life').catch(() => null);
+    if (fresh?.life) renderLifePanel(fresh.life, true);
   } finally {
-    if (btnEl) btnEl.disabled = false;
+    interactionBusy = false;
+    refreshWebCooldown();
   }
 }
 

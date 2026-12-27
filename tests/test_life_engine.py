@@ -11,7 +11,7 @@ from pathlib import Path
 from aiohttp.test_utils import TestClient, TestServer
 
 from dafeiyu_lite.config import AppConfig
-from dafeiyu_lite.life_engine import DafeiyuLifeEngine
+from dafeiyu_lite.life_engine import DafeiyuLifeEngine, InteractionCooldown
 from dafeiyu_lite.persona import extract_mood_op
 from dafeiyu_lite.runtime_hub import RuntimeHub
 from dafeiyu_lite.webui import WebUIServer
@@ -48,14 +48,9 @@ class LifeEngineTests(unittest.TestCase):
             self.assertGreater(r_rice["life"]["vitals"]["satiety"], 55)
             self.assertGreater(r_rice["life"]["vitals"]["mood"], 65)
 
-            r_praise = eng.apply_interaction(
-                "praise",
-                bot_tz="America/Los_Angeles",
-                bot_location="美国俄勒冈州 The Dalles",
-                now_utc=t_afternoon,
-            )
-            self.assertTrue(r_praise["ok"])
-            self.assertGreaterEqual(r_praise["life"]["vitals"]["mood"], 79)
+            with self.assertRaises(InteractionCooldown) as ctx:
+                eng.apply_interaction("praise", now_utc=t_afternoon)
+            self.assertEqual(ctx.exception.remaining_sec, 86400)
 
             with self.assertRaises(ValueError):
                 eng.apply_interaction("invalid_act", now_utc=t_afternoon)
@@ -73,6 +68,72 @@ class LifeEngineTests(unittest.TestCase):
             self.assertTrue(bool(snap_sleep["yesterday_summary"]))
             self.assertEqual(snap_sleep["mood_key"], "sleepy")
             self.assertGreater(snap_sleep["vitals"]["energy"], 25)
+
+    def test_real_cooldown_persists_but_owner_chat_is_independent(self):
+        t = dt.datetime(2026, 11, 1, 7, 30, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "life.json"
+            fish = DafeiyuLifeEngine(path)
+            fish._state["vitals"].update(mood=99, satiety=40)
+            first = fish.apply_interaction("praise", now_utc=t)
+            self.assertEqual(first["life"]["mood_history"][0]["mood_delta"], 1)
+            fish = DafeiyuLifeEngine(path)
+            for action in ("feed_snack", "nap", "feed_rice", "praise"):
+                with self.assertRaises(InteractionCooldown) as err:
+                    fish.apply_interaction(action, now_utc=t + dt.timedelta(seconds=86399))
+                self.assertEqual(err.exception.remaining_sec, 1)
+            fed = fish.on_chat_interaction(user_text="给你一大碗热腾腾的大白饭", is_owner=True,
+                                           assistant_reply="", now_utc=t, mood_op={"satiety": -4})
+            self.assertEqual(fed["chat_event"]["satiety_delta"], 24)
+            again = fish.on_chat_interaction(user_text="给你一大碗热腾腾的大白饭", is_owner=True,
+                                             assistant_reply="", now_utc=t)
+            self.assertIsNone(again["chat_event"])
+            self.assertEqual(again["vitals"], fed["vitals"])
+            self.assertTrue(fish.apply_interaction("nap", now_utc=t+dt.timedelta(days=1))["ok"])
+
+    def test_chat_signals_are_directed_and_use_bot_sleep_hours(self):
+        t = dt.datetime(2026, 12, 1, 10, tzinfo=dt.timezone.utc)
+        def event(text, owner=True, tz="UTC", op=None):
+            fish = DafeiyuLifeEngine(None)
+            fish._state["vitals"].update(mood=55, satiety=42)
+            result = fish.on_chat_interaction(user_text=text, assistant_reply="", is_owner=owner, now_utc=t,
+                                              bot_tz=tz, mood_op=op)
+            return result["chat_event"] or {}
+        for msg in ("给你看我吃的饭", "给你的猫喂饭", "我吃了一碗大白饭", "今天不给你吃零食", "明天再投喂你", "我给猫喂了小鱼干",
+                    "他说给你一碗大白饭", "要不要给你吃块蛋糕？", "如果给你饭吃"):
+            self.assertEqual(event(msg, op={"satiety": 8}).get("satiety_delta", 0), 0, msg)
+        once = DafeiyuLifeEngine(None)
+        args = dict(user_text="你真棒", assistant_reply="", message_id="fixture", is_owner=True, now_utc=t)
+        self.assertIsNotNone(once.on_chat_interaction(**args)["chat_event"])
+        self.assertIsNone(once.on_chat_interaction(**args)["chat_event"])
+        self.assertEqual(event("给你塞一包零食")["satiety_delta"], 12)
+        self.assertEqual(event("投喂大白饭")["satiety_delta"], 24)
+        self.assertEqual(event("投喂大白饭", owner=False).get("satiety_delta", 0), 0)
+        self.assertGreater(event("你今天真棒！", op={"mood": -2})["mood_delta"], 0)
+        self.assertLess(event("你怎么这么笨", op={"mood": 1})["mood_delta"], 0)
+        for msg in ("你一点也不可爱", "我不喜欢你", "她说你真棒", "我可没说你笨", "我家小猫真可爱"):
+            self.assertEqual(event(msg).get("mood_delta", 0), 0, msg)
+        self.assertLess(event("还在吗", tz="America/Los_Angeles", op={"energy": 8})["energy_delta"], 0)
+        self.assertEqual(event("还在吗").get("energy_delta", 0), 0)
+
+    def test_absence_is_bounded_and_only_after_owner_contact(self):
+        t = dt.datetime(2026, 12, 1, 10, tzinfo=dt.timezone.utc)
+        later = t + dt.timedelta(days=4)
+        fish = DafeiyuLifeEngine(None)
+        fish._state["last_tick_at"] = t.timestamp()
+        fish.on_chat_interaction(user_text="早上好", assistant_reply="", is_owner=True, now_utc=t, bot_tz="UTC")
+        state = fish.tick(now_utc=later, bot_tz="UTC")
+        self.assertLess(state["vitals"]["mood"], 47)
+        self.assertGreaterEqual(state["vitals"]["mood"], 30)
+        self.assertEqual(state["mood_history"][0]["source"], "life")
+        self.assertEqual(state, fish.tick(now_utc=later, bot_tz="UTC"))
+        self.assertIn("想念", fish.build_prompt_note(now_utc=later, bot_tz="UTC"))
+        self.assertNotIn("想念", fish.build_prompt_note(scope_type="group", now_utc=later, bot_tz="UTC"))
+        back = fish.on_chat_interaction(user_text="我回来了", assistant_reply="", is_owner=True, now_utc=later, bot_tz="UTC")
+        self.assertGreater(back["vitals"]["mood"], state["vitals"]["mood"])
+        stranger = DafeiyuLifeEngine(None)
+        stranger._state["last_tick_at"] = t.timestamp()
+        self.assertGreater(stranger.tick(now_utc=later, bot_tz="UTC")["vitals"]["mood"], 60)
 
     def test_fusion_with_cognition_tuning_and_story_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,6 +247,11 @@ class LifeEngineTests(unittest.TestCase):
                     d2 = await r2.json()
                     self.assertTrue(d2["ok"])
                     self.assertIn("cognition", d2)
+                    self.assertEqual(d2["life"]["web_interaction_remaining_sec"], 86400)
+                    other = await client.post("/api/life/interact", json={"action": "nap"})
+                    self.assertEqual(other.status, 429)
+                    self.assertGreater(int(other.headers["Retry-After"]), 86395)
+                    self.assertEqual((await client.post("/api/life/interact", json=["nap"])).status, 400)
 
                     r3 = await client.post("/api/life/reroll", json={"use_llm": False})
                     self.assertEqual(r3.status, 404)

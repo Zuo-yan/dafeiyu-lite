@@ -16,6 +16,7 @@ from aiohttp import web
 
 from . import __version__
 from .config import AppConfig
+from .life_engine import InteractionCooldown
 from .companionship import MeetingConflict
 from .memory_backup import MAX_UPLOAD_BYTES
 from .qq_media import image_extension
@@ -1575,12 +1576,15 @@ class WebUIServer:
         return web.json_response({"ok": True, "life": self.hub.get_life_snapshot()})
 
     async def _handle_life_interact(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        action = str((body or {}).get("action") or "").strip()
         try:
-            res = self.hub.interact_with_life(action)
-            return web.json_response(res)
-        except Exception as err:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请指定生活互动动作")
+            return web.json_response(self.hub.interact_with_life(body.get("action")))
+        except InteractionCooldown as err:
+            return web.json_response({"ok": False, "error": str(err), "remaining_sec": err.remaining_sec},
+                                     status=429, headers={"Retry-After": str(err.remaining_sec)})
+        except ValueError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
 
     async def _handle_confirm_meeting(self, request: web.Request) -> web.Response:

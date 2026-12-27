@@ -343,7 +343,11 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("不应该显示", self.store.recent_turns(OWNER)[0].content)
         await self.emit("b", message_type=104)
         self.assertNotEqual(req["content"], self.sent[1][1]["content"])
+        self.hub.interact_with_life("praise")
+        lock = self.hub.life._state["last_web_interaction_at"]
         await self.emit("c", "投喂小鱼干")
+        self.assertEqual(self.hub.life._state["last_web_interaction_at"], lock)
+        self.assertEqual(self.hub.get_life_snapshot()["mood_history"][0]["source"], "rule")
         self.assertIn("小鱼干", self.hub.get_life_snapshot()["last_interaction_note"])
         await self.emit("d", "看看陪伴日历")
         self.assertIn("第 1 天", self.sent[-1][1]["content"])

@@ -63,6 +63,13 @@ async def exercise(browser, server, hub, output):
     assert await page.get_by_text("自动学习 · 常开", exact=True).is_visible()
     assert await page.get_by_text("自动收录 · 常开", exact=True).is_visible()
     assert await page.locator("#book-words-enabled").is_enabled()
+    await page.goto(root + "#cognition")
+    await page.locator('[data-life-act="feed_rice"]').click()
+    await page.wait_for_function("document.querySelector('#life-cooldown').textContent.includes('后可用')")
+    assert await page.locator('[data-life-act]:disabled').count() == 4
+    assert "网页互动" in await page.locator("#life-mood-history-list").inner_text()
+    await page.reload()
+    await page.wait_for_selector('[data-life-act="praise"]:disabled')
     assert not errors, errors
     await page.close()
 

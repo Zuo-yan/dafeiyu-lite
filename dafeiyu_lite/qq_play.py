@@ -73,7 +73,7 @@ def draw_memory(hub: RuntimeHub, scope_key: str, previous: int) -> tuple[str, tu
 def play_reply(hub: RuntimeHub, command: str, *, repeated: bool = False) -> tuple[str, tuple[str, ...]]:
     """只读当前日程和陪伴天数。只有主人明确点选的生活动作会改变状态。"""
     if command in _LIFE_ACTIONS:
-        result = hub.life.apply_interaction(_LIFE_ACTIONS[command], **hub._life_context_kwargs())
+        result = hub.life.apply_interaction(_LIFE_ACTIONS[command], from_chat=True, **hub._life_context_kwargs())
         return result["reply"], (_NOW, _CALENDAR)
     snap = hub.get_life_snapshot()
     line, suggestion = _POKES.get(snap["mood_key"], _POKES["cozy"])

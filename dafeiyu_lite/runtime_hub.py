@@ -2604,13 +2604,13 @@ class RuntimeHub:
 
     def _apply_chat_mood(self, view: DafeiyuLifeEngine, *, scope_key: str, sender_id: str, is_owner: bool,
                          text: str, reply: str, mood_op: dict | None, peer, group: bool, preview: bool,
-                         pair: str, prior_turns: list, quoted: bool, hurt_note: str) -> dict:
+                         pair: str, prior_turns: list, quoted: bool, hurt_note: str, message_id: str = "") -> dict:
         if not self.life.is_enabled():
             return {}
         now = datetime.datetime.now(datetime.timezone.utc)
         lkw = self._life_context_kwargs()
         after = view.on_chat_interaction(user_text=text, assistant_reply=reply, is_owner=is_owner,
-                                         mood_op=mood_op, now_utc=now, **lkw)
+                                         mood_op=mood_op, message_id=message_id, now_utc=now, **lkw)
         if preview:
             return after
         event = after.get("chat_event")
@@ -3795,7 +3795,7 @@ class RuntimeHub:
                         text=text, reply=final_reply, mood_op=parsed_mood_op, peer=peer,
                         group=scope_type == "group", preview=preview or indirect_input,
                         pair="" if hurt_at is not None else pair, prior_turns=recent_turns,
-                        quoted=bool(ref_msg_id or ref_raw_text or images), hurt_note=hurt_note,
+                        quoted=bool(ref_msg_id or ref_raw_text or images), hurt_note=hurt_note, message_id=msg_id,
                     )
                 except Exception as err:
                     logger.debug("更新大肥鱼对话心境跳过: %s", err)

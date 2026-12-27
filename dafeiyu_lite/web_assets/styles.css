@@ -5542,6 +5542,16 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
 .life-meter-fill.tone-energy { background: var(--md-ext-color-info); }
 .life-meter-fill.tone-satiety { background: var(--md-ext-color-warning); }
 .life-meter-fill.tone-warmth { background: var(--md-ext-color-success); }
+.life-interact-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.life-interact-tip { color:var(--muted); font-size:12px; line-height:1.6; margin:0; }
 .life-interact-bar {
   display: flex;
   flex-wrap: wrap;

@@ -1066,13 +1066,17 @@
                 </div>
               </div>
 
-              <div class="life-interact-bar" id="life-interact-bar">
+              <div class="life-interact-heading">
+                <span>网页互动</span><span id="life-cooldown" class="muted tabular">每 24 小时一次</span>
+              </div>
+              <div class="life-interact-bar" id="life-interact-bar" role="group" aria-label="网页互动" aria-describedby="life-cooldown">
                 <button type="button" class="btn btn-secondary btn-sm" data-life-act="feed_rice">🍚 投喂大白饭</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-life-act="feed_snack">🍪 塞小零食</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-life-act="praise">✨ 夸夸摸头</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-life-act="nap">💤 哄她小睡</button>
               </div>
 
+              <p class="life-interact-tip">四个动作共用冷却。聊天时随时可以说「给你一碗大白饭」或「摸摸头」。</p>
               <div class="life-mood-log-box">
                 <div class="row-between" style="gap:8px;">
                   <span class="life-mood-log-title">近期心情变动手账</span>
