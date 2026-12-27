@@ -108,6 +108,35 @@ async def exercise(browser, server, hub, output):
     assert "网页互动" in await page.locator("#life-mood-history-list").inner_text()
     await page.reload()
     await page.wait_for_selector('[data-life-act="praise"]:disabled')
+    await page.goto(root + "#persona")
+    await page.wait_for_selector("#persona-preview h2")
+    editor = page.locator("#persona-editor")
+    preview = page.locator("#persona-preview")
+    assert await editor.is_hidden() and "大肥鱼基础人设" in await preview.inner_text()
+    assert await preview.locator("strong").first.inner_text() == "形象介绍"
+    assert "\\" not in await editor.input_value()
+    original = await editor.input_value()
+    await page.click("#btn-persona-edit")
+    await editor.fill("# 草稿\\n\\n**强调**\\n- 示例\\n<img src=x>")
+    await page.click("#btn-persona-edit")
+    assert await editor.is_hidden() and not await preview.locator("img").count()
+    assert await preview.locator("strong").inner_text() == "强调"
+    await page.click("#btn-persona-edit")
+    assert "草稿" in await editor.input_value()
+    await page.click("#btn-persona-discard")
+    assert await editor.is_hidden() and await editor.input_value() == original
+    await page.click("#btn-persona-edit")
+    await editor.fill("# 新的草稿")
+    await page.click("#btn-persona-save")
+    await page.wait_for_selector("#persona-preview h2:text('新的草稿')")
+    assert hub.get_persona() == "# 新的草稿" and len(hub.list_persona_backups()) == 1
+    await page.click("#btn-persona-edit")
+    await page.click("#btn-persona-template")
+    assert await editor.is_hidden() and await editor.input_value() == original
+    assert hub.get_persona() == "# 新的草稿"
+    await page.click("#btn-persona-save")
+    await page.wait_for_selector("#persona-dirty", state="hidden")
+    assert hub.get_persona() == original
     await check_metrics(page, root)
     assert not errors, errors
     await page.close()

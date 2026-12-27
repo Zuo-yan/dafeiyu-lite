@@ -1511,25 +1511,25 @@
       <section id="tab-persona" class="tab-panel">
         <div class="persona-grid">
           <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">
-                  <span>极简人设卡</span>
-                  <span id="persona-dirty" class="badge warn" style="display:none;">未保存</span>
-                </h2>
-                <div class="card-desc">文件：<code>data/persona_v2.md</code> · 建议保持在 1500 字节内释放模型自然表现力</div>
+            <div class="card-header persona-toolbar">
+              <div class="row">
+                <h2 class="card-title">角色设定</h2>
+                <span id="persona-dirty" class="badge warn" hidden>未保存</span>
               </div>
-              <span id="persona-stats" class="badge tabular">0 字符 / 0 B</span>
+              <button id="btn-persona-edit" type="button" class="btn btn-secondary" aria-controls="persona-preview persona-editor" aria-pressed="false" disabled>编辑</button>
             </div>
-
-            <textarea aria-label="大肥鱼人设正文" id="persona-editor" class="textarea" spellcheck="false" placeholder="输入大肥鱼的极简身份与设定..."></textarea>
-
-            <div class="row-between" style="margin-top:14px;">
-              <span class="muted">快捷键：<code>Ctrl / ⌘ + S</code> 立即保存并自动归档旧版本</span>
+            <article id="persona-preview" aria-label="角色设定预览"></article>
+            <textarea aria-label="大肥鱼人设正文" id="persona-editor" class="textarea" hidden
+              spellcheck="false" placeholder="用 Markdown 写下大肥鱼的身份与设定"></textarea>
+            <div class="persona-footer">
+              <div class="persona-stats">
+                <span id="persona-stats" class="muted tabular" title="建议保持在 1500 字节内"></span>
+                <span id="persona-shortcut" class="muted" hidden>Ctrl / ⌘ + S 保存</span>
+              </div>
               <div class="row persona-actions">
                 <button id="btn-persona-template" class="btn btn-ghost" type="button" disabled>载入默认模板</button>
-                <button id="btn-persona-discard" class="btn btn-secondary" type="button" disabled>放弃修改</button>
-                <button id="btn-persona-save" class="btn btn-primary" type="button">保存并热生效</button>
+                <button id="btn-persona-discard" class="btn btn-secondary" type="button" hidden>放弃修改</button>
+                <button id="btn-persona-save" class="btn btn-primary" type="button" hidden>保存并生效</button>
               </div>
             </div>
           </div>

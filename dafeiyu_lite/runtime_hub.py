@@ -1261,6 +1261,7 @@ class RuntimeHub:
 
     def list_persona_backups(self) -> list[dict]:
         self.config.ensure_dirs()
+        zone = self.get_user_now()[0].tzinfo
         files = sorted(
             self.config.persona_backup_dir.glob("persona_*.md"),
             key=lambda p: p.stat().st_mtime,
@@ -1270,7 +1271,7 @@ class RuntimeHub:
             {
                 "name": f.name,
                 "bytes": f.stat().st_size,
-                "mtime": datetime.datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "mtime": datetime.datetime.fromtimestamp(f.stat().st_mtime, tz=zone).strftime("%Y-%m-%d %H:%M:%S"),
             }
             for f in files[:20]
         ]
@@ -1280,15 +1281,27 @@ class RuntimeHub:
         if not clean:
             raise ValueError("人设内容不能为空")
         self.config.ensure_dirs()
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = self.get_user_now()[0].strftime("%Y%m%d_%H%M%S_%f")
         backup_path = self.config.persona_backup_dir / f"persona_{ts}.md"
-        if self.config.persona_path.is_file():
-            backup_path.write_text(self.config.persona_path.read_text(encoding="utf-8"), encoding="utf-8")
-        self.config.persona_path.write_text(clean + "\n", encoding="utf-8")
+        path = self.config.persona_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            previous = self.get_persona()
+        except FileNotFoundError:
+            previous = ""
+        if previous:
+            backup_path.write_text(previous + "\n", encoding="utf-8")
+        tmp = path.with_suffix(".tmp-" + secrets.token_hex(5))
+        try:
+            tmp.write_text(clean + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._prompt_scopes.clear()
         return {
             "bytes": len((clean + "\n").encode("utf-8")),
             "chars": len(clean),
-            "backup": backup_path.name,
+            "backup": backup_path.name if previous else "",
         }
 
     def rollback_persona(self, backup_name: str) -> str:

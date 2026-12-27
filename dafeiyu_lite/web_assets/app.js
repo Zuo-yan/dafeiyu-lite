@@ -42,6 +42,7 @@ const state = {
   selectedBackend: '',
   selectedModel: '',
   personaSavedText: '',
+  personaTemplate: '',
   stickers: [],
   stickerFilter: 'all',
   drawerMode: null, // 'upload' | 'edit'
@@ -307,7 +308,10 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
   }
   if (tabName === 'cognition') loadCognition();
   if (tabName === 'notebook') window.FishNotebook?.load();
-  if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
+  if (tabName === 'persona') {
+    setPersonaMode(false);
+    if ($('persona-editor').value === state.personaSavedText) loadPersona();
+  }
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
   if (tabName !== 'integrations' && state.activeIntDrawerId) closeIntegrationDrawer();
@@ -2001,6 +2005,74 @@ function renderMetrics(list) {
 
 
 /* ==================== 极简人设工坊 ==================== */
+// 人设仅展示文本和常用 Markdown 结构。原始 HTML、图片和外部链接不会加载或执行。
+function renderPersonaMarkdown(source) {
+  const view = $('persona-preview');
+  const doc = document.createDocumentFragment();
+  const make = (tag, parent = doc) => parent.appendChild(document.createElement(tag));
+  function inline(el, text) {
+    const token = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|\\[\\*#_`~])/g;
+    let pos = 0;
+    for (const m of text.matchAll(token)) {
+      el.append(text.slice(pos, m.index));
+      const raw = m[0];
+      if (raw[0] === '\\') el.append(raw.slice(1));
+      else {
+        const tag = raw[0] === '`' ? 'code' : raw[0] === '~' ? 'del' :
+          raw.startsWith('**') || raw.startsWith('__') ? 'strong' : 'em';
+        const n = tag === 'strong' || tag === 'del' ? 2 : 1;
+        make(tag, el).textContent = raw.slice(n, -n);
+      }
+      pos = m.index + raw.length;
+    }
+    el.append(text.slice(pos));
+  }
+  let list, paragraph, code;
+  for (const line of source.replace(/\r\n?/g, '\n').split('\n')) {
+    if (/^\s*```/.test(line)) {
+      code = code ? null : make('code', make('pre'));
+      paragraph = list = null;
+      continue;
+    }
+    if (code) { code.append(line + '\n'); continue; }
+    if (!line.trim()) { paragraph = list = null; continue; }
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    const item = line.match(/^\s*(?:([-+*])|\d+[.)])\s+(.+)$/);
+    if (item) {
+      const type = item[1] ? 'ul' : 'ol';
+      if (list?.localName !== type) list = make(type);
+      inline(make('li', list), item[2]);
+      paragraph = null;
+      continue;
+    }
+    list = null;
+    if (heading) inline(make('h' + Math.min(6, heading[1].length + 1)), heading[2]);
+    else if (/^\s*>\s?/.test(line)) inline(make('blockquote'), line.replace(/^\s*>\s?/,''));
+    else if (/^(?:---+|___+|\*\*\*+)\s*$/.test(line)) make('hr');
+    else {
+      if (!paragraph) paragraph = make('p');
+      else make('br', paragraph);
+      inline(paragraph, line);
+      continue;
+    }
+    paragraph = null;
+  }
+  view.replaceChildren(doc);
+}
+
+function setPersonaMode(edit, focus = false) {
+  const editor = $('persona-editor');
+  editor.hidden = !edit;
+  $('persona-preview').hidden = edit;
+  $('btn-persona-edit').textContent = edit ? '预览' : '编辑';
+  $('btn-persona-edit').setAttribute('aria-pressed', String(edit));
+  $('persona-shortcut').hidden = !edit;
+  if (!edit) renderPersonaMarkdown(editor.value);
+  else if (focus) editor.focus();
+  updatePersonaStats();
+}
+
+
 async function loadPersona() {
   try {
     const d = await api('/api/persona');
@@ -2008,7 +2080,8 @@ async function loadPersona() {
     state.personaSavedText = d.text;
     state.personaTemplate = d.template || '';
     $('persona-editor').value = d.text;
-    updatePersonaStats();
+    $('btn-persona-edit').disabled = false;
+    setPersonaMode(false);
     renderPersonaBackups(d.backups || []);
   } catch (e) {
     showToast(`人设加载失败：${e.message}`, 'err');
@@ -2017,14 +2090,18 @@ async function loadPersona() {
 
 function updatePersonaStats() {
   const txt = $('persona-editor').value;
-  const bytes = new Blob([txt]).size;
+  const bytes = new TextEncoder().encode(txt).length;
   const stats = $('persona-stats');
   stats.textContent = `${Array.from(txt).length} 字符 / ${bytes} B`;
-  stats.className = `badge tabular ${bytes <= 1500 ? 'ok' : 'warn'}`;
+  stats.className = bytes < 1500 ? 'muted tabular' : 'badge warn tabular';
   const dirty = txt !== state.personaSavedText;
-  $('persona-dirty').style.display = dirty ? 'inline-flex' : 'none';
-  $('btn-persona-discard').disabled = !dirty;
-  $('btn-persona-template').disabled = !state.personaTemplate || txt === state.personaTemplate;
+  const reading = $('persona-editor').hidden;
+  $('persona-dirty').hidden = !dirty;
+  $('btn-persona-discard').hidden = !dirty;
+  $('btn-persona-save').hidden = reading && !dirty;
+  $('btn-persona-save').disabled = !dirty || !txt.trim() || state.personaSaving;
+  $('btn-persona-template').hidden = reading && !dirty;
+  $('btn-persona-template').disabled = !state.personaTemplate || txt.trim() === state.personaTemplate || state.personaSaving;
 }
 
 function renderPersonaBackups(backups) {
@@ -2047,6 +2124,7 @@ function renderPersonaBackups(backups) {
 async function savePersona() {
   if (state.personaSaving || $('persona-editor').value === state.personaSavedText) return;
   state.personaSaving = true;
+  updatePersonaStats();
   const text = $('persona-editor').value;
   try {
     const d = await api('/api/persona', {
@@ -2054,17 +2132,20 @@ async function savePersona() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
     });
-    state.personaSavedText = text.trim() + '\n';
-    if ($('persona-editor').value === text) $('persona-editor').value = state.personaSavedText;
-    updatePersonaStats();
+    state.personaSavedText = text.trim();
+    if ($('persona-editor').value === text) {
+      $('persona-editor').value = state.personaSavedText;
+      setPersonaMode(false);
+    }
     renderPersonaBackups(d.backups || []);
-    showToast(`人设已热生效，并自动备份为 ${d.backup}`, 'ok');
+    showToast(d.backup ? '人设已生效，上一版已备份。' : '人设已生效。', 'ok');
     petReact('persona_saved', { targetEl: $('btn-persona-save') });
   } catch (e) {
     showToast(`保存失败：${e.message}`, 'err');
     petReact('error', { targetEl: $('btn-persona-save') });
   } finally {
     state.personaSaving = false;
+    updatePersonaStats();
   }
 }
 
@@ -2084,7 +2165,8 @@ async function rollbackPersona(backupName) {
     });
     state.personaSavedText = d.text;
     $('persona-editor').value = d.text;
-    updatePersonaStats();
+    $('btn-persona-edit').disabled = false;
+    setPersonaMode(false);
     renderPersonaBackups(d.backups || []);
     showToast('已回滚人设并热生效', 'ok');
     petReact('persona_rollback', { targetEl: $('persona-backups') });
@@ -4656,6 +4738,7 @@ function bindEvents() {
 
   // 人设工坊
   let personaReactTimer = null;
+  $('btn-persona-edit').addEventListener('click', () => setPersonaMode($('persona-editor').hidden, true));
   $('persona-editor').addEventListener('input', () => {
     updatePersonaStats();
     clearTimeout(personaReactTimer);
@@ -4672,14 +4755,13 @@ function bindEvents() {
       title: '用默认模板替换草稿？', desc: '未保存的编辑会丢失。保存后新模板才会生效。', okText: '替换草稿',
     })) return;
     editor.value = state.personaTemplate;
-    updatePersonaStats();
-    editor.focus();
+    setPersonaMode(false);
     showToast('默认模板已载入，保存后生效。', 'ok');
   });
   $('btn-persona-save').addEventListener('click', savePersona);
   $('btn-persona-discard').addEventListener('click', () => {
     $('persona-editor').value = state.personaSavedText;
-    updatePersonaStats();
+    setPersonaMode(false);
     petReact('persona_discard', { targetEl: $('btn-persona-discard') });
   });
   $('persona-backups').addEventListener('click', (e) => {

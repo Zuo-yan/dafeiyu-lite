@@ -141,7 +141,11 @@ async def exercise(browser, server, hub, output=None):
 async def main(output=None, *, exercise=exercise):
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"QQ_OWNER_PRIVATE_OPENID": "fixture", "PATH": os.environ["PATH"], "HOME": tmp}, clear=True):
         root = Path(tmp)
+        (root / "persona_v2.example.md").write_bytes(
+            (Path(__file__).resolve().parents[1] / "data/persona_v2.example.md").read_bytes()
+        )
         hub = RuntimeHub(AppConfig(
+            persona_path=root / "persona_v2.md", persona_backup_dir=root / "persona_backups",
             runtime_dir=root, db_path=root / "fixture.db", settings_path=root / "settings.json",
             stickers_manifest_path=root / "empty.json", stickers_dir=root / "stickers",
             extensions_local_dir=root / "extensions", embedding_enabled=False, decision_enabled=False,
