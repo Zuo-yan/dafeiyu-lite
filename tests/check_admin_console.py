@@ -161,4 +161,3 @@ async def exercise(browser, server, hub, output):
 if __name__ == "__main__":
     asyncio.run(main(exercise=exercise))
     print("Admin console checks passed")
-
