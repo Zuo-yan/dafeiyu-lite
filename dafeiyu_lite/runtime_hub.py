@@ -23,6 +23,7 @@ from .api_resilience import ApiCircuitBreaker
 from .api_secrets import ApiSecretStore, VALID_GEMINI_PROVIDERS
 from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyRequest
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
+from .backends.window import WindowBackend
 from .cognition import OwnerCognitionManager
 from .companionship import (
     BRIDGE_KEYS, bound_scopes, calendar_note, calendar_snapshot, confirm_deployed, confirm_meeting, group_pair, initialize_dates,
@@ -3148,7 +3149,7 @@ class RuntimeHub:
                             )
                         )
                         if is_warm:
-                            inj_mem_ids, inj_ep_ids = self.backend.get_session_injected_ids(backend_scope)
+                            inj_mem_ids, _ = self.backend.get_session_injected_ids(backend_scope)
                             delta_state = self.backend.get_session_delta_state(backend_scope)
                             delta_life_note = "" if (delta_state.get("life_hash") == life_hash) else dynamic_life_note
                             reuse_stickers = bool(
@@ -3167,7 +3168,9 @@ class RuntimeHub:
                                 is_owner=is_owner,
                                 current_text=text,
                                 new_memories=[m for m in [*pinned_memories, *recalled] if m.id not in inj_mem_ids],
-                                new_episodes=[ep for ep in recalled_episodes if ep.id not in inj_ep_ids],
+                                new_episodes=recalled_episodes,
+                                known_episodes=(self.backend.episode_coverage(backend_scope)
+                                                if isinstance(self.backend, WindowBackend) else None),
                                 expand_episodes=expand_episodes,
                                 user_tz=self.config.user_timezone,
                                 quoted_ref=quoted_ref,
@@ -3209,11 +3212,14 @@ class RuntimeHub:
                             )
                             sent_prompt_chars = len(send_prompt)
                             used_delta_window = is_warm
+                            sent_bundle = delta_bundle if used_delta_window else full_bundle
                             self.backend.record_session_injection(
                                 backend_scope,
                                 persona_hash=persona_hash,
-                                memory_ids=[m.id for m in pinned_memories] + [m.id for m in recalled],
-                                episode_ids=[ep.id for ep in recalled_episodes],
+                                memory_ids=sent_bundle.memory_ids,
+                                episode_ids=sent_bundle.episode_marks.keys(),
+                                **({"episode_marks": sent_bundle.episode_marks}
+                                   if isinstance(self.backend, WindowBackend) else {}),
                                 has_images=bool(images),
                                 life_hash=life_hash,
                                 stickers_sig=stickers_sig,
@@ -3662,6 +3668,8 @@ class RuntimeHub:
                                     mem_id = self.store.apply_memory_op(scope_key, op, default_subject=default_subj)
                                 if mem_id is not None:
                                     memory_saved = True
+                                    if act == "update":
+                                        self._prompt_scopes.pop(scope_key, None)
                                     tier_tag = str(op.get("tier") or "").strip().lower()
                                     tier_suffix = (
                                         "(待确认Mythos)"

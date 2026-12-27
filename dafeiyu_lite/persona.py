@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 from zoneinfo import ZoneInfo
 
 from .context_budget import head_tail
-from .memory_cues import clean_tags, safe_detail, summarize_episode_cue
+from .memory_cues import clean_tags, safe_detail
 from .storage import EpisodeRecord, MemoryRecord, RefEntry, StickerRecord, TurnRecord
 
 
@@ -24,12 +26,71 @@ def load_reply_schema(path: Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+@dataclass(frozen=True, slots=True)
+class EpisodeMark:
+    """同一原话可因检索词不同命中不同摘录。窗口内只记摘录指纹和已展示的前缀。"""
+
+    version: bytes
+    expanded: bool
+    chars: int
+
+    def covers(self, other: EpisodeMark) -> bool:
+        return (self.version == other.version and self.expanded >= other.expanded
+                and self.chars >= other.chars)
+
+
 @dataclass(slots=True)
 class PromptBundle:
     """单轮组装后的完整提示词上下文。"""
 
     prompt_text: str
     schema: dict
+    episode_marks: dict[int, EpisodeMark] = field(default_factory=dict)
+    memory_ids: tuple[int, ...] = ()
+
+
+def _episode_section(
+    episodes: Iterable[EpisodeRecord], *, expanded: bool, user_tz: str,
+    delta: bool = False, known: dict[int, EpisodeMark] | None = None,
+) -> tuple[str, dict[int, EpisodeMark]]:
+    items = [ep for ep in episodes if (ep.content or "").strip()][:2]
+    if not items:
+        return "", {}
+    try:
+        tz = ZoneInfo(user_tz or "Asia/Shanghai")
+    except (KeyError, ValueError):
+        tz = ZoneInfo("Asia/Shanghai")
+    per, total = (350, 700) if expanded else (85, 190)
+    sep = "\n" if delta or not expanded else "\n\n"
+    blocks, marks = [], {}
+    remaining = total
+    for index, ep in enumerate(items):
+        label = ""
+        if ep.ended_at or ep.started_at:
+            dt = datetime.datetime.fromtimestamp(ep.ended_at or ep.started_at, tz=tz)
+            label = dt.strftime("[%Y-%m-%d %H:%M]") + ("\n" if expanded and not delta else " ")
+        prefix = label if expanded else "- " + label
+        # 为后一段和时间戳预留空间，不能把被裁掉的候选标为已发送。
+        left = len(items) - index
+        cap = min(per, (remaining - len(sep) * (left - 1)) // left - len(prefix))
+        source = ep.content.strip()
+        text = source if expanded else re.sub(r"\s+", " ", source)
+        body = text if len(text) <= cap else text[:cap - 1].rstrip() + "…"
+        version = hashlib.blake2s((label + source).encode(), digest_size=16).digest()
+        mark = EpisodeMark(version, expanded, len(body) - int(len(text) > cap))
+        if known and ep.id in known and known[ep.id].covers(mark):
+            continue
+        blocks.append(prefix + body)
+        marks[ep.id] = mark
+        remaining -= len(blocks[-1]) + len(sep)
+    if not blocks:
+        return "", {}
+    if delta:
+        title = "【过往片段】" if expanded else "【过往线索】"
+    else:
+        title = ("## 相关过往对话片段（仅高相关旧事参考，自然衔接勿逐字复诵）" if expanded
+                 else "## 过往对话线索（紧凑索引，仅相关时顺口衔接）")
+    return title + "\n" + sep.join(blocks), marks
 
 
 def build_turn_prompt(
@@ -179,46 +240,9 @@ def build_turn_prompt(
             + "\n".join(sonnet_lines)
         )
 
-    episode_list = list(recalled_episodes)
-    if episode_list:
-        try:
-            tz_obj = ZoneInfo(user_tz or "Asia/Shanghai")
-        except Exception:
-            tz_obj = ZoneInfo("Asia/Shanghai")
-        ep_blocks: list[str] = []
-        used_ep_chars = 0
-        per_cap = 350 if expand_episodes else 85
-        total_cap = 700 if expand_episodes else 190
-        for ep in episode_list[:2]:
-            ts_label = ""
-            if ep.ended_at or ep.started_at:
-                dt = datetime.datetime.fromtimestamp(ep.ended_at or ep.started_at, tz=tz_obj)
-                ts_label = dt.strftime("%Y-%m-%d %H:%M")
-            if expand_episodes:
-                body = (ep.content or "").strip()
-                if len(body) > per_cap:
-                    body = body[: per_cap - 1].rstrip() + "…"
-                block = f"[{ts_label}]\n{body}" if ts_label else body
-            else:
-                cue = summarize_episode_cue(ep.content or "", max_chars=per_cap)
-                if not cue:
-                    continue
-                block = f"- [{ts_label}] {cue}" if ts_label else f"- {cue}"
-            if ep_blocks and used_ep_chars + len(block) > total_cap:
-                break
-            ep_blocks.append(block)
-            used_ep_chars += len(block)
-        if ep_blocks:
-            if expand_episodes:
-                sections.append(
-                    "## 相关过往对话片段（仅高相关旧事参考，自然衔接勿生硬背诵）\n"
-                    + "\n\n".join(ep_blocks)
-                )
-            else:
-                sections.append(
-                    "## 过往对话线索（紧凑索引，仅相关时顺口衔接）\n"
-                    + "\n".join(ep_blocks)
-                )
+    section, marks = _episode_section(recalled_episodes, expanded=expand_episodes, user_tz=user_tz)
+    if section:
+        sections.append(section)
 
     if recent_turns:
         turn_lines: list[str] = []
@@ -313,7 +337,8 @@ def build_turn_prompt(
         + "请严格按上方协议仅输出合法 JSON 对象。"
     )
 
-    return PromptBundle(prompt_text="\n\n".join(sections), schema=schema)
+    memory_ids = tuple(m.id for m in [*pinned_list, *opus_list, *sonnet_list[:3]])
+    return PromptBundle("\n\n".join(sections), schema, marks, memory_ids)
 
 
 def build_delta_turn_prompt(
@@ -325,6 +350,7 @@ def build_delta_turn_prompt(
     current_text: str,
     new_memories: Iterable[MemoryRecord] = (),
     new_episodes: Iterable[EpisodeRecord] = (),
+    known_episodes: dict[int, EpisodeMark] | None = None,
     expand_episodes: bool = True,
     user_tz: str = "Asia/Shanghai",
     quoted_ref: RefEntry | None = None,
@@ -381,37 +407,10 @@ def build_delta_turn_prompt(
         if sonnet_new:
             lines.append("【新增细节】\n" + "\n".join(f"- [#{m.id} | ★{getattr(m, 'importance', 2)}] {m.content}" for m in sonnet_new[:3]))
 
-    ep_list = list(new_episodes)
-    if ep_list:
-        try:
-            tz_obj = ZoneInfo(user_tz or "Asia/Shanghai")
-        except Exception:
-            tz_obj = ZoneInfo("Asia/Shanghai")
-        ep_parts: list[str] = []
-        used = 0
-        per_cap = 350 if expand_episodes else 85
-        total_cap = 700 if expand_episodes else 190
-        for ep in ep_list[:2]:
-            ts_label = ""
-            if ep.ended_at or ep.started_at:
-                ts_label = datetime.datetime.fromtimestamp(ep.ended_at or ep.started_at, tz=tz_obj).strftime("%Y-%m-%d %H:%M")
-            if expand_episodes:
-                body = (ep.content or "").strip()
-                if len(body) > per_cap:
-                    body = body[: per_cap - 1].rstrip() + "…"
-                blk = f"[{ts_label}] {body}" if ts_label else body
-            else:
-                cue = summarize_episode_cue(ep.content or "", max_chars=per_cap)
-                if not cue:
-                    continue
-                blk = f"- [{ts_label}] {cue}" if ts_label else f"- {cue}"
-            if ep_parts and used + len(blk) > total_cap:
-                break
-            ep_parts.append(blk)
-            used += len(blk)
-        if ep_parts:
-            ep_hdr = "【过往片段】" if expand_episodes else "【过往线索】"
-            lines.append(f"{ep_hdr}\n" + "\n".join(ep_parts))
+    section, marks = _episode_section(new_episodes, expanded=expand_episodes, user_tz=user_tz,
+                                      delta=True, known=known_episodes)
+    if section:
+        lines.append(section)
 
     ref_bits: list[str] = []
     if quoted_ref is not None:
@@ -468,7 +467,8 @@ def build_delta_turn_prompt(
     flag_tail = f"（{'；'.join(flags)}）" if flags else ""
     lines.append(f"【消息（{sender_label}）】{current_text}")
     lines.append(f"沿用首轮人设与 JSON 协议仅输出合法 JSON{flag_tail}。")
-    return PromptBundle(prompt_text="\n".join(lines), schema=schema)
+    memory_ids = tuple(m.id for m in [*opus_new, *sonnet_new[:3]]) if mem_list else ()
+    return PromptBundle("\n".join(lines), schema, marks, memory_ids)
 
 
 def _extract_json_object(raw_text: str) -> dict:

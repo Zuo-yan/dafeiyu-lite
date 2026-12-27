@@ -8,15 +8,15 @@ import json
 import mimetypes
 import re
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable
 
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot
 from ..persona import extract_integration_op, parse_model_output_bubbles
-from .base import LLMBackend, ReplyRequest, ReplyResult
+from .base import ReplyRequest, ReplyResult
+from .window import WindowBackend, SessionMeta as _SessionMeta
 
 
 _POOL_META: dict[str, tuple[str, str]] = {
@@ -275,27 +275,7 @@ class _RpcTimeoutError(TimeoutError):
         super().__init__(f"agy acp {method} 超时（>{timeout_sec:g}s）")
 
 
-@dataclass(slots=True)
-class _SessionMeta:
-    """单作用域活跃 ACP 会话窗口元数据，支撑增量瘦身与 48h/30k/25 轮平滑轮换。"""
-
-    session_id: str
-    model_id: str
-    tokens: int = 0
-    turns_in_window: int = 0
-    created_at: float = field(default_factory=time.time)
-    last_used_at: float = field(default_factory=time.time)
-    last_image_at: float = 0.0
-    persona_hash: str = ""
-    injected_memory_ids: set[int] = field(default_factory=set)
-    injected_episode_ids: set[int] = field(default_factory=set)
-    last_life_hash: str = ""
-    last_stickers_sig: str = ""
-    last_spacetime_date: str = ""
-    last_runtime_sig: str = ""
-
-
-class AgyAcpBackend(LLMBackend):
+class AgyAcpBackend(WindowBackend):
     """常驻未修改官方 `agy acp --stdio` 进程，通过 JSON-RPC 2.0 驱动对话。"""
 
     backend_name = "agy_acp"
@@ -607,54 +587,6 @@ class AgyAcpBackend(LLMBackend):
             "last_used_at": meta.last_used_at,
             "age_sec": round(max(0.0, now_ts - meta.created_at), 1),
             "in_image_grace": bool(meta.last_image_at > 0 and (now_ts - meta.last_image_at) < 180.0),
-        }
-
-    def record_session_injection(
-        self,
-        scope_key: str,
-        *,
-        persona_hash: str,
-        memory_ids: Iterable[int] = (),
-        episode_ids: Iterable[int] = (),
-        has_images: bool = False,
-        life_hash: str = "",
-        stickers_sig: str = "",
-        spacetime_date: str = "",
-        runtime_sig: str = "",
-    ) -> None:
-        meta = self._session_meta.get(scope_key)
-        if meta is None:
-            return
-        if persona_hash:
-            meta.persona_hash = persona_hash
-        meta.injected_memory_ids.update(int(mid) for mid in memory_ids)
-        meta.injected_episode_ids.update(int(eid) for eid in episode_ids)
-        if life_hash:
-            meta.last_life_hash = life_hash
-        if stickers_sig:
-            meta.last_stickers_sig = stickers_sig
-        if spacetime_date:
-            meta.last_spacetime_date = spacetime_date
-        if runtime_sig:
-            meta.last_runtime_sig = runtime_sig
-        if has_images:
-            meta.last_image_at = time.time()
-
-    def get_session_injected_ids(self, scope_key: str) -> tuple[set[int], set[int]]:
-        meta = self._session_meta.get(scope_key)
-        if meta is None:
-            return set(), set()
-        return set(meta.injected_memory_ids), set(meta.injected_episode_ids)
-
-    def get_session_delta_state(self, scope_key: str) -> dict[str, str]:
-        meta = self._session_meta.get(scope_key)
-        if meta is None:
-            return {}
-        return {
-            "life_hash": meta.last_life_hash,
-            "stickers_sig": meta.last_stickers_sig,
-            "spacetime_date": meta.last_spacetime_date,
-            "runtime_sig": meta.last_runtime_sig,
         }
 
     async def _get_or_create_session(

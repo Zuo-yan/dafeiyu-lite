@@ -1,0 +1,94 @@
+"""模型会话内的提示注入记录，与持久化聊天和 QQ 回执分开。"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Iterable
+
+from ..persona import EpisodeMark
+from .base import LLMBackend
+
+
+@dataclass(slots=True)
+class SessionMeta:
+    """每次创建底层会话都重新分配，代次标识只在本地进程内比较。"""
+
+    session_id: str
+    model_id: str
+    generation: object = field(default_factory=object, init=False)
+    episode_marks: dict[int, EpisodeMark] = field(default_factory=dict, init=False)
+    tokens: int = 0
+    turns_in_window: int = 0
+    created_at: float = field(default_factory=time.time)
+    last_used_at: float = field(default_factory=time.time)
+    last_image_at: float = 0.0
+    persona_hash: str = ""
+    injected_memory_ids: set[int] = field(default_factory=set)
+    injected_episode_ids: set[int] = field(default_factory=set)
+    last_life_hash: str = ""
+    last_stickers_sig: str = ""
+    last_spacetime_date: str = ""
+    last_runtime_sig: str = ""
+
+
+class WindowBackend(LLMBackend):
+    _session_meta: dict[str, SessionMeta]
+
+    def session_marker(self, scope_key: str) -> object | None:
+        meta = self._session_meta.get(scope_key)
+        return meta.generation if meta else None
+
+    def episode_coverage(self, scope_key: str) -> dict[int, EpisodeMark]:
+        meta = self._session_meta.get(scope_key)
+        return dict(meta.episode_marks) if meta else {}
+
+    def record_session_injection(
+        self,
+        scope_key: str,
+        *,
+        persona_hash: str,
+        memory_ids: Iterable[int] = (),
+        episode_ids: Iterable[int] = (),
+        episode_marks: dict[int, EpisodeMark] | None = None,
+        has_images: bool = False,
+        life_hash: str = "",
+        stickers_sig: str = "",
+        spacetime_date: str = "",
+        runtime_sig: str = "",
+    ) -> None:
+        meta = self._session_meta.get(scope_key)
+        if meta is None:
+            return
+        if persona_hash:
+            meta.persona_hash = persona_hash
+        meta.injected_memory_ids.update(int(mid) for mid in memory_ids)
+        meta.injected_episode_ids.update(int(eid) for eid in episode_ids)
+        if episode_marks:
+            meta.episode_marks.update(episode_marks)
+        if life_hash:
+            meta.last_life_hash = life_hash
+        if stickers_sig:
+            meta.last_stickers_sig = stickers_sig
+        if spacetime_date:
+            meta.last_spacetime_date = spacetime_date
+        if runtime_sig:
+            meta.last_runtime_sig = runtime_sig
+        if has_images:
+            meta.last_image_at = time.time()
+
+    def get_session_injected_ids(self, scope_key: str) -> tuple[set[int], set[int]]:
+        meta = self._session_meta.get(scope_key)
+        if meta is None:
+            return set(), set()
+        return set(meta.injected_memory_ids), set(meta.injected_episode_ids)
+
+    def get_session_delta_state(self, scope_key: str) -> dict[str, str]:
+        meta = self._session_meta.get(scope_key)
+        if meta is None:
+            return {}
+        return {
+            "life_hash": meta.last_life_hash,
+            "stickers_sig": meta.last_stickers_sig,
+            "spacetime_date": meta.last_spacetime_date,
+            "runtime_sig": meta.last_runtime_sig,
+        }
