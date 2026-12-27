@@ -266,6 +266,7 @@ function switchModelsSubtab(subtab) {
 
 function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
   if (!Object.prototype.hasOwnProperty.call(TAB_TITLES, tabName)) tabName = 'overview';
+  if (tabName !== 'overview' && $('metric-dialog')?.open) $('metric-dialog').close();
   state.activeTab = tabName;
   document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach((el) => {
@@ -1630,7 +1631,7 @@ async function refreshAll({ silent = false } = {}) {
     $('kpi-model').innerHTML = `${brandIconHtml(eng.brand, 'sm')}<span class="kpi-model-text">${esc(eng.kpiText)}</span>`;
     $('kpi-model').title = eng.tooltip;
     $('kpi-backend').textContent = eng.kpiSub;
-    $('kpi-p50').textContent = s.p50_latency_ms > 0 ? `${s.p50_latency_ms ?? '—'} ms` : '—';
+    $('kpi-p50').textContent = s.p50_latency_ms > 0 ? formatLatencySec(s.p50_latency_ms) : '—';
     $('kpi-hour').textContent = s.guardrails.current_hour_requests;
     $('kpi-hour-sub').textContent = `每小时上限 ${s.guardrails.max_requests_per_hour} 次`;
     $('kpi-stickers').textContent = `${s.stickers_enabled} / ${s.stickers_total}`;
@@ -1747,8 +1748,9 @@ function renderDutySummary(s) {
 
 /* ==================== 链路执勤脉搏（基于 recent_metrics，零新增接口） ==================== */
 function formatLatencySec(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return '0s';
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (ms > 0 && ms < 1) return '<0.001 秒';
+  return Number((ms / 1000).toFixed(ms < 1000 ? 3 : 2)) + ' 秒';
 }
 
 function renderRoutingHealth(metrics) {
@@ -1799,7 +1801,7 @@ function renderRoutingHealth(metrics) {
     const isRouted = !!m.ok && m.trace?.routed;
     const cls = !m.ok ? 'err' : isRouted ? 'routed' : 'ok';
     const stateText = !m.ok ? `异常（${m.note || '失败'}）` : isRouted ? `接管（${m.note}）` : '直出成功';
-    const msText = Number(m.latency_ms) > 0 ? `${Math.round(Number(m.latency_ms))}ms` : '-';
+    const msText = formatLatencySec(m.latency_ms);
     const activePlugins = (Array.isArray(m.integrations_trace) ? m.integrations_trace : [])
       .filter((t) => t && (t.kind === 'action' || t.kind === 'enriched'))
       .map((t) => `${t.short_name || t.service}${t.label ? `·${t.label}` : ''}`);
@@ -1867,102 +1869,136 @@ function renderQQHealth(health) {
 }
 
 function metricTraceHtml(t) {
-  if (!t) return '';
-  const tags = [];
-  if (t.messages > 1) tags.push(`${t.messages} 条合并`);
-  if (t.delivery) tags.push(({ pending: '发送中', ok: '已送达', partial: '部分送达',
-    unconfirmed: '未确认送达', fallback: '已发兜底提示' })[t.delivery]);
-  if (t.window) {
-    tags.push(({ casual: '闲聊', standard: '常规', deep: '深度' })[t.route] || '固定');
-    tags.push((t.window === 'delta' ? '增量首稿' : '完整首稿') + ' ' + t.prompt_chars + ' 字符');
-    tags.push(t.fast_path ? '闲聊快速回复' : `记忆 ${t.memories} 条 · 片段召回 ${t.episodes} / 发送 ${t.sent_episodes} · 检索 ${t.recall_ms} ms`);
-    if (t.parallel_fts) tags.push('全文与向量并行');
-    if (t.budget_chars) {
-      const tier = ({ compact: '精简', normal: '日常', detail: '详细', fixed: '固定' })[t.budget_mode];
-      tags.push((tier || '非置顶') + '目标 ' + t.budget_chars + ' 字 / ' + t.budget_items + ' 条');
-    }
-    if (t.early_rotation) tags.push('首段变慢，已提前换窗');
-    if (t.plugin_ms > 0) tags.push(`拓展 ${t.plugin_ms} ms`);
-  }
-  const main = t.usage_totals?.main;
-  if (main?.requests) {
-    tags.push('主模型 ' + main.requests + ' 次 · 共 ' + main.chars + ' 字符');
-    tags.push('输入 / 输出 / 缓存读 ' + [main.input, main.output, main.cached].map(n => n ?? '未知').join(' / '));
-    const first = t.calls?.find(c => c.stage === 'draft' && c.ok);
-    if (first?.generation_index) tags.push('窗口第 ' + first.generation_index + ' 次生成');
-    if (first?.first_text_ms != null) tags.push('首段 ' + first.first_text_ms + ' ms');
-    if (t.calls?.some(c => c.fallback)) tags.push('已回退全量');
-    for (const [key, label] of [['decision', '决策'], ['embedding', '向量']]) {
-      const info = t.usage_totals[key];
-      if (info?.requests) tags.push(label + ' ' + info.requests + ' 次 · ' + info.ms + ' ms');
-    }
-  }
-  if (t.queue_ms >= 1) tags.push('等待推理 ' + t.queue_ms + ' ms');
-  if (t.first_send_ms != null) tags.push('首条发送至回执 ' + t.first_send_ms + ' ms');
-  if (t.qq_total_ms != null) tags.push('QQ 全程 ' + t.qq_total_ms + ' ms');
-  const warn = ['partial', 'unconfirmed'].includes(t.delivery);
-  return tags.length ? `<div class="metric-note qq-trace ${warn ? 'qq-incomplete' : ''}">${esc(tags.join(' · '))}</div>` : '';
+  const tags = [metricDelivery(t)];
+  if (t?.messages > 1) tags.push(t.messages + ' 条合并');
+  if (t?.window) tags.push(t.window === 'delta' ? '增量' : '完整上下文');
+  const warn = ['partial', 'unconfirmed'].includes(t?.delivery);
+  return tags.some(Boolean) ? `<div class="metric-note ${warn ? 'qq-incomplete' : ''}">${esc(tags.filter(Boolean).join(' · '))}</div>` : '';
+}
+
+function metricDelivery(t) {
+  return ({pending: '发送中', ok: '已送达', partial: '部分送达', unconfirmed: '未确认送达',
+    fallback: '已发兜底提示', failed: '发送失败'})[t?.delivery] || '';
+}
+
+function metricChannel(m) {
+  return ({qq_private: 'QQ 私聊', qq_group: 'QQ 群聊', web: '网页试聊', webui: '网页试聊',
+    sandbox: '网页试聊'})[m.channel] || m.channel || '未知渠道';
+}
+
+function metricResult(m) {
+  return !m.ok ? '失败' : m.trace?.routed ? '备选接管' : '成功';
+}
+
+function metricDetails(m) {
+  // 只渲染已上报的诊断字段，不显示原始 trace、会话标识或请求正文。
+  const t = m.trace || {};
+  const calls = Array.isArray(t.calls) ? t.calls.filter(Boolean) : [];
+  const first = calls.find(c => c.stage === 'draft' && c.ok);
+  const unit = (value, suffix) => Number.isFinite(value) ? value + suffix : '';
+  const time = ms => Number.isFinite(ms) ? formatLatencySec(ms) : '';
+  const rows = pairs => pairs.filter(([,v]) => v != null && v !== '').map(([k,v]) =>
+    `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
+  const section = (title, pairs) => {
+    const items = rows(pairs);
+    return items ? `<section><h3>${title}</h3><dl>${items}</dl></section>` : '';
+  };
+  const headline = [m.ts, metricChannel(m), metricResult(m), metricDelivery(t)].filter(Boolean).join(' · ');
+  const route = ({casual:'闲聊', standard:'常规', deep:'深度', fixed:'固定'})[t.route];
+  const tier = ({compact:'精简', normal:'日常', detail:'详细', fixed:'固定'})[t.budget_mode];
+  const model = section('推理与送达', [
+    ['使用模型', m.model], ['后端', m.backend], ['合并消息', unit(t.messages, ' 条')],
+    ['QQ 送达', metricDelivery(t)], ['路由与调度', m.ok ? m.note : ''],
+    ['失败类型', !m.ok ? String(m.note || '未知').split(/[:：\n]/)[0].slice(0, 80) : ''],
+    ['审校与决策', m.review_status], ['记忆操作', m.memory_op], ['表情包', m.sticker],
+  ]);
+  const timings = section('耗时明细', [
+    ['推理总耗时', time(m.latency_ms)], ['QQ 全程', time(t.qq_total_ms)],
+    ['消息合并等待', time(t.inbox_ms)], ['推理排队', time(t.queue_ms)],
+    ['记忆检索', time(t.recall_ms)], ['拓展处理', time(t.plugin_ms)],
+    ['首稿首段', time(first?.first_text_ms)], ['首条发送至回执', time(t.first_send_ms)],
+  ]);
+  const context = section('上下文与记忆', [
+    ['任务类型', route], ['首稿窗口', ({delta:'增量', full:'完整'})[t.window]],
+    ['首稿提示词', unit(t.prompt_chars, ' 字符')], ['窗口内生成', unit(first?.generation_index, ' 次')],
+    ['记忆条数', unit(t.memories, ' 条')], ['片段召回', unit(t.episodes, ' 个')],
+    ['实际发送片段', unit(t.sent_episodes, ' 个')], ['记忆预算', tier],
+    ['目标字数', unit(t.budget_chars, ' 字')], ['目标条数', unit(t.budget_items, ' 条')],
+    ['处理方式', [t.fast_path && '快速回复', t.parallel_fts && '全文与向量并行',
+      t.early_rotation && '提前换窗', calls.some(c=>c.fallback) && '回退全量'].filter(Boolean).join(' · ')],
+  ]);
+  const count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未上报';
+  const totals = [['main','主模型'],['decision','决策模型'],['embedding','向量模型']].map(([key,label]) => {
+    const g = t.usage_totals?.[key];
+    if (!g?.requests) return '';
+    return section(label + '用量', [
+      ['请求次数', unit(g.requests, ' 次')], ['累计耗时', time(g.ms)], ['输入字符', unit(g.chars, ' 字符')],
+      ['输入 Token', count(g.input)], ['输出 Token', key === 'main' ? count(g.output) : ''],
+      ['缓存读取 Token', key === 'main' ? count(g.cached) : ''],
+    ]);
+  }).join('');
+  const stages = {draft:'首稿', followup:'后续生成', rewrite:'自修重写', preflight:'前置决策',
+    postflight:'回复审校', query:'查询向量', document:'文档向量'};
+  const callList = calls.map((c,i) => {
+    const meta = [c.ok ? '成功' : '失败', c.status, c.opened && '新窗口', c.fallback && '回退全量',
+      ({full:'全量', delta:'增量'})[c.mode], unit(c.chars,' 字符'), c.images && unit(c.images,' 张图片'),
+      c.first_text_ms != null && '首段 ' + time(c.first_text_ms),
+      ...[['input','输入'],['output','输出'],['cached','缓存']].filter(([k]) => c[k] != null)
+        .map(([k,name]) => name + ' ' + count(c[k]))].filter(Boolean);
+    return `<li><strong>${i+1}. ${esc(stages[c.stage] || '其他调用')}</strong><span>${esc(formatLatencySec(c.ms))}</span>
+      <small>${esc(meta.join(' · '))}</small></li>`;
+  }).join('');
+  const plugins = Array.isArray(m.integrations_trace) && m.integrations_trace.length ?
+    `<section><h3>拓展使用</h3><div class="metric-plugins-cell">${renderPluginTraceBadges(m.integrations_trace)}</div></section>` : '';
+  return `<p class="metric-summary">${esc(headline)}</p>${timings}
+    <p class="metric-caption">各阶段可能重叠，耗时不直接相加。仅展示本轮已记录的字段。</p>
+    ${model}${context}${plugins}${totals}
+    ${callList ? `<section><h3>逐次调用</h3><ol>${callList}</ol></section>` : ''}`;
+}
+
+function openMetricDetails(record) {
+  const dialog = $('metric-dialog');
+  $('metric-details').innerHTML = metricDetails(record);
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
 }
 
 function renderMetrics(list) {
+  if ($('metric-dialog')?.open) return;
   const tbody = $('metrics-body');
   if (!list.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">暂无推理调用记录</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂无推理调用记录</td></tr>';
     return;
   }
-  tbody.innerHTML = list.map((m) => {
-    const isRouted = m.ok && m.trace?.routed;
-    const memTag = m.memory_op ? `<span class="badge learned">${esc(m.memory_op)}</span>` : '';
-    const revStr = m.review_status || '';
-    const revCls = (revStr.startsWith('自修') || revStr.startsWith('重答'))
-      ? 'claude'
-      : revStr.startsWith('放行(D2')
-        ? 'ok'
-        : revStr.startsWith('放行')
-          ? 'danger'
-          : 'gemini';
-    const revTag = revStr ? `<span class="badge ${revCls}" title="审校与决策：${esc(revStr)}">${esc(revStr)}</span>` : '';
-    let statusHtml = `<div class="row" style="gap:6px;"><span class="badge ok">成功</span>${revTag}${memTag}</div>`;
-    if (isRouted) {
-      statusHtml = `
-        <div class="metric-status-cell">
-          <div class="row" style="gap:6px;"><span class="badge warn" title="${esc(m.note)}">成功 · 已路由</span>${revTag}${memTag}</div>
-          <div class="metric-note" title="${esc(m.note)}">${esc(m.note)}</div>
-        </div>
-      `;
-    } else if (!m.ok) {
-      const errText = m.note || '未知失败';
-      statusHtml = `
-        <div class="metric-status-cell">
-          <span class="badge danger">失败</span>
-          <div class="metric-note metric-note-err" title="${esc(errText)}">${esc(errText)}</div>
-        </div>
-      `;
-    }
-    const ms = Number(m.latency_ms) || 0;
-    const pct = ms > 0 ? Math.max(8, Math.min(100, Math.round((ms / 30000) * 100))) : 8;
-    const barCls = !m.ok ? 'fail' : ms > 15000 ? 'slow' : '';
-    const mBrand = getModelBrand(m.model, m.backend);
-    const pluginsHtml = renderPluginTraceBadges(m.integrations_trace, { showUnused: true });
-    return `
-      <tr>
-        <td class="tabular">${esc(m.ts)}</td>
-        <td><span class="badge">${esc(m.channel)}</span></td>
-        <td class="muted">${esc(m.scope_key)}</td>
-        <td><span class="model-with-icon">${brandIconHtml(mBrand, 'xs')}<span>${esc(m.model)}</span></span></td>
-        <td class="tabular">
-          <div class="latency-cell">
-            <span class="latency-bar" aria-hidden="true"><i class="latency-bar-fill ${barCls}" style="width:${pct}%"></i></span>
-            <span>${ms} ms</span>
-          </div>
-        </td>
-        <td>${m.sticker ? `<span class="badge gemini">${esc(m.sticker)}</span>` : '<span class="muted">-</span>'}</td>
-        <td><div class="metric-plugins-cell">${pluginsHtml}</div></td>
-        <td>${statusHtml}${metricTraceHtml(m.trace)}</td>
-      </tr>
-    `;
+  tbody.innerHTML = list.map((m, i) => {
+    const ms = m.latency_ms;
+    const pct = Number.isFinite(ms) && ms > 0 ? Math.min(100, Math.max(3, ms / 300)) : 0;
+    const cls = !m.ok ? 'danger' : m.trace?.routed ? 'warn' : 'ok';
+    const review = String(m.review_status || '');
+    const reviewLabel = review.match(/^(自修|重答|放行(?:\(D2\))?)/)?.[0] || (review ? '已审校' : '');
+    const plugins = Array.isArray(m.integrations_trace) ? m.integrations_trace.filter(Boolean) : [];
+    const extra = plugins.length > 1 ? `<span class="metric-note">另有 ${plugins.length - 1} 项</span>` : '';
+    const sticker = m.sticker ? `<span class="badge gemini">${esc(m.sticker)}</span>` : '';
+    const badges = renderPluginTraceBadges(plugins.slice(0,1), {showUnused:false});
+    return `<tr>
+      <td class="metric-when"><time class="tabular">${esc(m.ts)}</time><small>${esc(metricChannel(m))}</small></td>
+      <td class="metric-model"><span class="model-with-icon">${brandIconHtml(getModelBrand(m.model,m.backend),'xs')}<span>${esc(m.model || '未记录')}</span></span></td>
+      <td class="metric-duration tabular"><span>${esc(formatLatencySec(ms))}</span>
+        <span class="latency-bar" aria-hidden="true"><i class="latency-bar-fill ${!m.ok ? 'fail' : ms > 15000 ? 'slow' : ''}" style="width:${pct}%"></i></span></td>
+      <td class="metric-extras"><div class="metric-plugins-cell">${sticker}${badges}${extra}${sticker || badges ? '' : '<span class="muted">—</span>'}</div></td>
+      <td class="metric-state"><div class="metric-plugins-cell"><span class="badge ${cls}">${metricResult(m)}</span>
+        ${reviewLabel ? `<span class="metric-note">${esc(reviewLabel)}</span>` : ''}
+        ${m.memory_op ? '<span class="metric-note">记忆变动</span>' : ''}</div>${metricTraceHtml(m.trace)}</td>
+      <td class="metric-open"><button type="button" class="btn btn-ghost btn-sm" data-metric="${i}" aria-haspopup="dialog"
+        aria-label="查看 ${esc(m.ts)} 推理详情">详情</button></td>
+    </tr>`;
   }).join('');
+  // 闭包持有此轮列表；打开后详情为静态快照，不随下一轮轮询错位。
+  for (const btn of tbody.querySelectorAll('[data-metric]')) {
+    btn.addEventListener('click', () => openMetricDetails(list[btn.dataset.metric]));
+  }
 }
+
 
 /* ==================== 极简人设工坊 ==================== */
 async function loadPersona() {
@@ -3790,7 +3826,7 @@ async function rebuildVectorIndex() {
       body: JSON.stringify({ force: false }),
     });
     if (res.status) renderVectorStatus(res.status);
-    showToast(`索引同步完成：新增切片 ${res.episodes_created ?? 0} · 更新记忆 ${res.memories_updated ?? 0} / 情景 ${res.episodes_updated ?? 0} / 表情包 ${res.stickers_updated ?? 0}（${res.elapsed_ms ?? 0}ms）`, 'ok');
+    showToast(`索引同步完成：新增切片 ${res.episodes_created ?? 0} · 更新记忆 ${res.memories_updated ?? 0} / 情景 ${res.episodes_updated ?? 0} / 表情包 ${res.stickers_updated ?? 0}（${formatLatencySec(res.elapsed_ms ?? 0)}）`, 'ok');
   } catch (e) {
     showToast(`补全向量索引失败：${e.message}`, 'err');
   } finally {
@@ -4368,7 +4404,7 @@ async function sendSandbox() {
       } else if (rev.error) {
         revNote = ` · D2放行(${rev.error}${wsTag})`;
       } else if (rev.decision_used) {
-        revNote = ` · D2放行${wsTag}(${rev.decision_latency_ms}ms)`;
+        revNote = ` · D2放行${wsTag}(${formatLatencySec(rev.decision_latency_ms)})`;
       }
     } else if (res.web_search?.ok) {
       revNote = ` · 原生联网(${res.web_search.queries?.length || 1}次)`;
@@ -4382,7 +4418,7 @@ async function sendSandbox() {
     if (vs && vs.used) {
       const epPart = vs.recalled_episodes ? `+旧事${vs.recalled_episodes}段` : '';
       const foPart = vs.failed_over ? '(热备)' : '';
-      vecNote = ` · 向量${vs.latency_ms}ms${epPart}${foPart}`;
+      vecNote = ` · 向量${formatLatencySec(vs.latency_ms)}${epPart}${foPart}`;
     } else if (vs && vs.skipped_by_breaker) {
       vecNote = ' · 向量冷却(FTS5)';
     }
@@ -4411,7 +4447,7 @@ async function sendSandbox() {
       capParts.push('<span class="badge" title="本轮未调用拓展插件与原生联网">纯模型推理</span>');
     }
     const capStripHtml = `<div class="sb-cap-strip">${capParts.join('')}</div>`;
-    const metaHtml = `${capStripHtml}<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)}${esc(dynNote)} · ${res.latency_ms} ms · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(moodNote)}${esc(revNote)}${esc(memNote)}</div>`;
+    const metaHtml = `${capStripHtml}<div class="chat-meta tabular">${esc(res.model)}${esc(routeNote)}${esc(dynNote)} · ${esc(formatLatencySec(res.latency_ms))} · 召回 ${res.recalled_memories} 条记忆${esc(winNote)}${esc(bubbleNote)}${esc(vecNote)}${esc(intNote)}${esc(moodNote)}${esc(revNote)}${esc(memNote)}</div>`;
     if (bubbles.length > 1) {
       thinking.innerHTML = `<div>${esc(bubbles[0])}</div>`;
       bubbles.slice(1).forEach((textItem, idx) => {
@@ -4744,6 +4780,15 @@ function bindEvents() {
     if (btn) revertConsolidationLog(Number(btn.dataset.logRevert));
   });
   $('btn-mem-search').addEventListener('click', loadMemories);
+  $('metric-close').addEventListener('click', () => $('metric-dialog').close());
+  $('metric-dialog').addEventListener('click', e => {
+    if (e.target !== e.currentTarget) return;
+    const box = e.currentTarget.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) {
+      e.currentTarget.close();
+    }
+  });
+  $('metric-dialog').addEventListener('close', () => $('metric-details').replaceChildren());
   $('mem-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadMemories(); });
   $('btn-mem-add').addEventListener('click', addMemory);
   $('mem-new-content').addEventListener('keydown', (e) => { if (e.key === 'Enter') addMemory(); });
@@ -6644,7 +6689,7 @@ async function testIntegrationCard(serviceId) {
     if (outEl) {
       outEl.hidden = false;
       outEl.className = `cred-test-result ${res.ok ? 'ok' : 'err'}`;
-      outEl.textContent = `${res.ok ? '连通成功' : '连通失败'}${res.latency_ms ? `（${res.latency_ms}ms）` : ''}：${res.detail || ''}`;
+      outEl.textContent = `${res.ok ? '连通成功' : '连通失败'}${res.latency_ms ? `（${formatLatencySec(res.latency_ms)}）` : ''}：${res.detail || ''}`;
     }
     if (res.ok) await loadIntegrations();
   } catch (e) {

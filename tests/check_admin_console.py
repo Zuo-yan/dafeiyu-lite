@@ -31,6 +31,44 @@ async def check_palette(page, mode, selectors):
     assert not issues, (mode, issues)
 
 
+async def check_metrics(page, root):
+    await page.goto(root + "#overview")
+    await page.wait_for_selector("#metrics-body")
+    await page.wait_for_load_state("networkidle")
+    await page.evaluate("""() => {
+      const m = {ts:"23:50:24",channel:"qq_private",scope_key:"private:hidden",ok:true,
+        backend:"fixture",model:"gemini-4-carbon-medium",latency_ms:19507,sticker:"一条很长的表情".repeat(3),
+        review_status:"自修" + "很长的审校情况".repeat(8) + "<img src=x>",memory_op:"更新",
+        integrations_trace:[{kind:"ambient",short_name:"天气"},{kind:"ambient",short_name:"测试"}],
+        trace:{delivery:"ok",queue_ms:0.23,recall_ms:840.4,window:"delta",route:"casual",memories:5,
+          usage_totals:{main:{requests:2,ms:12113,input:986,output:null,cached:0}},
+          calls:[{stage:"draft",ok:true,ms:12113,first_text_ms:810,chars:52}]}};
+      renderMetrics([m,{ts:"23:42:13",channel:"web",latency_ms:12,ok:false,note:"TimeoutError: hidden"}]);
+    }""")
+    for width in (1440, 1024, 390, 320):
+        await page.set_viewport_size({"width": width, "height": 900})
+        table = page.locator(".metrics-table")
+        assert await table.evaluate("el=>el.scrollWidth<=el.clientWidth+2"), width
+        assert "19.51 秒" in await table.inner_text()
+        assert "0.012 秒" in await table.inner_text()
+        await page.locator("[data-metric='0']").click()
+        dialog = page.locator("#metric-dialog")
+        assert await dialog.is_visible()
+        await page.evaluate("renderMetrics([])")
+        text = await dialog.inner_text()
+        for expected in ("19.51 秒", "0.84 秒", "<0.001 秒", "未上报", "自修", "缓存读取", "0.81 秒", "已送达"):
+            assert expected in text, (width, expected, text[:200])
+        assert "hidden" not in text and " ms" not in text and not await dialog.locator("img").count()
+        assert await dialog.evaluate("el=>el.scrollWidth<=el.clientWidth+2"), width
+        await page.keyboard.press("Escape")
+        await dialog.wait_for(state="hidden")
+        assert await page.locator("[data-metric='0']").evaluate("el=>el===document.activeElement")
+    await page.locator("[data-metric='1']").click()
+    text = await page.locator("#metric-dialog").inner_text()
+    assert "TimeoutError" in text and "hidden" not in text
+    await page.locator("#metric-close").click()
+
+
 async def exercise(browser, server, hub, output):
     root = str(server.make_url("/"))
     page = await browser.new_page(reduced_motion="reduce", color_scheme="dark", viewport={"width": 1440, "height": 930})
@@ -70,6 +108,7 @@ async def exercise(browser, server, hub, output):
     assert "网页互动" in await page.locator("#life-mood-history-list").inner_text()
     await page.reload()
     await page.wait_for_selector('[data-life-act="praise"]:disabled')
+    await check_metrics(page, root)
     assert not errors, errors
     await page.close()
 

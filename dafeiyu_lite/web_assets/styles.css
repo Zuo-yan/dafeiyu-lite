@@ -1831,13 +1831,6 @@ tbody tr:hover td {
   background: var(--md-sys-color-surface-container);
 }
 
-.latency-cell {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 126px;
-}
-
 .latency-bar {
   width: 58px;
   height: 7px;
@@ -1862,14 +1855,6 @@ tbody tr:hover td {
   background: var(--red);
 }
 
-.metric-status-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  max-width: 360px;
-}
-
 .metric-note {
   font-size: 12px;
   color: var(--text-soft);
@@ -1878,9 +1863,102 @@ tbody tr:hover td {
   line-height: 1.45;
 }
 
-.metric-note-err {
-  color: var(--md-sys-color-on-error-container);
+/* 近期推理。容器宽度随导航栏和折叠状态变化，窄屏转成卡片。 */
+.metrics-card { container-type: inline-size; }
+.metrics-card .card-header { flex-wrap: wrap; gap: 8px; }
+.metrics-table { table-layout: fixed; }
+.metrics-table :is(th,td) { padding: 14px 8px; border-bottom: 1px solid var(--border); }
+.metrics-table th:nth-child(1) { width: 13%; }
+.metrics-table th:nth-child(2) { width: 22%; }
+.metrics-table th:nth-child(3) { width: 14%; }
+.metrics-table th:nth-child(4) { width: 20%; }
+.metrics-table th:last-child { width: 72px; text-align: center; }
+.metrics-table :is(td,.model-with-icon,.model-with-icon span,.badge),
+#metric-dialog .badge {
+  min-width:0;
+  max-width:100%;
+  overflow-wrap:anywhere;
+  white-space:normal;
+  line-height:1.5;
 }
+.metrics-table .model-with-icon { display:flex; align-items:flex-start; }
+.metrics-table .model-with-icon > svg { margin-top:3px; flex-shrink:0; }
+.metrics-table .metric-open { text-align:center; padding-inline:0; }
+.metrics-table .metric-open .btn { min-height:40px; padding-inline:12px; }
+.metric-when time, .metric-duration > span:first-child { font-weight:600; }
+.metric-when small, .metric-state .metric-note { display:block; margin-top:3px; font-size:12px; color:var(--muted); }
+.metric-duration .latency-bar { display:block; margin-top:7px; height:5px; width:min(88px,100%); background:var(--surface-3); }
+.metric-state .qq-incomplete { color:var(--md-ext-color-warning); }
+@container (max-width: 760px) {
+  .metrics-table, .metrics-table tbody { display:block; }
+  .metrics-table thead { position:absolute; clip-path:inset(100%); width:1px; height:1px; overflow:hidden; }
+  .metrics-table tr {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"when time" "model model" "extras extras" "state open";
+    align-items:center;
+    gap:8px;
+    border-top:1px solid var(--border);
+    padding-block:16px;
+  }
+  .metrics-table td { display:block; padding:0; border:0; }
+  .metrics-table .empty-state { grid-column:1/-1; grid-row:1/-1; }
+  .metrics-table .metric-when { grid-area:when; display:flex; align-items:center; flex-wrap:wrap; gap:4px 10px; }
+  .metrics-table .metric-when small { margin-top:0; }
+  .metric-duration { grid-area:time; text-align:right; }
+  .metric-duration .latency-bar { display:none; }
+  .metric-model { grid-area:model; }
+  .metric-extras { grid-area:extras; }
+  .metric-extras:has(.muted:only-child) { display:none; }
+  .metric-state { grid-area:state; }
+  .metric-open { grid-area:open; justify-self:end; }
+}
+html:has(#metric-dialog[open]) { overflow:hidden; }
+#metric-dialog {
+  margin:auto;
+  padding:0;
+  width:min(600px, calc(100vw - 32px));
+  max-width:100vw;
+  max-height:min(86dvh, 860px);
+  border:0;
+  border-radius:28px;
+  background:var(--bg-cream);
+  color:var(--text);
+  box-shadow:var(--md-sys-elevation-level3);
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+  overflow-wrap:anywhere;
+}
+#metric-dialog::backdrop { background:rgba(7,20,36,.56); }
+#metric-dialog header { display:flex; justify-content:space-between; align-items:center; gap:12px;
+  position:sticky; top:0; z-index:1; background:var(--bg-cream); padding:16px 16px 8px 24px; }
+#metric-title { font-size:22px; font-weight:550; margin:0; }
+#metric-close { width:44px; height:44px; color:var(--text); }
+#metric-details { padding:0 24px 24px; font-variant-numeric:tabular-nums; }
+.metric-summary, .metric-caption { margin:0; line-height:1.65; color:var(--muted); font-size:13px; }
+.metric-caption { margin-top:8px; font-size:12px; }
+#metric-details h3 { font-size:14px; color:var(--accent); font-weight:650; margin:22px 0 8px; }
+#metric-details dl, #metric-details ol {
+  display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  background:var(--surface-2); margin:0; padding:16px; gap:14px 18px;
+  line-height:1.5; border-radius:18px;
+}
+#metric-details dl > div { min-width:0; }
+#metric-details dt, #metric-details small { color:var(--muted); font-size:12px; }
+#metric-details dd { font-size:14px; margin:2px 0 0; }
+#metric-details ol { display:block; list-style:none; }
+#metric-details li { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px; font-size:14px; }
+#metric-details li + li { border-top:1px solid var(--border); padding-top:12px; margin-top:12px; }
+#metric-details small { grid-column:1/-1; }
+@media (max-width: 600px) {
+  #metric-dialog { width:100%; margin:auto 0 0; max-height:92dvh; border-radius:24px 24px 0 0; }
+  #metric-details { padding:0 16px calc(24px + env(safe-area-inset-bottom)); }
+  #metric-dialog header { padding:12px 12px 8px 16px; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  #metric-dialog[open] { animation:print-in 180ms var(--ease-out); }
+}
+
 
 /* ==================== 极简人设工坊 ==================== */
 .persona-grid {

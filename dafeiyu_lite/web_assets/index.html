@@ -341,7 +341,7 @@
         </section>
 
         <!-- 第四行：最近推理记录 -->
-        <div class="card">
+        <div class="card metrics-card">
           <div class="card-header">
             <div class="row" style="gap:10px;">
               <h2 class="card-title">最近推理记录</h2>
@@ -350,21 +350,13 @@
             <span class="card-desc">最近 50 次推理和 QQ 送达情况</span>
           </div>
           <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>渠道</th>
-                  <th>作用域</th>
-                  <th>模型</th>
-                  <th>耗时</th>
-                  <th>表情包</th>
-                  <th>拓展插件</th>
-                  <th>状态</th>
-                </tr>
-              </thead>
+            <table class="metrics-table" aria-label="最近推理记录">
+              <thead><tr>
+                <th>时间与渠道</th><th>模型</th><th>推理耗时</th>
+                <th>表情与拓展</th><th>状态与送达</th><th>操作</th>
+              </tr></thead>
               <tbody id="metrics-body">
-                <tr><td colspan="8" class="empty-state">暂无调用记录</td></tr>
+                <tr><td colspan="6" class="empty-state">暂无调用记录</td></tr>
               </tbody>
             </table>
           </div>
@@ -2608,6 +2600,15 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         <span>更多</span></button>
 </nav>
+<dialog id="metric-dialog" aria-labelledby="metric-title">
+  <header>
+    <h2 id="metric-title">推理详情</h2>
+    <button type="button" id="metric-close" class="md3-icon-btn" aria-label="关闭推理详情" autofocus>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </header>
+  <div id="metric-details"></div>
+</dialog>
 <dialog id="quick-nav" aria-label="快速跳转">
   <div class="quick-shell">
     <div class="quick-head">
