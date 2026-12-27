@@ -44,6 +44,8 @@ class Coverage(unittest.TestCase):
         long = render(ep, delta=True, expanded=True, known=short.episode_marks)
         self.assertIn("喜欢看雪", long.prompt_text)
         self.assertFalse(render(ep, delta=True, known=long.episode_marks).episode_marks)
+        full = render(ep, expanded=True)
+        self.assertFalse(render(ep, delta=True, expanded=True, known=full.episode_marks).episode_marks)
         changed = replace(ep, content="另一处命中在讲运动")
         self.assertIn("讲运动", render(changed, delta=True, known=long.episode_marks).prompt_text)
 
@@ -69,3 +71,67 @@ class Usage(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(summarize_calls(trace["calls"])["main"]["input"])
         self.assertIsNone(token_counts({"totalTokens": 900})["input"])
         self.assertIsNone(token_counts({"inputTokens": True})["input"])
+
+
+class ThreadReplay(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from dafeiyu_lite.config import AppConfig
+        from dafeiyu_lite.guardrails import QuotaSnapshot
+        from dafeiyu_lite.runtime_hub import RuntimeHub
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = AppConfig(
+            backend="codex_app_server", runtime_dir=root, db_path=root / "chat.db",
+            settings_path=root / "settings.json", stickers_manifest_path=root / "empty.json",
+            stickers_dir=root / "stickers", decision_enabled=False, embedding_enabled=False,
+            web_search_enabled=False, post_review_mode="off",
+        )
+        self.hub = RuntimeHub(cfg, load_persisted=False)
+        self.hub.schedule_vector_sync = lambda **kw: False
+        self.backend = self.hub.backend
+        self.backend._proc = SimpleNamespace(returncode=None)
+        self.backend.check_quota = AsyncMock(return_value=(True, QuotaSnapshot(90, 90, 0)))
+        self.backend._rpc_simple = AsyncMock(side_effect=[{"threadId": str(i)} for i in range(12)])
+        self.answer = ('{"reply":["在听"],"memory_op":{"action":"none"}}', {"last": {"totalTokens": 42}})
+        self.backend._run_turn = AsyncMock(return_value=self.answer)
+
+    async def asyncTearDown(self):
+        self.backend._proc = None
+        await self.hub.close()
+
+    async def chat(self, **args):
+        return await self.hub.chat_turn(
+            channel="qq_private", scope_key="private:sample", scope_type="private", scope_name="样例",
+            sender_id="sample", sender_label="主人", is_owner=True, text="在吗", **args)
+
+    async def test_opt_in_lazy_render_and_retry(self):
+        from unittest.mock import patch
+        for _ in range(2):
+            self.assertEqual((await self.chat())["window"]["mode"], "full")
+        self.hub.update_guardrails({"codex_incremental_enabled": True})
+        self.assertEqual((await self.chat())["window"]["mode"], "full")
+        with patch("dafeiyu_lite.runtime_hub.build_turn_prompt", wraps=build_turn_prompt) as render_full:
+            self.assertEqual((await self.chat())["window"]["mode"], "delta")
+            render_full.assert_not_called()
+            self.backend._run_turn.side_effect = [RuntimeError("模拟丢失线程"), self.answer]
+            result = await self.chat()
+            render_full.assert_called_once()
+            self.assertEqual(result["window"]["mode"], "full")
+            calls = self.hub.metrics[-1].trace["calls"]
+            self.assertEqual([(c["mode"], c["ok"]) for c in calls], [("delta", False), ("full", True)])
+            self.assertTrue(calls[-1]["fallback"])
+            self.assertEqual(calls[-1]["chars"], result["window"]["prompt_chars"])
+        self.backend._run_turn.side_effect = None
+        self.assertEqual((await self.chat(allow_memory=False))["window"]["mode"], "full")
+
+    async def test_continuation_images_only_on_fallback(self):
+        from pathlib import Path
+        from dafeiyu_lite.backends.base import ReplyRequest
+        source = (Path("synthetic.png"),)
+        req = ReplyRequest(scope_key="sample", stage="followup", images=source, prompt_text="续答", schema={},
+                           full_prompt_factory=lambda: "原问题和结果")
+        self.assertEqual(req.resolve(False), ("续答", (), "delta"))
+        self.assertEqual(req.resolve(True), ("原问题和结果", source, "full"))

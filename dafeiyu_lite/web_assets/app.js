@@ -3681,6 +3681,8 @@ function applyGuardrailFields(g) {
   $('gr-model-cooldown').value = g.model_cooldown_sec ?? 120;
   $('gr-max-stk').value = g.max_sticker_candidates;
   $('gr-stk-gap').value = g.sticker_min_gap_turns ?? 2;
+  if ($('gr-codex-delta')) $('gr-codex-delta').checked = g.codex_incremental_enabled === true;
+  if ($('gr-continuation-delta')) $('gr-continuation-delta').checked = g.continuation_delta_enabled !== false;
   if ($('gr-incremental-window')) $('gr-incremental-window').checked = g.incremental_window_enabled !== false;
   $('gr-auto-reconcile').checked = g.memory_auto_reconcile_enabled !== false;
   if ($('gr-consolidation-enabled')) $('gr-consolidation-enabled').checked = g.consolidation_enabled !== false;
@@ -4221,6 +4223,8 @@ async function saveGuardrails() {
         model_cooldown_sec: Number($('gr-model-cooldown').value),
         max_sticker_candidates: Number($('gr-max-stk').value),
         sticker_min_gap_turns: Number($('gr-stk-gap').value),
+        codex_incremental_enabled: !!$('gr-codex-delta')?.checked,
+        continuation_delta_enabled: !!$('gr-continuation-delta')?.checked,
         incremental_window_enabled: !!$('gr-incremental-window')?.checked,
         consolidation_enabled: !!$('gr-consolidation-enabled')?.checked,
         memory_auto_reconcile_enabled: $('gr-auto-reconcile').checked,

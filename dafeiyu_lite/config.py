@@ -106,6 +106,8 @@ PERSISTED_FIELDS = (
     "sticker_vector_enabled",
     "api_failover_enabled",
     "incremental_window_enabled",
+    "codex_incremental_enabled",
+    "continuation_delta_enabled",
     "window_max_tokens",
     "window_max_turns",
     "window_max_age_hours",
@@ -365,6 +367,8 @@ class AppConfig:
 
     # 长寿命 ACP 窗口增量瘦身、自动压缩与定期记忆整理配置
     incremental_window_enabled: bool = True
+    codex_incremental_enabled: bool = False
+    continuation_delta_enabled: bool = True
     window_max_tokens: int = DEFAULT_WINDOW_MAX_TOKENS
     window_max_turns: int = DEFAULT_WINDOW_MAX_TURNS
     window_max_age_hours: int = DEFAULT_WINDOW_MAX_AGE_HOURS

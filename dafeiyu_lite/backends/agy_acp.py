@@ -724,17 +724,15 @@ class AgyAcpBackend(WindowBackend):
                     sid, opened_new = await self._get_or_create_session(
                         req.scope_key,
                         target_model=chosen_model,
-                        force_new=(req.reset_scope or attempt > 0),
+                        force_new=(req.reset_scope or attempt > 0 or self.window_changed(req)),
                     )
-                    effective_prompt = (req.full_prompt_fallback or req.prompt_text) if opened_new else req.prompt_text
+                    effective_prompt, images, mode = req.resolve(opened_new)
                     prompt_blocks: list[dict] = [{"type": "text", "text": effective_prompt}]
-                    for img_path in req.images:
+                    for img_path in images:
                         prompt_blocks.append(self._encode_image_block(Path(img_path)))
 
                     search_queries: list[str] = []
-                    req.used_fallback = bool(opened_new and req.full_prompt_fallback)
-                    mode = "delta" if req.full_prompt_fallback and not opened_new else "full"
-                    with measure_call(req.stage, mode=mode, chars=len(effective_prompt), images=len(req.images),
+                    with measure_call(req.stage, mode=mode, chars=len(effective_prompt), images=len(images),
                                       opened=opened_new, fallback=req.used_fallback) as call:
                         result, raw_text = await self._rpc_call(
                             "session/prompt",
@@ -753,7 +751,7 @@ class AgyAcpBackend(WindowBackend):
                     if meta is not None:
                         meta.turns_in_window += 1
                         meta.last_used_at = time.time()
-                        if req.images:
+                        if images:
                             meta.last_image_at = meta.last_used_at
                     reply, reply_bubbles, sticker, memory_op = parse_model_output_bubbles(
                         raw_text,

@@ -12,10 +12,11 @@ from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaSnapshot
 from ..inference_metrics import first_text, measure_call, token_counts
 from ..persona import extract_integration_op, parse_model_output_bubbles
-from .base import LLMBackend, ReplyRequest, ReplyResult
+from .base import ReplyRequest, ReplyResult
+from .window import SessionMeta, WindowBackend
 
 
-class CodexAppServerBackend(LLMBackend):
+class CodexAppServerBackend(WindowBackend):
     """常驻未修改官方 `codex app-server --stdio`，复用进程查额度并执行对话回合。"""
 
     backend_name = "codex_app_server"
@@ -28,6 +29,7 @@ class CodexAppServerBackend(LLMBackend):
         self._io_lock = asyncio.Lock()
         self._next_id = 1
         self._threads: dict[str, str] = {}
+        self._session_meta: dict[str, SessionMeta] = {}
         self._thread_turns: dict[str, int] = {}
 
     def _alloc_id(self) -> int:
@@ -46,6 +48,7 @@ class CodexAppServerBackend(LLMBackend):
             raise FileNotFoundError("未找到官方 codex 可执行文件，请检查 PATH 或 CODEX_BIN。")
         self.config.ensure_dirs()
         self._threads.clear()
+        self._session_meta.clear()
         self._thread_turns.clear()
         self._proc = await asyncio.create_subprocess_exec(
             self.config.codex_bin,
@@ -76,6 +79,7 @@ class CodexAppServerBackend(LLMBackend):
         proc = self._proc
         self._proc = None
         self._threads.clear()
+        self._session_meta.clear()
         self._thread_turns.clear()
         if proc is None:
             return
@@ -117,12 +121,36 @@ class CodexAppServerBackend(LLMBackend):
                         raise RuntimeError(f"codex app-server {method} 错误: {msg['error']}")
                     return msg.get("result") or {}
 
+    def _within_budget(self, scope: str) -> bool:
+        meta = self._session_meta.get(scope)
+        return bool(meta and self._threads.get(scope) == meta.session_id
+                    and self._thread_turns.get(scope, 0) < min(16, self.config.window_max_turns)
+                    and time.time() - meta.created_at < self.config.window_max_age_hours * 3600
+                    and meta.tokens < self.config.window_max_tokens)
+
+    def has_warm_session(self, scope_key: str, *, target_model: str, persona_hash: str,
+                         max_age_sec: float, max_tokens: int, max_turns: int) -> bool:
+        meta = self._session_meta.get(scope_key)
+        return bool(self.config.codex_incremental_enabled and self._proc and self._proc.returncode is None
+                    and meta and meta.model_id == target_model and meta.persona_hash == persona_hash
+                    and persona_hash and self._within_budget(scope_key)
+                    and 0 < meta.turns_in_window < max_turns and meta.tokens < max_tokens
+                    and time.time() - meta.created_at < max_age_sec)
+
+    def get_session_snapshot(self, scope_key: str) -> dict:
+        meta = self._session_meta.get(scope_key)
+        if not meta or self._threads.get(scope_key) != meta.session_id:
+            return {"warm": False}
+        return {"warm": bool(self._proc and self._proc.returncode is None and self._within_budget(scope_key)),
+                "model_id": meta.model_id, "turns_in_window": meta.turns_in_window,
+                "tokens": meta.tokens, "age_sec": round(max(0, time.time() - meta.created_at), 1)}
+
     async def _get_or_create_thread(self, scope_key: str, *, force_new: bool = False) -> str:
         # 超过 16 轮主动轮换一次 thread，防止上下文无限膨胀
         if (
             not force_new
             and scope_key in self._threads
-            and self._thread_turns.get(scope_key, 0) < 16
+            and self._within_budget(scope_key)
         ):
             return self._threads[scope_key]
         res = await self._rpc_simple(
@@ -135,11 +163,13 @@ class CodexAppServerBackend(LLMBackend):
             raise RuntimeError(f"codex app-server thread/start 未返回 thread id: {res}")
         self._threads[scope_key] = tid
         self._thread_turns[scope_key] = 0
+        self._session_meta[scope_key] = SessionMeta(tid, f"codex({self.effort})")
         return tid
 
     async def reset_scope(self, scope_key: str) -> None:
         async with self._io_lock:
             self._threads.pop(scope_key, None)
+            self._session_meta.pop(scope_key, None)
             self._thread_turns.pop(scope_key, None)
 
     async def check_quota(self, *, force: bool = False) -> tuple[bool, QuotaSnapshot]:
@@ -224,17 +254,19 @@ class CodexAppServerBackend(LLMBackend):
             for attempt in range(2):
                 try:
                     await self._ensure_started()
-                    previous = self._threads.get(req.scope_key)
+                    previous = self.session_marker(req.scope_key)
                     tid = await self._get_or_create_thread(
                         req.scope_key,
-                        force_new=(req.reset_scope or attempt > 0),
+                        force_new=(req.reset_scope or attempt > 0 or self.window_changed(req)),
                     )
-                    input_items: list[dict] = [{"type": "text", "text": req.prompt_text}]
-                    for img_path in req.images:
+                    opened = previous is not self.session_marker(req.scope_key)
+                    prompt, images, mode = req.resolve(opened)
+                    input_items: list[dict] = [{"type": "text", "text": prompt}]
+                    for img_path in images:
                         input_items.append({"type": "localImage", "path": str(Path(img_path).resolve())})
 
-                    with measure_call(req.stage, mode="full", chars=len(req.prompt_text), images=len(req.images),
-                                      opened=previous != tid) as call:
+                    with measure_call(req.stage, mode=mode, chars=len(prompt), images=len(images),
+                                      opened=opened, fallback=req.used_fallback) as call:
                         raw_text, usage = await self._run_turn(
                             tid,
                             input_items,
@@ -243,6 +275,14 @@ class CodexAppServerBackend(LLMBackend):
                         )
                         call.update(token_counts(usage, codex=True))
                     self._thread_turns[req.scope_key] = self._thread_turns.get(req.scope_key, 0) + 1
+                    meta = self._session_meta[req.scope_key]
+                    meta.turns_in_window = self._thread_turns[req.scope_key]
+                    meta.last_used_at = time.time()
+                    # last 是最近一次请求，用作保守的窗口水位参考，不能叠加 total。
+                    last = usage.get("last") if isinstance(usage, dict) else None
+                    size = last.get("totalTokens") if isinstance(last, dict) else None
+                    if type(size) is int and size >= 0:
+                        meta.tokens = size
                     reply, reply_bubbles, sticker, memory_op = parse_model_output_bubbles(
                         raw_text,
                         valid_stickers=req.valid_stickers,
@@ -268,6 +308,7 @@ class CodexAppServerBackend(LLMBackend):
                         continue
                     if attempt == 0:
                         self._threads.pop(req.scope_key, None)
+                        self._session_meta.pop(req.scope_key, None)
                         continue
                     raise
             raise RuntimeError(f"codex app-server 生成失败: {last_err}")

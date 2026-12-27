@@ -68,7 +68,11 @@ from .embedding_client import GeminiEmbeddingClient, content_sha1
 from .guardrails import QuotaSnapshot, RateLimiter
 from .integrations import IntegrationContext, IntegrationHost, IntegrationManager
 from .memory_lifecycle import ContextCompactor, MemoryConsolidator, MemoryReconciler, pick_compaction_model
-from .persona import _extract_json_object, build_delta_turn_prompt, build_turn_prompt, extract_mood_op, load_persona_text, load_reply_schema
+from .persona import (
+    PromptBundle, _extract_json_object, build_continuation_prompt, build_delta_turn_prompt,
+    build_turn_prompt, extract_mood_op, load_persona_text, load_reply_schema,
+)
+from .backends.base import ReplyResult
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .qq_health import QQHealth
 from .qq_media import image_extension
@@ -1403,6 +1407,11 @@ class RuntimeHub:
                 setattr(self.config, field_name, round(clamp_setting(field_name, float(payload[field_name])), 3))
         if "incremental_window_enabled" in payload:
             self.config.incremental_window_enabled = bool(payload["incremental_window_enabled"])
+        for key in ("codex_incremental_enabled", "continuation_delta_enabled"):
+            if key in payload:
+                if type(payload[key]) is not bool:
+                    raise ValueError("增量开关必须是布尔值")
+                setattr(self.config, key, payload[key])
         if "window_max_tokens" in payload:
             self.config.window_max_tokens = clamp_setting("window_max_tokens", int(payload["window_max_tokens"]))
         if "window_max_turns" in payload:
@@ -2145,6 +2154,8 @@ class RuntimeHub:
             "sticker_vector_enabled": self.config.sticker_vector_enabled,
             "api_failover_enabled": self.config.api_failover_enabled,
             "incremental_window_enabled": self.config.incremental_window_enabled,
+            "codex_incremental_enabled": self.config.codex_incremental_enabled,
+            "continuation_delta_enabled": self.config.continuation_delta_enabled,
             "window_max_tokens": self.config.window_max_tokens,
             "window_max_turns": self.config.window_max_turns,
             "window_max_age_hours": self.config.window_max_age_hours,
@@ -2619,6 +2630,35 @@ class RuntimeHub:
         if greeting and content and reply_mentions_special_day_greeting(content, greeting[1]):
             self.store.set_kv(greeting[0], "1")
 
+    async def _generate_stage(
+        self, *, scope: str, model: str, stage: str, context: dict,
+        images: tuple[Path, ...], aliases: tuple[str, ...], reset: bool,
+        delta: PromptBundle | None, marker: object | None,
+    ) -> tuple[ReplyResult, PromptBundle, bool]:
+        """成功后只登记实际发出的版本。完整提示在冷启动或重试时才拼装一次。"""
+        full = None
+
+        def full_text() -> str:
+            nonlocal full
+            if full is None:
+                full = build_turn_prompt(**context)
+            return full.prompt_text
+
+        request = ReplyRequest(
+            scope_key=scope, stage=stage, reset_scope=reset,
+            prompt_text=delta.prompt_text if delta else full_text(),
+            expected_window=marker if delta else None,
+            full_prompt_factory=full_text if delta else None,
+            schema=context["schema"], images=images, valid_stickers=aliases,
+            allow_memory=context["allow_memory_write"], allow_sticker_hint=context["allow_sticker"],
+            model_override=model if self.config.backend == "agy_acp" else "",
+        )
+        result = await self.backend.generate(request)
+        used_delta = delta is not None and not request.used_fallback
+        sent = delta if used_delta else full
+        assert sent is not None
+        return result, sent, used_delta
+
     async def chat_turn(
         self,
         *,
@@ -2653,6 +2693,7 @@ class RuntimeHub:
             allow_memory = persist_turns = False
         user_recorded = False
         late_failure = None
+        backend_scope = None
         try:
             async with self.limiter.lock, capture_calls(trace):
                 trace["queue_ms"] = round((time.perf_counter() - started) * 1000, 1)
@@ -3042,6 +3083,7 @@ class RuntimeHub:
                     hurt_at = self.life.pending_hurt_at() if await_delivery and hurt_note else None
                     dynamic_life_note = "\n".join(p for p in (dynamic_life_note, cross_note, hurt_note) if p)
                     # 跨会话线索仅当轮可见，不允许模型把对端信息重新存进本地长期库。
+                    write_policy = allow_memory
                     allow_memory = bool(allow_memory and not images and image_status == "none"
                                         and not (cross_note or hurt_note) and safe_detail(text))
                     private_maps_guide = "" if indirect_input else self.cognition.build_private_maps_actions_guide(
@@ -3063,22 +3105,25 @@ class RuntimeHub:
                         persona_text, tuple(getattr(self.config, k) for k in BRIDGE_KEYS),
                         self.life.is_enabled(), self._prompt_location(scope_type), is_owner,
                         self.cognition.get_profile()["tuning"].get("life_influence"),
-                        static_cognition_note,
-                        tuple((m.id, m.content) for m in pinned_memories), cross_note, hurt_note,
+                        static_cognition_note, scope_type, scope_name, allow_native_search, write_policy,
+                        tuple((m.id, m.importance, m.content) for m in pinned_memories), cross_note, hurt_note,
                     )))
                     # 归一化动态生活指纹：忽略分钟时钟与微幅心情数值抖动，仅在时间段/情绪档位/趣事/跨会话线索实质变化时重发
                     if dynamic_life_note:
                         norm_life = re.sub(r"当地\s*\d{1,2}:\d{2}", "当地HH:MM", dynamic_life_note)
                         norm_life = re.sub(
                             r"（心情\s*\d+/精力\s*\d+/饱食\s*\d+）",
-                            lambda m: f"（{','.join(str(int(n) // 15) for n in re.findall(r'\\d+', m.group(0)))}）",
+                            lambda m: f"（{','.join(str(int(n) // 15) for n in re.findall('[0-9]+', m.group(0)))}）",
                             norm_life,
                         )
                         life_hash = content_sha1(norm_life)
                     else:
                         life_hash = "empty"
                     eff_sticker_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")
-                    stickers_sig = f"{eff_sticker_mode}:{','.join(valid_aliases)}"
+                    stickers_sig = content_sha1(repr((eff_sticker_mode, [
+                        (item.alias, item.tags, item.scene) if isinstance(item, StickerRecord) else str(item)
+                        for item in candidates
+                    ])))
                     # 仅成功的生成可以复用。超时或任务取消后，下一次必须重新发送完整上下文。
                     reset_prompt = preview or self._prompt_scopes.pop(backend_scope, None) != persona_hash
                     summary_rec = self.store.get_session_summary(scope_key)
@@ -3094,6 +3139,18 @@ class RuntimeHub:
 
                     # 两阶段 L3 情景展开门控：仅在明确追问旧事/续聊或引用旧消息时展开完整 350 字原文，其余用 85 字极简线索索引
                     expand_episodes = bool(quoted_ref is not None or wants_episode_detail(search_query))
+                    def can_reuse(model: str) -> bool:
+                        return self.config.incremental_window_enabled and self.backend.has_warm_session(
+                            backend_scope, target_model=model, persona_hash=persona_hash,
+                            max_age_sec=float(self.config.window_max_age_hours) * 3600.0,
+                            max_tokens=int(self.config.window_max_tokens),
+                            max_turns=int(self.config.window_max_turns),
+                        )
+
+                    def marker() -> object | None:
+                        return (self.backend.session_marker(backend_scope)
+                                if isinstance(self.backend, WindowBackend) else None)
+
                     sent_prompt_chars = 0
                     for idx, cand_model in enumerate(candidates_models):
                         cur_reason = ""
@@ -3105,7 +3162,7 @@ class RuntimeHub:
                             routed_reason=cur_reason,
                         )
                         runtime_sig = f"{cand_model}|{primary_model}|{cur_reason}"
-                        full_bundle = build_turn_prompt(
+                        full_args = dict(
                             persona_text=persona_text,
                             schema=self.schema,
                             scope_type=scope_type,
@@ -3139,17 +3196,7 @@ class RuntimeHub:
                             owner_name=self.get_owner_display_name(),
                             allow_mood_op=self.life.is_enabled(),
                         )
-                        is_warm = bool(
-                            not reset_prompt and self.config.incremental_window_enabled
-                            and self.backend.has_warm_session(
-                                backend_scope,
-                                target_model=cand_model,
-                                persona_hash=persona_hash,
-                                max_age_sec=float(self.config.window_max_age_hours) * 3600.0,
-                                max_tokens=int(self.config.window_max_tokens),
-                                max_turns=int(self.config.window_max_turns),
-                            )
-                        )
+                        is_warm = not reset_prompt and can_reuse(cand_model)
                         if is_warm:
                             inj_mem_ids, _ = self.backend.get_session_injected_ids(backend_scope)
                             delta_state = self.backend.get_session_delta_state(backend_scope)
@@ -3192,28 +3239,16 @@ class RuntimeHub:
                                 cognition_note=delta_life_note,
                                 allow_mood_op=self.life.is_enabled(),
                             )
-                            send_prompt = delta_bundle.prompt_text
-                            fallback_prompt = full_bundle.prompt_text
                         else:
-                            send_prompt = full_bundle.prompt_text
-                            fallback_prompt = ""
+                            delta_bundle = None
                         try:
-                            draft_request = ReplyRequest(
-                                scope_key=backend_scope,
-                                reset_scope=reset_prompt,
-                                prompt_text=send_prompt,
-                                full_prompt_fallback=fallback_prompt,
-                                schema=full_bundle.schema,
-                                images=images,
-                                valid_stickers=valid_aliases,
-                                allow_memory=allow_memory,
-                                allow_sticker_hint=allow_sticker,
-                                model_override=cand_model if self.config.backend == "agy_acp" else "",
+                            res, sent_bundle, used_delta_window = await self._generate_stage(
+                                stage="draft", context=full_args, model=cand_model, scope=backend_scope,
+                                images=images, aliases=valid_aliases, delta=delta_bundle, marker=marker(),
+                                reset=reset_prompt or (self.config.backend == "agy_acp"
+                                                       and self.config.incremental_window_enabled and not is_warm),
                             )
-                            res = await self.backend.generate(draft_request)
-                            used_delta_window = is_warm and not draft_request.used_fallback
-                            sent_prompt_chars = len(send_prompt if used_delta_window else full_bundle.prompt_text)
-                            sent_bundle = delta_bundle if used_delta_window else full_bundle
+                            sent_prompt_chars = len(sent_bundle.prompt_text)
                             self.backend.record_session_injection(
                                 backend_scope,
                                 persona_hash=persona_hash,
@@ -3227,6 +3262,7 @@ class RuntimeHub:
                                 spacetime_date=spacetime_date_sig,
                                 runtime_sig=runtime_sig,
                             )
+                            draft_marker = marker()
                             if not preview:
                                 self._prompt_scopes[backend_scope] = persona_hash
                                 if len(self._prompt_scopes) > 128:
@@ -3270,6 +3306,41 @@ class RuntimeHub:
                     raise
 
                 late_failure = _record_failure if await_delivery else None
+                tool_result = ""
+
+                async def continue_reply(stage: str, feedback: str = "", need_search: bool = False) -> ReplyResult:
+                    same_window = (
+                        draft_marker is not None and marker() is draft_marker and not preview
+                        and self._prompt_scopes.get(backend_scope) == persona_hash and can_reuse(res.model_name)
+                    )
+                    search = stage == "rewrite" and allow_native_search
+                    context = dict(
+                        full_args, runtime_context_note=self._format_runtime_note(
+                            active_model=res.model_name, primary_model=primary_model, routed_reason=routed_reason,
+                        ),
+                        allow_native_web_search=search, suggest_web_search=search and need_search,
+                        rewrite_feedback=feedback, integration_actions_guide="", integration_result_note=tool_result,
+                    )
+                    delta = None
+                    if same_window and self.config.continuation_delta_enabled:
+                        delta = build_continuation_prompt(
+                            schema=self.schema, stage=stage, result=tool_result, feedback=feedback,
+                            need_search=search and need_search, allow_memory=allow_memory, allow_sticker=allow_sticker,
+                        )
+                    try:
+                        reply, _, _ = await self._generate_stage(
+                            scope=backend_scope, model=res.model_name, stage=stage, context=context,
+                            images=images, aliases=valid_aliases, delta=delta, marker=draft_marker,
+                            reset=not same_window and draft_marker is not None,
+                        )
+                    except Exception:
+                        self._prompt_scopes.pop(backend_scope, None)
+                        raise
+                    if marker() is not draft_marker:
+                        # 新窗只收到续答版的边界和资料，下轮必须重新建立会话。
+                        self._prompt_scopes.pop(backend_scope, None)
+                    return reply
+
                 # 第三方连接受控读写动作执行（含权限校验 + 最多 1 次查询汇总 Followup 闭环）
                 integration_action_info: dict | None = None
                 integration_media_info: dict | None = None
@@ -3326,55 +3397,8 @@ class RuntimeHub:
                         int_trace.append(act_trace)
                         if act_res.ok and act_res.needs_followup:
                             try:
-                                fu_runtime_note = self._format_runtime_note(
-                                    active_model=res.model_name,
-                                    primary_model=primary_model,
-                                    routed_reason=routed_reason,
-                                )
-                                fu_bundle = build_turn_prompt(
-                                    persona_text=persona_text,
-                                    schema=self.schema,
-                                    scope_type=scope_type,
-                                    scope_name=scope_name,
-                                    sender_label=sender_label,
-                                    is_owner=is_owner,
-                                    current_text=text,
-                                    recent_turns=recent_turns,
-                                    recalled_memories=recalled,
-                                    pinned_memories=pinned_memories,
-                                    recalled_episodes=recalled_episodes,
-                                    user_tz=self.config.user_timezone,
-                                    quoted_ref=quoted_ref,
-                                    quoted_raw_text=ref_raw_text,
-                                    image_status=image_status,
-                                    available_stickers=candidates,
-                                    allow_memory_write=allow_memory,
-                                    allow_sticker=allow_sticker,
-                                    sticker_mode=sticker_mode,
-                                    runtime_context_note=fu_runtime_note,
-                                    spacetime_note=spacetime_note,
-                                    topic_gap_sec=self.config.turn_topic_gap_sec,
-                                    allow_native_web_search=False,
-                                    integration_context=int_ctx_text,
-                                    integration_result_note=act_res.summary,
-                                    cognition_note=static_cognition_note,
-                                    dynamic_life_note=dynamic_life_note,
-                                    owner_name=self.get_owner_display_name(),
-                                    allow_mood_op=self.life.is_enabled(),
-                                )
-                                fu_res = await self.backend.generate(
-                                    ReplyRequest(
-                                        scope_key=backend_scope,
-                                        stage="followup", prompt_text=fu_bundle.prompt_text,
-                                        schema=fu_bundle.schema,
-                                        images=images,
-                                        valid_stickers=valid_aliases,
-                                        allow_memory=allow_memory,
-                                        allow_sticker_hint=allow_sticker,
-                                        model_override=res.model_name if self.config.backend == "agy_acp" else "",
-                                    )
-                                )
-                                res = fu_res
+                                tool_result = act_res.summary
+                                res = await continue_reply("followup")
                             except Exception as fu_err:
                                 integration_action_info["followup_error"] = type(fu_err).__name__
                                 # 兜底把查询结果直接展示，绝不让用户白问
@@ -3423,54 +3447,7 @@ class RuntimeHub:
                 # 罕见大错分流：按诊断（可选要求先调用原生 search_web）打回主模型重答，硬限最多 1 次防死循环
                 if review_res.action == "rewrite":
                     try:
-                        rw_runtime_note = self._format_runtime_note(
-                            active_model=res.model_name,
-                            primary_model=primary_model,
-                            routed_reason=routed_reason,
-                        )
-                        rw_bundle = build_turn_prompt(
-                            persona_text=persona_text,
-                            schema=self.schema,
-                            scope_type=scope_type,
-                            scope_name=scope_name,
-                            sender_label=sender_label,
-                            is_owner=is_owner,
-                            current_text=text,
-                            recent_turns=recent_turns,
-                            recalled_memories=recalled,
-                            pinned_memories=pinned_memories,
-                            recalled_episodes=recalled_episodes,
-                            user_tz=self.config.user_timezone,
-                            quoted_ref=quoted_ref,
-                            quoted_raw_text=ref_raw_text,
-                            image_status=image_status,
-                            available_stickers=candidates,
-                            allow_memory_write=allow_memory,
-                            allow_sticker=allow_sticker,
-                            sticker_mode=sticker_mode,
-                            runtime_context_note=rw_runtime_note,
-                            spacetime_note=spacetime_note,
-                            topic_gap_sec=self.config.turn_topic_gap_sec,
-                            allow_native_web_search=allow_native_search,
-                            suggest_web_search=bool(allow_native_search and review_res.need_search),
-                            rewrite_feedback=review_res.rewrite_feedback,
-                            cognition_note=static_cognition_note,
-                            dynamic_life_note=dynamic_life_note,
-                            owner_name=self.get_owner_display_name(),
-                            allow_mood_op=self.life.is_enabled(),
-                        )
-                        rw_res = await self.backend.generate(
-                            ReplyRequest(
-                                scope_key=backend_scope,
-                                stage="rewrite", prompt_text=rw_bundle.prompt_text,
-                                schema=rw_bundle.schema,
-                                images=images,
-                                valid_stickers=valid_aliases,
-                                allow_memory=allow_memory,
-                                allow_sticker_hint=allow_sticker,
-                                model_override=res.model_name if self.config.backend == "agy_acp" else "",
-                            )
-                        )
+                        rw_res = await continue_reply("rewrite", review_res.rewrite_feedback, review_res.need_search)
                         res = rw_res
                         review_res.final_reply = rw_res.reply
                         review_res.revised = True
@@ -3731,7 +3708,6 @@ class RuntimeHub:
                     route=dyn_plan.task_level if dyn_plan.used else "fixed",
                     routed=bool(routed_reason),
                     window="delta" if used_delta_window else "full",
-                    saved_chars=max(0, len(full_bundle.prompt_text) - sent_prompt_chars),
                     memories=len(pinned_memories) + len(recalled),
                     episodes=len(recalled_episodes),
                     fast_path=memory_fast_path,
@@ -3823,10 +3799,15 @@ class RuntimeHub:
                         else None
                     ),
                 }
+        except asyncio.CancelledError:
+            if backend_scope is not None:
+                self._prompt_scopes.pop(backend_scope, None)
+            raise
         except Exception as err:
+            if backend_scope is not None:
+                self._prompt_scopes.pop(backend_scope, None)
             # 插件、质检或记忆整理也可能在首轮推理之后失败。保留入站索引以阻止重投重复执行。
             if late_failure is not None:
-                self._prompt_scopes.pop(scope_key, None)
                 late_failure(err)
             raise
         finally:

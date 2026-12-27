@@ -249,6 +249,9 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c["stage"] for c in calls],
                          ["query", "preflight", "draft", "postflight", "rewrite", "document"])
         self.assertIn("first_text_ms", calls[2])
+        self.assertEqual(calls[4]["mode"], "delta")
+        self.assertIn("内部纠偏", self.wire.prompts[1])
+        self.assertNotIn("半勺肉桂粉", self.wire.prompts[1])
         self.assertEqual(ret["usage_totals"]["main"]["chars"], sum(map(len, self.wire.prompts)))
         self.assertIsNone(ret["usage_totals"]["main"]["cached"])
         self.assertNotIn("燕麦奶", str(calls))
@@ -267,6 +270,41 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.hub.sync_vectors_once())["memories_updated"], 0)
         self.assertEqual(self.store.recent_turns(OWNER)[-1].content, ret["reply"])
         self.hub.backend.check_quota.assert_awaited_once_with(defer_refresh=True)
+
+    async def test_followup_delta_then_lost_window_restores_tool_result_without_replaying(self):
+        from dafeiyu_lite.integrations.base import ActionResult
+        action = {"service": "fixture", "action": "read"}
+        self.hub.integrations.execute_op = AsyncMock(return_value=ActionResult(
+            ok=True, summary="合成观测值为二十度", needs_followup=True))
+        self.wire.frames = [
+            {"reply": ["我看看"], "integration_op": action},
+            {"reply": ["快四十度了"], "integration_op": action},
+            {"reply": ["二十度"]},
+        ]
+        self.revise = True
+        generate = self.hub.backend.generate
+
+        async def lose_on_rewrite(req):
+            if req.stage == "rewrite":
+                self.assertIsNotNone(req.expected_window)
+                await self.hub.backend.reset_scope(OWNER)
+            return await generate(req)
+
+        self.hub.backend.generate = lose_on_rewrite
+        question = "能读一下模拟观测站的温度吗"
+        result = await self.turn(question)
+        self.assertEqual(result["reply"], "二十度")
+        self.hub.integrations.execute_op.assert_awaited_once()
+        self.assertEqual(len(self.wire.prompts), 3)
+        _, followup, rewrite = self.wire.prompts
+        self.assertNotIn(question, followup)
+        self.assertIn(question, rewrite)
+        for prompt in (followup, rewrite):
+            self.assertIn("合成观测值", prompt)
+        main = [c for c in self.hub.metrics[-1].trace["calls"] if c["stage"] in ("draft","followup","rewrite")]
+        self.assertEqual([c["mode"] for c in main], ["full", "delta", "full"])
+        self.assertTrue(main[-1]["fallback"])
+        self.assertNotIn(OWNER, self.hub._prompt_scopes)
 
     async def test_private_and_group_boundary_through_embedding_review_and_warm_sessions(self):
         self.store.add_memory(OWNER, "私下那副耳机配枫叶小挂件", trigger_tags="耳机")

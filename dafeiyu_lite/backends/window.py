@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Iterable
 
 from ..persona import EpisodeMark
-from .base import LLMBackend
+from .base import LLMBackend, ReplyRequest
 
 
 @dataclass(slots=True)
@@ -37,6 +37,9 @@ class WindowBackend(LLMBackend):
     def session_marker(self, scope_key: str) -> object | None:
         meta = self._session_meta.get(scope_key)
         return meta.generation if meta else None
+
+    def window_changed(self, req: ReplyRequest) -> bool:
+        return req.expected_window is not None and self.session_marker(req.scope_key) is not req.expected_window
 
     def episode_coverage(self, scope_key: str) -> dict[int, EpisodeMark]:
         meta = self._session_meta.get(scope_key)
