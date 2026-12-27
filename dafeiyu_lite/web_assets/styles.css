@@ -9088,3 +9088,43 @@ html[data-theme="dark"] #quick-nav {
 .qq-guide p { margin: 6px 0; }
 .qq-trace { margin-top: 6px; min-width: 168px; max-width: 300px; }
 .qq-incomplete { color: var(--md-sys-color-error); }
+
+/* 主人私聊手账沿用控制台的表单、主题和焦点样式。 */
+#tab-notebook [hidden] { display:none !important; }
+#tab-notebook :where(.book-grid,.book-fields,.book-item,.book-row) > * { min-width:0; }
+.book-toolbar, .book-row, .book-chips, .book-item {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px; justify-content:space-between;
+}
+.book-chips { justify-content:flex-start; gap:6px; }
+.book-chips:empty { display:none; }
+.book-grid {
+  display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); align-items:start; gap:18px;
+}
+.book-grid > .card { display:flex; flex-direction:column; gap:16px; margin:0; }
+.book-grid :is(p,h2,h3) { margin:0; overflow-wrap:anywhere; }
+.book-grid .card-desc { line-height:1.7; }
+#book-day { flex:1; min-width:140px; max-width:230px; }
+.book-paper {
+  background:linear-gradient(135deg, var(--accent-soft),var(--surface-soft) 74%);
+  border-radius:20px; padding:22px; min-height:190px; line-height:1.75;
+}
+.book-paper svg { float:right; color:var(--accent); }
+.book-paper h3 { font-size:19px; line-height:1.4; padding:10px 0; }
+#book-lines { clear:both; }
+.book-line { border-top:var(--rule); padding:12px 0; }
+.book-line time { color:var(--accent); font-weight:600; font-size:13px; }
+.book-line p { font-size:15px; }
+.book-form { padding:14px; background:var(--surface-soft); border-radius:16px; display:grid; gap:10px; }
+.book-fields { display:grid; grid-template-columns: minmax(100px,0.4fr) minmax(0,1fr); gap:10px; }
+.book-list { max-height:465px; overflow:auto; scrollbar-width:thin; }
+.book-item { border-top:var(--rule); padding:12px 0; }
+.book-copy { flex:1 1 140px; overflow-wrap:anywhere; }
+.book-copy > strong { display:block; margin:4px 0; }
+.book-copy p { color:var(--muted); line-height:1.55; }
+.book-item .row { gap:4px; margin-left:auto; }
+@media (max-width:1140px) { .book-grid { grid-template-columns:minmax(0,1fr); } }
+@media (max-width:500px) {
+  .book-paper { padding:14px; }
+  .book-grid > .card { gap:12px; }
+  .book-fields { grid-template-columns:minmax(0,1fr); }
+}

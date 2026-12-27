@@ -1363,6 +1363,59 @@
       </section>
 
       <!-- ==================== 3. 极简人设工坊 ==================== -->
+      <section id="tab-notebook" class="tab-panel">
+        <div class="book-toolbar">
+          <span id="book-status" class="muted" role="status">正在打开手账…</span>
+          <button id="book-refresh" class="btn btn-secondary btn-sm" type="button">刷新手账</button>
+        </div>
+        <div id="book-content" class="book-grid" hidden>
+          <section class="card book-diary">
+            <div class="book-row">
+              <h2 class="card-title">每日回忆</h2>
+              <label class="mem-pin-check"><input type="checkbox" id="book-diary-enabled" />自动收录</label>
+            </div>
+            <p class="card-desc">只选主人亲口说过的短句，按主人时区整理。图片、引用、转写和禁记内容不收录。</p>
+            <div class="book-row">
+              <input type="date" id="book-day" class="input tabular" aria-label="日记日期" />
+              <button id="book-latest" class="btn btn-secondary btn-sm" type="button">最新一页</button>
+            </div>
+            <div id="book-days" class="book-chips" aria-label="最近有记录的日期"></div>
+            <article class="book-paper">
+              <svg viewBox="0 0 90 50" width="82" height="46" aria-hidden="true">
+                <path fill="currentColor" opacity=".18" d="M13 28C28 5 52 7 67 22L85 12L81 29L86 42L67 34Q36 54 13 28Z"/>
+                <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 24Q2 18 5 15M21 29Q42 7 63 25L77 18Q71 28 77 36L63 31Q39 49 21 29Z M32 27h1 M40 33q6 4 10-4"/>
+                <circle fill="none" stroke="currentColor" cx="15" cy="10" r="4"/>
+              </svg>
+              <h3 id="book-title"></h3>
+              <div id="book-lines"></div>
+            </article>
+            <p class="card-desc">试着在 QQ 私聊说「看看昨天的日记」。移除片段只会从手账中拿掉它，原聊天不变。</p>
+          </section>
+          <section class="card book-dictionary">
+            <div class="book-row">
+              <h2 class="card-title">我们的小词典 <span id="book-count" class="badge tabular"></span></h2>
+              <label class="mem-pin-check"><input type="checkbox" id="book-words-enabled" />聊天时使用</label>
+            </div>
+            <p class="card-desc">在私聊里直接教我「以后我说充电就是出去散步」，也可以在这里写下专属称呼和口头禅。</p>
+            <form id="book-form" class="book-form">
+              <div class="book-fields">
+                <select id="book-kind" class="select" aria-label="词条类型">
+                  <option value="term">黑话</option><option value="nickname">称呼</option><option value="phrase">口头禅</option>
+                </select>
+                <input id="book-term" class="input" aria-label="说法" maxlength="30" required placeholder="例如 充电" />
+              </div>
+              <input id="book-meaning" class="input" maxlength="80" required aria-label="含义" placeholder="例如 出去散步" />
+              <div class="book-row">
+                <span id="book-form-hint" class="muted">同名黑话会更新含义。</span>
+                <button class="btn btn-primary btn-sm" type="submit" id="book-submit">保存词条</button>
+              </div>
+            </form>
+            <div id="book-suggestions" class="book-chips"></div>
+            <div id="book-words" class="book-list"></div>
+          </section>
+        </div>
+      </section>
+
       <section id="tab-persona" class="tab-panel">
         <div class="persona-grid">
           <div class="card">
@@ -2387,6 +2440,12 @@
         <span title="认知与印象">认知</span>
         <span id="nav-cognition-badge" class="nav-count">手账</span>
       </button>
+      <button class="nav-item" data-tab="notebook" type="button" aria-label="私聊手账">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="5" y="3" width="15" height="18" rx="3"/><path d="M3 7h4M3 12h4M3 17h4M11 8h5m-5 4h3"/>
+        </svg>
+        <span title="私聊手账">手账</span>
+      </button>
       <button class="nav-item" data-tab="persona" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>
@@ -2455,6 +2514,7 @@
   </div>
 </dialog>
 <script src="/assets/pet.js?v=__ASSET_VERSION__"></script>
+<script src="/assets/notebook.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/app.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/navigation.js?v=__ASSET_VERSION__"></script>
 </body>

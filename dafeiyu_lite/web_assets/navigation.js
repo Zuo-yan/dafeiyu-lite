@@ -5,6 +5,7 @@
   const results = $('quick-results');
   const keywords = {
     overview: '配额 状态 网关 时区 运行', models: '模型 接口 API 凭据 路由',
+    notebook: '日记 黑话 词典 口头禅 称呼',
     cognition: '地图 地址 位置', persona: '性格 设定', stickers: '表情 图片',
     memories: '记忆 消息 历史', integrations: '插件 拓展 Spotify Steam B站 天气 百科',
     guardrails: '安全 限流', sandbox: '对话 测试 聊天', changelog: '版本 更新',

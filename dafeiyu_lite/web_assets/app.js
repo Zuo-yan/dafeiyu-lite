@@ -9,6 +9,7 @@ const TAB_TITLES = {
   overview: '运行总览',
   models: '模型与接口',
   cognition: '认知与印象',
+  notebook: '私聊手账',
   persona: '极简人设工坊',
   stickers: '表情包库',
   memories: '记忆与上下文',
@@ -22,6 +23,7 @@ const COVER_COPY = {
   overview: ['Overview', '运行总览', '查看引擎、订阅余量与两地时间。'],
   models: ['Engine', '模型与接口', '切换推理引擎，管理路由、审核与接口凭据。'],
   cognition: ['Profile', '认知与印象', '看看她眼中的你，调整陪伴方式。'],
+  notebook: ['Notebook', '私聊手账', '翻翻每天的小事，记下只属于你们的说法。'],
   persona: ['Persona', '人设工坊', '写下大肥鱼的性格、语气和故事。'],
   stickers: ['Stickers', '表情收藏', '整理表情、情绪标签和适用场景。'],
   memories: ['Memory', '记忆与上下文', '回顾对话，整理值得记住的事。'],
@@ -303,6 +305,7 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     loadModelsConfig();
   }
   if (tabName === 'cognition') loadCognition();
+  if (tabName === 'notebook') window.FishNotebook?.load();
   if (tabName === 'persona' && $('persona-editor').value === state.personaSavedText) loadPersona();
   if (tabName === 'stickers') loadStickers();
   if (tabName === 'memories') loadScopeData();
@@ -4460,6 +4463,7 @@ function setTimezoneField(id, value) {
 }
 
 function bindEvents() {
+  window.FishNotebook?.init();
   for (const id of ['gr-bot-tz', 'gr-user-tz']) {
     const input = $(id);
     const preset = $(id + '-preset');
