@@ -232,6 +232,7 @@ class GeminiDecisionClient:
                         stage = "postflight" if "severity" in questions else "preflight"
                         try:
                             with measure_call(stage) as call:
+                                call["candidates"] = sum(key.startswith("mem_") for key in questions)
                                 async with session.post(url, json=payload, headers=headers) as resp:
                                     call["status"] = resp.status
                                     if resp.status == 404 and idx + 1 < len(endpoints):
@@ -343,7 +344,7 @@ class GeminiDecisionClient:
         if not self.is_available():
             return PreflightDecision(used=False)
 
-        cands = list(candidate_memories)[:40]
+        cands = list(candidate_memories)[:self.config.decision_candidate_limit] if self.config.decision_memory_rerank else []
         questions: dict[str, dict] = {}
         if self.config.web_search_enabled:
             questions["need_web_search"] = {
@@ -378,11 +379,10 @@ class GeminiDecisionClient:
             }
         if self.config.decision_memory_rerank and cands:
             for m in cands:
-                snippet = (m.content or "").strip().replace("\n", " ")[:80]
                 questions[f"mem_{m.id}"] = {
                     "type": "noul",
                     "instructions": (
-                        f"记忆 [#{m.id}]（{snippet}）是否与理解或准确回应当前用户消息相关"
+                        f"候选记忆 [#{m.id}] 是否与理解或准确回应当前用户消息相关"
                         "（包括需避开的禁忌、个人习惯、设备或背景，即使对方有语音同音错别字）？"
                     ),
                 }

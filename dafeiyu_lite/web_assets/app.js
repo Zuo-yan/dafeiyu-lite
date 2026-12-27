@@ -3716,6 +3716,7 @@ function applyReviewFields(g) {
   $('gr-decision-model').value = g.decision_model || '';
   if ($('gr-review-mode')) $('gr-review-mode').value = g.post_review_mode || 'smart';
   if ($('gr-decision-enabled')) $('gr-decision-enabled').checked = g.decision_enabled !== false;
+  if ($('gr-decision-limit')) $('gr-decision-limit').value = g.decision_candidate_limit ?? 40;
   if ($('gr-decision-rerank')) $('gr-decision-rerank').checked = g.decision_memory_rerank !== false;
   if ($('gr-web-search-enabled')) $('gr-web-search-enabled').checked = g.web_search_enabled !== false;
   if ($('gr-embedding-enabled')) $('gr-embedding-enabled').checked = g.embedding_enabled !== false;
@@ -4180,6 +4181,7 @@ async function saveReviewConfig() {
         post_review_mode: $('gr-review-mode')?.value || 'smart',
         decision_model: $('gr-decision-model').value.trim(),
         decision_enabled: !!$('gr-decision-enabled')?.checked,
+        decision_candidate_limit: Number($('gr-decision-limit')?.value || 40),
         decision_memory_rerank: !!$('gr-decision-rerank')?.checked,
         web_search_enabled: !!$('gr-web-search-enabled')?.checked,
         embedding_enabled: !!$('gr-embedding-enabled')?.checked,

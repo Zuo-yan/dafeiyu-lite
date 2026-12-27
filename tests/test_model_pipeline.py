@@ -396,6 +396,23 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(duplicate["memory_saved"])
         self.assertEqual(len(self.store.list_memories(OWNER)), 3)
 
+    async def test_decision_references_each_candidate_once_and_caps_only_remote_ranking(self):
+        for n in range(12):
+            self.store.add_memory(OWNER, f"模拟咖啡店{n:02d}号")
+        self.store.add_memory(OWNER, "过期的咖啡店资料", expires_at=1)
+        self.assertEqual(self.hub.get_guardrails()["decision_candidate_limit"], 40)
+        self.hub.update_guardrails({"decision_candidate_limit": 8})
+        await self.turn("说说之前的咖啡店")
+        ranking = self.checks[0]
+        ids = [key[4:] for key in ranking["questions"] if key.startswith("mem_")]
+        self.assertEqual(len(ids), 8)
+        for mid in ids:
+            self.assertIn(f"[#{mid}]", ranking["questions"]["mem_" + mid]["instructions"])
+            self.assertEqual(ranking["input"].count(f"[#{mid}]"), 1)
+        self.assertNotIn("模拟咖啡店", str(ranking["questions"]))
+        self.assertNotIn("过期的咖啡店资料", str(self.checks))
+        self.assertNotIn("过期的咖啡店资料", self.wire.prompts[0])
+
     async def test_partial_decision_retains_unscored_memory_and_legacy_payload(self):
         mid = self.store.add_memory(OWNER, "咖啡总点生椰拿铁")
         self.scores = {f"mem_{mid}": None}

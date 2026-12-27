@@ -89,6 +89,7 @@ PERSISTED_FIELDS = (
     "decision_enabled",
     "decision_model",
     "decision_memory_rerank",
+    "decision_candidate_limit",
     "decision_rewrite_threshold",
     "web_search_enabled",
     "web_search_threshold",
@@ -143,6 +144,7 @@ _SETTING_BOUNDS = {
     "embedding_dim": (128, 3072),
     "window_max_tokens": (5000, 60000),
     "window_max_turns": (4, 100),
+    "decision_candidate_limit": (8, 40),
     "window_max_age_hours": (1, 168),
     "compact_idle_minutes": (5, 360),
     "compact_min_new_turns": (2, 40),
@@ -338,6 +340,7 @@ class AppConfig:
     decision_enabled: bool = True
     decision_model: str = field(default_factory=lambda: os.environ.get("DAFEIYU_DECISION_MODEL", "gemini-decision-2"))
     decision_memory_rerank: bool = True
+    decision_candidate_limit: int = 40
     decision_rewrite_threshold: float = DEFAULT_DECISION_REWRITE_THRESHOLD
     web_search_enabled: bool = True
     web_search_threshold: float = DEFAULT_WEB_SEARCH_THRESHOLD

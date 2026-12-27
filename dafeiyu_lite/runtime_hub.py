@@ -1383,6 +1383,10 @@ class RuntimeHub:
             self.decision_breaker.record_success()
         if "decision_memory_rerank" in payload:
             self.config.decision_memory_rerank = bool(payload["decision_memory_rerank"])
+        if "decision_candidate_limit" in payload:
+            self.config.decision_candidate_limit = clamp_setting(
+                "decision_candidate_limit", int(payload["decision_candidate_limit"])
+            )
         for field_name in ("decision_rewrite_threshold", "web_search_threshold"):
             if field_name in payload:
                 setattr(self.config, field_name, round(clamp_setting(field_name, float(payload[field_name])), 3))
@@ -2139,6 +2143,7 @@ class RuntimeHub:
             "decision_enabled": self.config.decision_enabled,
             "decision_model": self.config.decision_model,
             "decision_memory_rerank": self.config.decision_memory_rerank,
+            "decision_candidate_limit": self.config.decision_candidate_limit,
             "decision_rewrite_threshold": self.config.decision_rewrite_threshold,
             "web_search_enabled": self.config.web_search_enabled,
             "web_search_threshold": self.config.web_search_threshold,
@@ -2811,7 +2816,7 @@ class RuntimeHub:
                     emb_model = self.embedding_client.model
                     emb_dim = self.embedding_client.dim
                     if memory_fast_path:
-                        hybrid_cands, fts_recalled, recalled_episodes = [], [], []
+                        hybrid_cands, recalled_episodes = [], []
                     else:
                         hybrid_cands, _vec_scores = await asyncio.to_thread(
                             self.store.hybrid_search_memories,
@@ -2819,13 +2824,16 @@ class RuntimeHub:
                             limit=24, exclude_ids=pinned_ids, sender_label=sender_label, is_owner=is_owner,
                             include_fallback=False,
                         )
-                        fts_recalled = hybrid_cands[: self.config.top_k_memories]
                         recalled_episodes = await asyncio.to_thread(
                             self._recall_episodes,
                             scope_key, search_query, query_vec, model=emb_model, dim=emb_dim,
                             oldest_recent_id=recent_turns[0].id if recent_turns else None,
                         )
 
+                    # 清理任务可能尚未执行，过期记录不进入决策或最终提示。
+                    now_ts = time.time()
+                    hybrid_cands = [m for m in hybrid_cands if not m.expires_at or m.expires_at > now_ts]
+                    fts_recalled = hybrid_cands[:self.config.top_k_memories]
                     trace["recall_ms"] = round((time.perf_counter() - memory_started) * 1000, 1)
                     primary_model = self.config.agy_model if self.config.backend == "agy_acp" else self.current_model_label()
                     user_dt_now, day_start_ts = self.get_user_now()
@@ -2885,10 +2893,13 @@ class RuntimeHub:
                     ):
                         non_pinned_cands = []
                         if self.config.decision_memory_rerank and cues:
-                            non_pinned_cands = hybrid_cands or [
+                            # 仅限制交给决策模型的份数，不裁掉未评分的本地检索结果。
+                            candidates_for_review = hybrid_cands or [
                                 m for m in self.store.list_memories(scope_key, status="active")
-                                if m.id not in pinned_ids
-                            ][:40]
+                                if m.id not in pinned_ids and not m.pinned and m.tier != 1
+                                and (not m.expires_at or m.expires_at > now_ts)
+                            ]
+                            non_pinned_cands = candidates_for_review[:self.config.decision_candidate_limit]
                         preflight_dec = await self.decision_client.preflight(
                             user_text=search_query,
                             recent_turns=recent_turns[-4:],

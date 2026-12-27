@@ -1813,11 +1813,12 @@ class LiteStore:
                     FROM memories_fts f
                     CROSS JOIN memories m ON m.id = f.memory_id
                     WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                      AND (m.expires_at <= 0 OR m.expires_at > ?)
                       AND memories_fts MATCH ?
                     ORDER BY bm25(memories_fts), m.pinned DESC, m.id DESC
                     LIMIT ?
                     """,
-                    (scope_key, scope_key, fts_query, limit + len(exclude_set)),
+                    (scope_key, scope_key, time.time(), fts_query, limit + len(exclude_set)),
                 ).fetchall()
             except sqlite3.OperationalError:
                 return []

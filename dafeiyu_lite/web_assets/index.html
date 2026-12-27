@@ -666,6 +666,11 @@
                   <span class="ftc-desc">仅放行 Google 服务端只读搜索，文件、终端与任意 URL 访问全面锁死</span>
                 </label>
               </div>
+              <div class="field" style="margin-top:12px;">
+                <label class="field-label" for="gr-decision-limit">决策重排候选上限（8 ~ 40 条）</label>
+                <input id="gr-decision-limit" class="input tabular" type="number" min="8" max="40" value="40" />
+                <div class="field-hint">默认 40。调低可缩短请求，可能影响语义排序。未评分的本地检索结果仍可参与召回。</div>
+              </div>
             </div>
 
             <div class="guardrail-group" style="margin-top:16px;">
