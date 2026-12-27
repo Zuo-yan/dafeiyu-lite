@@ -18,6 +18,7 @@ from botpy.message import C2CMessage, GroupMessage
 from .config import AppConfig
 from .companionship import bound_scopes, group_pair, incoming_date, owner_in_scope, qq_push_authorized, record_meeting
 from .memory_cues import safe_detail
+from .private_notebook import notebook_command
 from .qq_delivery import Receipt, TypingNotice, receipt, send_text
 from .qq_inbox import MAX_TEXT, Batch, Incoming, QQInbox, event_text, expired
 from .qq_media import attachment_urls, download_images, extract_media_and_ref, scene_indexes
@@ -606,11 +607,13 @@ class DafeiyuLiteClient(botpy.Client):
 
     async def _quick_reply(self, item: Incoming, refs: tuple, *, text: str = "",
                            suggestions: tuple[str, ...] = (), sticker: str = "", file_name: str = "",
-                           transient: bool = False) -> Receipt | None:
+                           transient: bool = False, private_label: str = "") -> Receipt | None:
         """直接互动也走去重和回执，不占模型配额。"""
         body = item.content if not transient else "[本次输入未进入模型]"
-        private_view = {DRAW_MEMORY: "[查看私聊置顶回忆]", READ_WATCH: "[查看未读动态]"}.get(item.content)
+        private_view = private_label or {DRAW_MEMORY: "[查看私聊置顶回忆]", READ_WATCH: "[查看未读动态]"}.get(item.content)
         exclude = transient or bool(private_view)
+        if private_label:
+            body = private_label
         self.hub.store.append_turn(
             item.scope_key, role="user", sender_id=item.sender_id, sender_label=item.sender_label,
             msg_id=item.msg_id, content=body, message_refs=refs, exclude_recall=exclude,
@@ -662,6 +665,18 @@ class DafeiyuLiteClient(botpy.Client):
                     else "这个附件本鱼还读不了，可以把要看的内容发成文字或图片吗？")
             await self._quick_reply(item, qq_refs, text=text, transient=True)
             return
+
+        if (private and kind == "text" and not (quoted or ref_msg_id or item.ref_raw_text or merged_urls)
+                and owner_in_scope(channel="qq_private", scope_key=scope_key, sender_id=item.sender_id,
+                                   is_owner=item.is_owner)):
+            command = notebook_command(merged_text)
+            if command:
+                try:
+                    reply = self.hub.notebook.reply(command, self.hub.get_user_now()[0].date())
+                except ValueError as err:
+                    reply = "日记日期有误，请用“看看昨天的日记”或“看看2026-01-20的日记”。" if command["op"] == "read" else str(err)
+                await self._quick_reply(item, qq_refs, text=reply, private_label="[私聊手账操作]")
+                return
 
         if kind == "nudge" and not self.hub.config.qq_private_play:
             return

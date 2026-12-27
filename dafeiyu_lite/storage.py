@@ -305,6 +305,29 @@ class LiteStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_turns_scope_id ON turns(scope_key, id DESC);
 
+                CREATE TABLE IF NOT EXISTS notebook_options (
+                    scope_key TEXT PRIMARY KEY,
+                    revision TEXT NOT NULL,
+                    words_enabled INTEGER NOT NULL DEFAULT 1,
+                    diary_enabled INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS notebook_words (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    norm TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    meaning TEXT NOT NULL,
+                    UNIQUE (scope_key,kind,norm)
+                );
+                CREATE TABLE IF NOT EXISTS notebook_diary (
+                    turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+                    scope_key TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    hm TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_diary_scope_day ON notebook_diary(scope_key,day,turn_id DESC);
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS turn_details_fts USING fts5(tokens, tokenize='unicode61');
                 CREATE TRIGGER IF NOT EXISTS delete_turn_detail AFTER DELETE ON turns WHEN OLD.role='user'
                 BEGIN
@@ -654,6 +677,7 @@ class LiteStore:
         sticker: str = "",
         created_at: float | None = None,
         message_refs: Sequence[tuple[str, str, str]] = (),
+        diary_stamp: tuple[str, str] | None = None,
     ) -> None:
         ts = time.time() if created_at is None else float(created_at)
         clean_media = [
@@ -689,6 +713,14 @@ class LiteStore:
             )
             if not exclude_recall and not clean_media and not reply_to_msg_id:
                 self.index_turn_detail(db, inserted.lastrowid, scope_key, role, content, image_note, sender_id)
+                if (diary_stamp and role == "user" and sender_id and scope_key == f"private:{sender_id}"
+                        and not image_note):
+                    # 和原始发言在同一个事务内落库，尊重推理过程中主人暂停日记的操作。
+                    db.execute(
+                        """INSERT INTO notebook_diary(turn_id,scope_key,day,hm)
+                           SELECT ?,scope_key,?,? FROM notebook_options WHERE scope_key=? AND diary_enabled=1""",
+                        (inserted.lastrowid, *diary_stamp, scope_key),
+                    )
             # 连发按一轮记忆，但 QQ 可逐句引用。原始 id 和 REFIDX 必须共用同一条隐私规则。
             refs = message_refs or ([(msg_id, content, image_note)] if msg_id else [])
             if refs:

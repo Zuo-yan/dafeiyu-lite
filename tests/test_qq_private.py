@@ -113,6 +113,29 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
             while self.client._inbox.tasks or self.client._inbox.pending:
                 await asyncio.sleep(0.005)
 
+    async def test_notebook_native_commands_private_no_echo_to_history(self):
+        self.cfg.qq_private_merge_ms = 300
+        await self.emit("teach", "以后我说充电就是出门买抹茶")
+        await self.emit("nick", "以后叫我小九")
+        await self.drain()
+        self.assertFalse(self.model.requests)
+        self.assertIn("小九", self.sent[-1][1]["content"])
+        for idx in ("teach", "in-teach==", "out-1", "outref-1=="):
+            self.assertEqual(self.store.lookup_ref(OWNER, idx).content, "")
+        self.assertNotIn("出门买抹茶", str(self.store.recent_turns(OWNER)))
+        self.cfg.qq_private_merge_ms = 0
+        await self.emit("use", "我今天要去充电")
+        self.assertIn("出门买抹茶", self.model.requests[-1].prompt_text)
+        self.assertIn("小九", self.model.requests[-1].prompt_text)
+        await self.emit("read", "看看今天的日记")
+        self.assertIn("我今天要去充电", self.sent[-1][1]["content"])
+        self.assertEqual(len(self.model.requests), 1)
+        await self.emit("group", "今天去充电", group=True)
+        self.assertNotIn("小九", self.model.requests[-1].prompt_text)
+        self.assertNotIn("出门买抹茶", self.model.requests[-1].prompt_text)
+        await self.emit("asr", attachments=[{"content_type": "voice", "asr_refer_text": "以后叫我小八"}])
+        self.assertEqual(self.hub.notebook.vocabulary(OWNER, "").nickname, "小九")
+
     async def test_three_messages_one_inference_latest_anchor_and_all_references(self):
         self.cfg.qq_private_merge_ms = 100
         await self.emit("a", "今天下雨了")

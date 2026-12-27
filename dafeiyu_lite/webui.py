@@ -197,6 +197,8 @@ class WebUIServer:
         app.router.add_post("/api/gemini-credentials", self._handle_save_gemini_credentials)
         app.router.add_post("/api/gemini-credentials/test", self._handle_test_gemini_credentials)
         app.router.add_delete("/api/gemini-credentials", self._handle_clear_gemini_credentials)
+        app.router.add_get("/api/notebook", self._handle_notebook)
+        app.router.add_post("/api/notebook", self._handle_update_notebook)
         app.router.add_get("/api/cognition", self._handle_get_cognition)
         app.router.add_get("/api/cognition/regions", self._handle_get_cognition_regions)
         app.router.add_post("/api/cognition/profile", self._handle_save_cognition_profile)
@@ -1406,6 +1408,28 @@ class WebUIServer:
             return web.json_response({"ok": True, "credentials": summary})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_notebook(self, request: web.Request) -> web.Response:
+        # 不接收外部作用域参数，始终以当前绑定为准。
+        try:
+            result = await asyncio.to_thread(self.hub.notebook.snapshot, request.query.get("day", ""))
+        except ValueError:
+            return web.json_response({"error": "请填写有效的日记日期。"}, status=400)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def _handle_update_notebook(self, request: web.Request) -> web.Response:
+        if request.content_type != "application/json":
+            return web.json_response({"error": "需要 JSON 请求。"}, status=415)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请检查手账参数。")
+            message = self.hub.notebook.change(body)
+        except (json.JSONDecodeError, UnicodeError):
+            return web.json_response({"error": "手账请求格式不正确。"}, status=400)
+        except ValueError as err:
+            return web.json_response({"error": str(err)}, status=400)
+        return web.json_response({"ok": True, "message": message}, headers={"Cache-Control": "no-store"})
 
     async def _handle_get_cognition(self, _request: web.Request) -> web.Response:
         return web.json_response(self.hub.get_cognition_snapshot())

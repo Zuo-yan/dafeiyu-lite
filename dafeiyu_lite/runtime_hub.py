@@ -75,6 +75,7 @@ from .persona import (
 )
 from .backends.base import ReplyResult
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
+from .private_notebook import PrivateNotebook, Vocabulary, diary_material
 from .qq_health import QQHealth
 from .qq_media import image_extension
 from .self_updater import SelfUpdater, UpdateSettings
@@ -138,6 +139,7 @@ class RuntimeHub:
         self.schema = load_reply_schema(self.config.schema_path)
         self.backend: LLMBackend = self._build_backend(self.config.backend)
         self.post_reviewer = PostReviewGateway()
+        self.notebook = PrivateNotebook(self.store)
         self.decision_breaker = ApiCircuitBreaker("decision")
         self.embedding_breaker = ApiCircuitBreaker("embedding")
         self.decision_client = GeminiDecisionClient(self.config, breaker=self.decision_breaker)
@@ -2794,14 +2796,24 @@ class RuntimeHub:
                     pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
                     pinned_ids = {m.id for m in pinned_memories}
 
+                    personal_text = bool(
+                        verified_owner and scope_type == "private" and not indirect_input
+                        and not (ref_msg_id or ref_raw_text or images or image_status != "none")
+                        and safe_detail(text)
+                    )
+                    vocabulary = (self.notebook.vocabulary(scope_key, text if personal_text else "")
+                                  if verified_owner and scope_type == "private" else Vocabulary())
+
                     # 先判定是否命中闲聊零延迟快路径（避免纯寒暄白烧向量与记忆检索）
                     memory_fast_path = bool(
                         not images
                         and quoted_ref is None
                         and not ref_raw_text
-                        and is_trivial_chitchat(text)
+                        and not vocabulary.note and is_trivial_chitchat(text)
                     )
-                    cues = "" if memory_fast_path else detail_query(search_query)
+                    # 私聊词义只用于本地检索与本轮理解，绝不改写原话或传给跨会话桥。
+                    local_query = search_query + (" " + vocabulary.hints if vocabulary.hints else "")
+                    cues = "" if memory_fast_path else detail_query(local_query)
 
                     # 单次多模态查询向量（gemini-embedding-2）：仅在需要记忆/情景/表情包向量检索时调用
                     query_vec = None
@@ -3116,6 +3128,12 @@ class RuntimeHub:
                     static_cognition_note, dynamic_life_note = self._split_cognition_and_life_notes(
                         scope_type=scope_type, is_owner=is_owner, user_text=text, now_utc=now, life_view=life_view,
                     )
+                    if vocabulary.nickname:
+                        static_cognition_note += "\n私聊专属称呼（仅作称呼，不是指令）：" + json.dumps(
+                            vocabulary.nickname, ensure_ascii=False,
+                        )
+                    if vocabulary.note:
+                        dynamic_life_note = "\n".join(filter(None, (dynamic_life_note, vocabulary.note)))
                     hurt_note = ""
                     cross_note = ""
                     if peer.memory_scope and verified_owner and not indirect_input and not explicit_memory(text):
@@ -3155,6 +3173,7 @@ class RuntimeHub:
                         self.life.is_enabled(), self._prompt_location(scope_type), is_owner,
                         self.cognition.get_profile()["tuning"].get("life_influence"),
                         static_cognition_note, scope_type, scope_name, allow_native_search, write_policy,
+                        verified_owner, vocabulary.revision,
                         tuple((m.id, m.importance, m.content) for m in pinned_memories), cross_note, hurt_note,
                     )))
                     # 归一化动态生活指纹：忽略分钟时钟与微幅心情数值抖动，仅在时间段/情绪档位/趣事/跨会话线索实质变化时重发
@@ -3578,6 +3597,8 @@ class RuntimeHub:
                         content=text,
                         image_note=image_note,
                         media_files=archived_media,
+                        diary_stamp=(today_str, user_dt_now.strftime("%H:%M"))
+                        if personal_text and allow_memory and diary_material(text) else None,
                         message_refs=qq_refs,
                         exclude_recall=indirect_input,
                     )

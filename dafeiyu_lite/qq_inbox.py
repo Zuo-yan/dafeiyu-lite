@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 from .context_budget import MAX_INPUT_CHARS as MAX_TEXT
 from .qq_media import MAX_IMAGES
 from .qq_play import PRIVATE_ACTIONS
+from .private_notebook import notebook_command
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,8 @@ class Incoming:
 
     @property
     def standalone(self) -> bool:
-        return bool(self.kind != "text" or (self.scope_type == "private" and self.content in PRIVATE_ACTIONS)
+        return bool(self.kind != "text" or (self.scope_type == "private" and (
+                        self.content in PRIVATE_ACTIONS or notebook_command(self.content) is not None))
                     or self.quoted or self.ref_msg_id or self.ref_raw_text
                     or self.content == "表情包测试" or self.content.startswith(("发表情包 ", "/"))
                     or len(self.content) > MAX_TEXT)
