@@ -847,6 +847,8 @@ class DafeiyuLiteClient(botpy.Client):
                 refs=tuple((idx, "", "") for idx in sent.indexes) if sent else (),
                 exclude_recall=True, reset_window=True,
             )
+            if sent and owner_text:
+                await self._after_private_reply(item, merged_text, reserved + 2, allow_care=False)
             return
         # 主人等回复时又发了新的一轮，给第一条气泡标明在答哪句话。日常对话保持干净。
         reply_to = (item.msg_idx if private and item.msg_id != getattr(self, "_latest_private_id", item.msg_id)
@@ -854,15 +856,23 @@ class DafeiyuLiteClient(botpy.Client):
         next_seq = await self._deliver_response(
             message, scope_key, scope_type, res, reserved=reserved, trace=trace, reply_to_idx=reply_to,
         )
-        # 群聊线索可能使模型回复禁记。关心只读这次主人独立输入的文字，不读回复和桥接上下文。
-        if owner_text and trace["delivery"] == "ok" and safe_detail(merged_text):
-            try:
-                if trace.get("messages", 1) == 1:
-                    self.hub.reminders.observe(scope_key, merged_text, self.hub.get_user_now()[0])
-                if next_seq and item.msg_id == getattr(self, "_latest_private_id", item.msg_id):
-                    await self._send_due(scope_key, message=message, sequence=next_seq)
-            except Exception as err:
-                logging.getLogger(__name__).warning("私聊提醒暂不可用 (%s)", type(err).__name__)
+        if owner_text and trace["delivery"] == "ok":
+            await self._after_private_reply(item, merged_text, next_seq, allow_care=True)
+
+    async def _after_private_reply(
+        self, item: Incoming, text: str, sequence: int | None, *, allow_care: bool,
+    ) -> None:
+        """到期提醒不依赖主模型可用性。关心只看主人的原话，不读回复和群聊线索。"""
+        if not safe_detail(text):
+            return
+        try:
+            # 只拼接同一私聊、同一发送者的独立文字。整段都要符合严格的场景规则。
+            self.hub.reminders.observe(item.scope_key, text.replace("\n", "，"), self.hub.get_user_now()[0],
+                                       allow_create=allow_care)
+            if sequence and item.msg_id == getattr(self, "_latest_private_id", item.msg_id):
+                await self._send_due(item.scope_key, message=item.message, sequence=sequence)
+        except Exception as err:
+            logging.getLogger(__name__).warning("私聊提醒暂不可用 (%s)", type(err).__name__)
 
     async def _deliver_response(self, message: object, scope_key: str, scope_type: str,
                                 res: dict, *, reserved: int, trace: dict, reply_to_idx: str = "") -> int | None:

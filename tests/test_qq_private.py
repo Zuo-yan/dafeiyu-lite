@@ -149,6 +149,25 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
         await self.emit("finish", "完成提醒 1")
         self.assertEqual(self.reminder_tasks()[0]["state"], "done")
 
+    async def test_local_reminder_during_model_outage_and_care_from_split_text(self):
+        self.due_task()
+        with patch.object(self.hub, "chat_turn", new=AsyncMock(side_effect=TimeoutError)):
+            await self.emit("offline", "今天好呀")
+        self.assertEqual(self.sent[-1][1]["msg_id"], "offline")
+        self.assertEqual(self.sent[-1][1]["msg_seq"], 2)
+        self.assertIn("去看铃兰", self.sent[-1][1]["content"])
+        self.assertEqual(self.reminder_tasks()[0]["via"], "reply")
+        board = self.hub.reminders
+        now = self.hub.get_user_now()[0]
+        board.change(dict(op="options", care_enabled=True, push_enabled=False,
+                          revision=board.snapshot(now)["revision"]), now)
+        self.cfg.qq_private_merge_ms = 60
+        await self.emit("plan", "我明天有面试")
+        await self.emit("feeling", "有点紧张")
+        await self.drain()
+        self.assertEqual(self.reminder_tasks()[0]["kind"], "auto")
+        self.assertEqual(len(self.model.requests), 1)
+
     async def test_due_delivery_keeps_regular_reply_and_leaves_no_raw_refs(self):
         self.due_task()
         await self.emit("group", "你好", group=True)

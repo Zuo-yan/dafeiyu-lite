@@ -263,7 +263,7 @@ class Reminders:
         return result
 
 
-    def observe(self, scope: str, text: str, now: datetime) -> None:
+    def observe(self, scope: str, text: str, now: datetime, *, allow_create: bool = True) -> None:
         """可选的轻量关心。仅保留固定问候，不提取原文，也不从别人或假设的经历推断。"""
         if (not scope or scope != bound_scopes()[0] or not isinstance(now.tzinfo, ZoneInfo)
                 or len(text) > 100 or not safe_private_text(text)):
@@ -281,7 +281,7 @@ class Reminders:
             r"(?:我)?(?:今天|最近)?(?:我)?(?:又)?(?:加班|上班|工作|赶作业|忙了一天)?[，, ]*(?:真的|感觉)?"
             r"(?:有点累|好累|太累了|累坏了|累死了|好疲惫|累瘫了)(?:啊|呀|哦|了)?", raw,
         )
-        if not (resolved or tomorrow or tired):
+        if not (resolved or (allow_create and (tomorrow or tired))):
             return
         ts = now.timestamp()
         day = now.date().isoformat()
