@@ -15,7 +15,7 @@
    - `codex_app_server`（OpenAI GPT Plan · 官方 `codex app-server --stdio`）：单常驻进程复用额度查询与对话。
 2. **专属表情包库与开箱即用种子清单（含 GIF / WebP 动图）**：
    - 内置 `data/stickers/` 表情包图片资产与 `data/stickers_manifest.json` 元数据种子清单；
-   - 首次启动时由 `dafeiyu_lite/sticker_seed.py` 幂等导入至 SQLite FTS5 索引（仅补充缺失别名，绝不覆盖你在 WebUI 中修改过的标签与启停状态），支持按对话语境检索、最近轮次防复读冷却及 QQ 官方 `file_type=1` 富媒体直发。
+   - 启动时由 `dafeiyu_lite/sticker_seed.py` 补齐缺失表情。仅当图片和原有文案都匹配出厂版本时，才校正内置表情的标签、场景和画面描述。保留自定义文案、启停状态和使用次数，更新全文索引并标记旧向量待重建，支持按对话语境检索、最近轮次防复读冷却及 QQ 官方 `file_type=1` 富媒体直发。
 3. **内置可定制 WebUI（`http://127.0.0.1:18080/`）**：
    - 「肥鱼海屿手账 × 海边毛玻璃与鱼缸」工作台界面（在 Material Design 3 布局骨架上叠加通透海边毛玻璃、移动端底栏/抽屉毛玻璃与双层前玻璃水波鱼缸视觉覆写，浅色/深色三态零闪烁切换），集成 33 段透明背景 VP9 动作动画（精选自 MIT 协议开源项目 [`PC2005-cloud/dsh-pet`](https://github.com/PC2005-cloud/dsh-pet)，详见 `dafeiyu_lite/web_assets/pet/CREDITS.md`），采用 A/B 双 `<video>` 零闪烁无缝缓冲驱动「鱼缸里的大肥鱼」活体桌宠（爬出鱼缸出游、点缸叫回、8 种即兴表演动作、连戳情绪升级链、三段式睡眠状态机、配额档位钱袋联动、过阻尼弹簧拖拽与速度倾斜抛掷、右键快捷互动菜单及 Safari/WebKit 自动静态降级防黑底）；
    - 公网控制台登录页（`/_login`）采用分时段海滩动态封面与循环视频（晨曦 / 碧海晴空 / 橘子海湾 / 提灯月湾，支持 `?scene=dawn|day|sunset|evening|midnight` 预览，`/_cover/` 路由直出静态资源，严格保留 `scrypt` / `__Host-dafeiyu-session` 安全鉴权）；

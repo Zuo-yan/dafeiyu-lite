@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -273,10 +274,10 @@ class WebUIServer:
     async def _handle_sticker_file(self, request: web.Request) -> web.StreamResponse:
         raw_name = request.match_info["file_name"]
         clean_name = Path(raw_name).name
-        if clean_name != raw_name:
+        if clean_name != raw_name or Path(clean_name).suffix.lower() not in ALLOWED_STICKER_EXTS:
             raise web.HTTPBadRequest(text="非法文件名")
         path = self.hub.config.stickers_dir / clean_name
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise web.HTTPNotFound(text="表情包文件不存在")
         return web.FileResponse(path)
 
@@ -377,9 +378,8 @@ class WebUIServer:
             return web.json_response({"ok": False, "error": "图片大小必须在 1B ~ 10MB 之间"}, status=400)
 
         # 优先通过真实文件魔数识别图片格式，兼容手机相册无后缀名 / .jfif / 异常扩展名上传
-        detected_ext = image_extension(file_bytes)
+        ext = image_extension(file_bytes)
         raw_ext = Path(orig_name).suffix.lower()
-        ext = detected_ext or (raw_ext if raw_ext in ALLOWED_STICKER_EXTS else "")
         if not ext:
             hint = raw_ext or "未知格式"
             return web.json_response(
@@ -389,23 +389,34 @@ class WebUIServer:
 
         raw_stem = Path(orig_name).stem.strip()
         if raw_stem.lower() in ("", "image", "blob", "upload", "file"):
-            raw_stem = f"肥鱼新图_{int(asyncio.get_running_loop().time())}"
+            raw_stem = f"肥鱼新图_{secrets.token_hex(4)}"
         alias = fields.get("alias") or raw_stem
-        safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", alias).strip() or "sticker"
-        file_name = f"{safe_stem}{ext}"
-        self.hub.config.stickers_dir.mkdir(parents=True, exist_ok=True)
-        (self.hub.config.stickers_dir / file_name).write_bytes(file_bytes)
-
-        sid = self.hub.store.upsert_sticker(
-            alias=alias,
-            file_name=file_name,
-            fmt=ext.lstrip("."),
-            tags=fields.get("tags", ""),
-            scene=fields.get("scene", ""),
-            description=fields.get("description", ""),
-            is_exclusive=True,
-            enabled=True,
-        )
+        if self.hub.store.get_sticker_by_alias(alias):
+            return web.json_response({"ok": False, "error": "别名已存在，请更换别名或编辑原表情。"}, status=409)
+        safe_stem = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', "_", alias).strip()[:52] or "sticker"
+        folder = self.hub.config.stickers_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        # 别名改过、清洗后重名或旧文件遗留时都不能覆盖另一张图片。
+        target = folder / f"{safe_stem}{ext}"
+        if target.exists() or target.is_symlink() or target.name in self.hub.store.sticker_file_map().values():
+            target = folder / f"{safe_stem}-{secrets.token_hex(6)}{ext}"
+        stream = target.open("xb")
+        try:
+            with stream:
+                stream.write(file_bytes)
+            sid = self.hub.store.upsert_sticker(
+                alias=alias,
+                file_name=target.name,
+                fmt=ext.lstrip("."),
+                tags=fields.get("tags", ""),
+                scene=fields.get("scene", ""),
+                description=fields.get("description", ""),
+                is_exclusive=True,
+                enabled=True,
+            )
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
         rec = self.hub.store.get_sticker_by_id(sid)
         self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "item": _sticker_to_dict(rec) if rec else None})
@@ -413,6 +424,12 @@ class WebUIServer:
     async def _handle_update_sticker(self, request: web.Request) -> web.Response:
         sid = int(request.match_info["sid"])
         body = await request.json()
+        alias = body.get("alias") if isinstance(body, dict) else None
+        if not isinstance(body, dict) or ("alias" in body and (not isinstance(alias, str) or not alias.strip())):
+            return web.json_response({"ok": False, "error": "请填写有效别名。"}, status=400)
+        other = self.hub.store.get_sticker_by_alias(alias.strip()) if alias else None
+        if other and other.id != sid:
+            return web.json_response({"ok": False, "error": "别名已存在，请换一个。"}, status=409)
         rec = self.hub.store.update_sticker(
             sid,
             alias=body.get("alias"),
@@ -432,7 +449,8 @@ class WebUIServer:
         if not rec:
             return web.json_response({"ok": False, "error": "表情包不存在"}, status=404)
         fpath = self.hub.config.stickers_dir / rec.file_name
-        if fpath.is_file():
+        if (Path(rec.file_name).name == rec.file_name and fpath.is_file() and not fpath.is_symlink()
+                and rec.file_name not in self.hub.store.sticker_file_map().values()):
             try:
                 fpath.unlink()
             except OSError:

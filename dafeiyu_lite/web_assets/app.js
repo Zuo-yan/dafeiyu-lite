@@ -2377,6 +2377,8 @@ function renderStickers() {
 
 function openStickerDrawer(mode, sticker = null) {
   state.drawerOpener = document.activeElement;
+  $('drawer-description').value = sticker?.description || '';
+  $('sticker-drawer').querySelector('.drawer-body').scrollTop = 0;
   state.drawerMode = mode;
   state.editingStickerId = sticker ? sticker.id : null;
   const isUpload = mode === 'upload';
@@ -2483,6 +2485,7 @@ async function submitStickerDrawer() {
       fd.append('alias', $('drawer-alias').value.trim());
       fd.append('tags', $('drawer-tags').value.trim());
       fd.append('scene', $('drawer-scene').value.trim());
+      fd.append('description', $('drawer-description').value.trim());
       await api('/api/stickers', { method: 'POST', body: fd });
       showToast('表情包上传成功并已启用', 'ok');
     } else if (state.drawerMode === 'edit' && state.editingStickerId != null) {
@@ -2493,6 +2496,7 @@ async function submitStickerDrawer() {
           alias: $('drawer-alias').value.trim(),
           tags: $('drawer-tags').value.trim(),
           scene: $('drawer-scene').value.trim(),
+          description: $('drawer-description').value.trim(),
           enabled: $('drawer-enabled').checked,
         }),
       });

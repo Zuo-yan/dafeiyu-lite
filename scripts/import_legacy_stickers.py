@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import re
 import shutil
 import sqlite3
@@ -54,13 +55,13 @@ def parse_desc_meta(description: str) -> tuple[str, str]:
     text = (description or "").strip()
     tags = ""
     scene = ""
-    m_tags = re.search(r"(?:标签|情绪)[：:]\s*([^；\n]+)", text)
+    m_tags = re.search(r"(?:标签|情绪)[：:]\s*([^；;｜|\n]+)", text)
     if m_tags:
         tags = m_tags.group(1).strip()
-    m_scene = re.search(r"场景[：:]\s*([^\n]+)", text)
+    m_scene = re.search(r"场景[：:]\s*([^｜|\n]+)", text)
     if m_scene:
         scene = m_scene.group(1).strip()
-    if not tags and "｜" in text:
+    if not tags and not scene and "｜" in text:
         parts = text.split("｜")
         if len(parts) >= 2 and len(parts[-1]) <= 30:
             tags = parts[-1].strip()
@@ -97,16 +98,23 @@ def import_exclusive_stickers(
         conn.close()
 
     count = 0
+    known = store.sticker_file_map()
+    claimed = set(known.values())
     for rid, desc, rel_path, qcnt in rows:
         legacy_id = int(rid)
         src = backup_root / rel_path
-        if not src.is_file():
+        if not src.is_file() or not src.resolve().is_relative_to(backup_root.resolve()):
             continue
         alias = ALIAS_MAP.get(legacy_id, f"肥鱼_{legacy_id}")
         ext = src.suffix.lower() or ".png"
         file_name = f"{alias}{ext}"
         dst = stickers_dir / file_name
-        if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        if alias in known or file_name in claimed or dst.is_symlink():
+            continue
+        if dst.exists():
+            if not dst.is_file() or not filecmp.cmp(src, dst, shallow=False):
+                continue
+        else:
             shutil.copy2(src, dst)
         tags, scene = parse_desc_meta(str(desc or ""))
         store.upsert_sticker(

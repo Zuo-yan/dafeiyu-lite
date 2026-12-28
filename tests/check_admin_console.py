@@ -153,6 +153,20 @@ async def exercise(browser, server, hub, output):
     await page.click("#btn-persona-save")
     await page.wait_for_selector("#persona-dirty", state="hidden")
     assert hub.get_persona() == original
+    await page.goto(root + "#stickers")
+    await page.click("#btn-open-upload")
+    await page.set_input_files("#stk-upload-file", {
+        "name": "test.gif", "mimeType": "image/gif",
+        "buffer": bytes.fromhex("47494638396101000100800000000000ffffff2c00000000010001000002024401003b"),
+    })
+    await page.fill("#drawer-description", "测试静帧")
+    await page.click("#btn-drawer-submit")
+    await page.click('[data-stk-action="edit"]')
+    assert await page.input_value("#drawer-description") == "测试静帧"
+    await page.fill("#drawer-description", "测试画面描述")
+    await page.click("#btn-drawer-submit")
+    await page.wait_for_selector('#sticker-drawer.open', state="hidden")
+    assert hub.store.get_sticker_by_alias("test").description == "测试画面描述"
     await check_metrics(page, root)
     assert not errors, errors
     await page.close()

@@ -2697,7 +2697,9 @@ class LiteStore:
         for c in self.select_candidate_stickers(raw, recent_aliases=recent, limit=10):
             if c.alias in recent:
                 continue
-            words = _extract_query_terms(f"{c.alias} {c.tags} {c.scene}")
+            # 动图名可能只是首帧（如「闭眼」实际会被雪球砸醒）。有标注时，
+            # 模糊提示只按真实语义匹配；点名发送仍在上面的精确路径处理。
+            words = _extract_query_terms(f"{c.tags} {c.scene}".strip() or c.alias)
             if terms.intersection(words):
                 return c
         return None

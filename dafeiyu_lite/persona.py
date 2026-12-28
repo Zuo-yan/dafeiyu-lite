@@ -382,7 +382,7 @@ def build_turn_prompt(
             sticker_rule = "表情包（软冷却）：默认留空\"\"，仅情绪张力极强且绝配名场面时破例选1张。"
         else:
             sticker_rule = "表情包：默认留空\"\"，普通闲聊/问答纯文字回答；仅情绪饱满或绝配梗点时克制选1张。"
-        sticker_section = f"可用表情包名称：{stickers_str}\n{sticker_rule}"
+        sticker_section = f"可用表情包名称：{stickers_str}\n{sticker_rule}按括号内情绪和场景选图，别名仅作标识。"
     else:
         sticker_section = "表情包（硬休息）：本轮休息一下纯文字回复，sticker 填 \"\"。"
 
@@ -512,9 +512,9 @@ def build_delta_turn_prompt(
                 stk_labels.append(str(item))
         stk_str = "、".join(stk_labels) if stk_labels else "（无）"
         if eff_mode == "soft_cooldown":
-            lines.append(f"【表情包·软冷却】默认留空\"\"，绝配才选1张：{stk_str}")
+            lines.append(f"【表情包·软冷却】默认留空\"\"，按括号内场景，绝配才选1张：{stk_str}")
         else:
-            lines.append(f"【表情包】默认留空\"\"，贴合时选1张：{stk_str}")
+            lines.append(f"【表情包】默认留空\"\"，按括号内场景，贴合时选1张：{stk_str}")
 
     flags: list[str] = []
     if not allow_memory_write:

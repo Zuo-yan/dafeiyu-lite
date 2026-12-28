@@ -1699,7 +1699,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">大肥鱼专属表情包库</h2>
-              <div class="card-desc">每轮按语境 FTS5 精选候选并自动冷却防复读，支持 jpg / png / gif / webp</div>
+              <div class="card-desc">根据聊天内容挑选表情，近期用过的会减少出现。点「编辑详情」可核对画面和使用场景。</div>
             </div>
             <button id="btn-open-upload" class="btn btn-primary" type="button">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
@@ -1708,7 +1708,7 @@
           </div>
 
           <div class="row-between" style="margin-bottom:16px;">
-            <input id="stk-search" class="input" type="search" aria-label="搜索表情包" placeholder="按别名、情绪标签或适用场景即时筛选..." style="max-width:340px;" />
+            <input id="stk-search" class="input" type="search" aria-label="搜索表情包" placeholder="搜索别名、标签、场景或画面描述" style="max-width:340px;" />
             <div class="row">
               <div class="filter-pills" id="stk-filter-pills">
                 <button class="filter-pill active" data-filter="all" type="button">全部</button>
@@ -2517,6 +2517,10 @@
     <div>
       <label class="field-label" for="drawer-scene">适用场景</label>
       <input id="drawer-scene" class="input" type="text" placeholder="如：夸奖、整活或得意时使用" />
+    </div>
+    <div>
+      <label class="field-label" for="drawer-description">画面描述</label>
+      <textarea id="drawer-description" class="input" rows="3" placeholder="描述画面、字幕和动作。动图请写清最后发生了什么。"></textarea>
     </div>
     <label id="drawer-enabled-wrap" class="row" style="gap:8px; cursor:pointer; display:none;">
       <input type="checkbox" id="drawer-enabled" />
