@@ -2692,6 +2692,33 @@ class RuntimeHub:
                 break
         return episodes
 
+    def _capture_rsi_chat_feedback(
+        self,
+        *,
+        user_text: str,
+        assistant_reply: str,
+        channel: str,
+        scope_key: str,
+        sender_label: str,
+        is_owner: bool,
+    ) -> None:
+        from .rsi import RsiFeedbackStore, load_rsi_settings_file
+
+        rsi_dir = self.config.runtime_dir / "rsi_lab"
+        cfg = load_rsi_settings_file(rsi_dir / "settings.json")
+        if not cfg.get("enabled", True) or not cfg.get("collect_from_chat", True):
+            return
+        RsiFeedbackStore(rsi_dir).capture_from_chat(
+            user_text=user_text,
+            assistant_reply=assistant_reply,
+            channel=channel,
+            scope_key=scope_key,
+            sender_label=sender_label,
+            is_owner=is_owner,
+            owner_only=bool(cfg.get("owner_only_feedback", True)),
+            repo_root=PACKAGE_ROOT,
+        )
+
     def _apply_chat_mood(self, view: DafeiyuLifeEngine, *, scope_key: str, sender_id: str, is_owner: bool,
                          text: str, reply: str, mood_op: dict | None, peer, group: bool, preview: bool,
                          pair: str, prior_turns: list, quoted: bool, hurt_note: str, message_id: str = "") -> dict:
@@ -3895,6 +3922,19 @@ class RuntimeHub:
                     )
                 except Exception as err:
                     logger.debug("更新大肥鱼对话心境跳过: %s", err)
+
+                # 零延迟本地收集主人聊天中提到的 Bug、新功能需求与体验建议（供有限自我改进优先处理）
+                try:
+                    self._capture_rsi_chat_feedback(
+                        user_text=text,
+                        assistant_reply=final_reply,
+                        channel=channel,
+                        scope_key=scope_key,
+                        sender_label=sender_label,
+                        is_owner=is_owner,
+                    )
+                except Exception as err:
+                    logger.debug("收集聊天改进建议跳过: %s", err)
 
                 note_parts: list[str] = []
                 if dyn_plan.used and dyn_plan.reason:

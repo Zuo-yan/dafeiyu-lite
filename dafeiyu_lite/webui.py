@@ -233,6 +233,8 @@ class WebUIServer:
         app.router.add_post("/api/rsi/proposals/{pid}/approve", self._handle_rsi_proposal_approve)
         app.router.add_post("/api/rsi/proposals/{pid}/dismiss", self._handle_rsi_proposal_dismiss)
         app.router.add_post("/api/rsi/proposals/{pid}/rollback", self._handle_rsi_proposal_rollback)
+        app.router.add_post("/api/rsi/feedback", self._handle_rsi_feedback_add)
+        app.router.add_post("/api/rsi/feedback/{fid}/ignore", self._handle_rsi_feedback_ignore)
         app.router.add_post("/api/rsi/run", self._handle_rsi_run)
         app.router.add_get("/api/rsi/candidates/{cid}/diff", self._handle_rsi_candidate_diff)
         app.router.add_delete("/api/rsi/candidates/{cid}", self._handle_rsi_candidate_delete)
@@ -1288,6 +1290,32 @@ class WebUIServer:
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
 
+    async def _handle_rsi_feedback_add(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+        try:
+            res = self.rsi_service.add_manual_feedback(
+                text=str(body.get("text") or ""),
+                category=str(body.get("category") or "improvement"),
+            )
+            return web.json_response(res)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_rsi_feedback_ignore(self, request: web.Request) -> web.Response:
+        fid = request.match_info.get("fid", "")
+        try:
+            res = self.rsi_service.ignore_feedback(fid)
+            return web.json_response(res)
+        except FileNotFoundError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=404)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
     async def _handle_rsi_scan(self, _request: web.Request) -> web.Response:
         try:
             res = await self.rsi_service.trigger_scan()
@@ -1993,6 +2021,32 @@ class WebUIServer:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_rsi_feedback_add(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+        try:
+            res = self.rsi_service.add_manual_feedback(
+                text=str(body.get("text") or ""),
+                category=str(body.get("category") or "improvement"),
+            )
+            return web.json_response(res)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_rsi_feedback_ignore(self, request: web.Request) -> web.Response:
+        fid = request.match_info.get("fid", "")
+        try:
+            res = self.rsi_service.ignore_feedback(fid)
+            return web.json_response(res)
+        except FileNotFoundError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=404)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
 
     async def _handle_rsi_scan(self, _request: web.Request) -> web.Response:
         try:

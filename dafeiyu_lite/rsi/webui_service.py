@@ -22,6 +22,7 @@ from typing import Any
 from .. import __version__
 from ..config import PACKAGE_ROOT
 from .agy_provider import AgyAcpPatchProvider, resolve_best_rsi_model
+from .feedback import RsiFeedbackStore, infer_hint_files
 from .guardrails import RSI_PROTECTED_PREFIXES
 from .ledger import RsiLedger
 from .models import ProblemTicket
@@ -46,6 +47,8 @@ def default_rsi_settings() -> dict[str, Any]:
         "enabled": True,
         "mode": "limited",  # limited（有限自我改进，当前开放） | full（完全递归自我改进，即将开放）
         "interval_hours": 24,  # 有限自我改进固定默认每 24 小时一次
+        "collect_from_chat": True,  # 自动从日常聊天中收集改进建议与 Bug 反馈
+        "owner_only_feedback": True,  # 仅收集主人发言，防群聊陌生人注入
         "meta_policy_id": "m1_structured_surgical",
         "model_id": "",  # 留空自动选用最强模型（如 gemini-4-neon-high）
         "default_suite": "hard",
@@ -81,6 +84,10 @@ def normalize_rsi_settings(raw: dict[str, Any] | None, current: dict[str, Any] |
             base["mode"] = m
     if "interval_hours" in raw:
         base["interval_hours"] = _clamp_int(raw["interval_hours"], int(base["interval_hours"]), 24, 168)
+    if "collect_from_chat" in raw:
+        base["collect_from_chat"] = bool(raw["collect_from_chat"])
+    if "owner_only_feedback" in raw:
+        base["owner_only_feedback"] = bool(raw["owner_only_feedback"])
     if "meta_policy_id" in raw:
         pid = str(raw["meta_policy_id"] or "").strip()
         if pid in BUILTIN_META_POLICIES:
@@ -175,6 +182,7 @@ class RsiWebService:
         self.db_path = self.out_dir / "ledger.sqlite3"
         self.settings_path = self.out_dir / "settings.json"
         self.proposal_store = RsiProposalStore(self.out_dir)
+        self.feedback_store = RsiFeedbackStore(self.out_dir)
         self._active_task: asyncio.Task[None] | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
         self._active_meta: dict[str, Any] = {}
@@ -320,6 +328,7 @@ class RsiWebService:
         candidates = self._list_candidates()
         ledger = self._ledger_summary()
         proposals = [p.to_dict(include_diff=True) for p in self.proposal_store.list_proposals()]
+        feedback_items = [x.to_dict() for x in self.feedback_store.list_items()[:30]]
         cycle = self.proposal_store.load_cycle_state()
         last_cycle_at = float(cycle.get("last_cycle_at") or 0.0)
         interval_sec = max(24, int(settings.get("interval_hours") or 24)) * 3600.0
@@ -385,7 +394,9 @@ class RsiWebService:
                 "next_cycle_at": next_cycle_at,
                 "pending_count": sum(1 for p in proposals if p["status"] == "pending_review"),
                 "deployed_count": sum(1 for p in proposals if p["status"] == "deployed"),
+                "pending_feedback_count": sum(1 for x in feedback_items if x["status"] == "pending"),
             },
+            "feedback": feedback_items,
             "proposals": proposals,
             "last_patrol": last_patrol,
             "findings": {
@@ -470,6 +481,7 @@ class RsiWebService:
                     repo_root=self.repo_root,
                     store=self.proposal_store,
                     llm_call=llm_fn,
+                    feedback_store=self.feedback_store,
                     source=source,
                     max_proposals=max_proposals,
                 )
@@ -485,6 +497,31 @@ class RsiWebService:
 
         self._active_task = asyncio.create_task(_worker(), name=f"rsi_limited_propose_{source}")
         return {"ok": True, "started": True, "active_task": dict(self._active_meta)}
+
+    def add_manual_feedback(self, *, text: str, category: str = "improvement") -> dict[str, Any]:
+        clean = str(text or "").strip()
+        if len(clean) < 2:
+            raise ValueError("请先写一句你想改进的内容或遇到的问题。")
+        hints = infer_hint_files(clean, repo_root=self.repo_root)
+        item = self.feedback_store.add_item(
+            category=category,
+            user_text=clean,
+            channel="manual_note",
+            sender_label="主人",
+            hint_files=hints,
+        )
+        if item is None:
+            raise ValueError("队列中已存在一条相同的待处理建议。")
+        return {"ok": True, "item": item.to_dict(), "status": self.get_status()}
+
+    def ignore_feedback(self, feedback_id: str) -> dict[str, Any]:
+        fid = str(feedback_id or "").strip()
+        if not _SAFE_CANDIDATE_ID_RE.fullmatch(fid):
+            raise ValueError("非法建议 ID")
+        item = self.feedback_store.set_status(fid, "ignored")
+        if item is None:
+            raise FileNotFoundError("建议不存在")
+        return {"ok": True, "item": item.to_dict(), "status": self.get_status()}
 
     async def approve_and_deploy_proposal(self, proposal_id: str, *, allow_restart: bool = True) -> dict[str, Any]:
         """用户同意某一条人话提案后，立即在隔离沙箱测试并在全绿后备份安全上线。"""

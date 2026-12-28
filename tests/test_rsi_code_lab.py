@@ -751,7 +751,111 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 r_full = await client.post("/api/rsi/settings", json={"mode": "full"})
                 self.assertEqual(r_full.status, 400)
                 self.assertEqual(st["resolved_model"], "gemini-4-neon-high")
+                self.assertIn("立即进行改进", html)
+
+                # 6) 验证右侧建议与问题箱提交和忽略接口
+                r_fb = await client.post(
+                    "/api/rsi/feedback",
+                    json={"category": "bugfix", "text": "提醒时间说两小时半后识别错了，修一下"},
+                )
+                self.assertEqual(r_fb.status, 200)
+                fb_item = (await r_fb.json())["item"]
+                self.assertEqual(fb_item["category"], "bugfix")
+                self.assertIn("dafeiyu_lite/reminder_text.py", fb_item["hint_files"])
+
+                r_ign = await client.post(f"/api/rsi/feedback/{fb_item['feedback_id']}/ignore", json={})
+                self.assertEqual(r_ign.status, 200)
+                self.assertEqual((await r_ign.json())["item"]["status"], "ignored")
             await server.stop()
+
+    async def test_chat_feedback_collector_and_proposal_priority(self) -> None:
+        from dafeiyu_lite.rsi import (
+            RsiFeedbackStore,
+            RsiProposalStore,
+            detect_chat_feedback,
+            generate_limited_proposals,
+        )
+
+        # 1) 验证零延迟意图识别：准确捕获 Bug/功能/改进，忽略普通闲聊
+        self.assertIsNone(detect_chat_feedback("哈哈晚安"))
+        self.assertIsNone(detect_chat_feedback("今天午饭吃什么呀"))
+        bug_det = detect_chat_feedback("刚才提醒时间算错了，帮我修一下这个bug")
+        self.assertIsNotNone(bug_det)
+        self.assertEqual(bug_det[0], "bugfix")
+        self.assertIn("dafeiyu_lite/reminder_text.py", bug_det[1])
+
+        feat_det = detect_chat_feedback("能不能加一个查天气顺便提醒带伞的功能")
+        self.assertIsNotNone(feat_det)
+        self.assertEqual(feat_det[0], "feature")
+
+        imp_det = detect_chat_feedback("控制台搜索响应太慢，回头优化一下")
+        self.assertIsNotNone(imp_det)
+        self.assertEqual(imp_det[0], "improvement")
+
+        # 2) 验证仅收集主人发言（防群聊陌生人注入）且提案生成优先关联聊天建议
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            repo = _make_mini_repo(tmp_root / "repo")
+            out_dir = tmp_root / "rsi_out"
+            fb_store = RsiFeedbackStore(out_dir)
+            prop_store = RsiProposalStore(out_dir)
+
+            blocked = fb_store.capture_from_chat(
+                user_text="帮我修一下提醒时间算错了的bug",
+                is_owner=False,
+                owner_only=True,
+                repo_root=repo,
+            )
+            self.assertIsNone(blocked)
+
+            captured = fb_store.capture_from_chat(
+                user_text="你刚才延迟解析遇到 nan 报错了，帮我修一下这个 bug",
+                assistant_reply="好的我记下啦",
+                channel="qq_private",
+                is_owner=True,
+                owner_only=True,
+                repo_root=repo,
+            )
+            self.assertIsNotNone(captured)
+            assert captured is not None
+            seen_prompt = {"text": ""}
+
+            async def _fake_llm(prompt: str, _purpose: str) -> tuple[str, str]:
+                seen_prompt["text"] = prompt
+                return json.dumps({
+                    "proposals": [{
+                        "change_type": "bugfix",
+                        "risk_level": "low",
+                        "feedback_ids": [captured.feedback_id],
+                        "plain_title": "修复延迟解析遇到 NaN 报错的问题",
+                        "plain_what": "回应你在私聊里提的 Bug，在解析数字前增加有限值校验。",
+                        "plain_why": "遇到 nan/inf 会导致异常延迟结果。",
+                        "plain_impact": "以后遇到非法数字会被安全忽略。",
+                        "edits": [{
+                            "path": "dafeiyu_lite/sample_calc.py",
+                            "search": "    if val <= 0:\n        return None",
+                            "replace": "    import math\n    if not math.isfinite(val) or val <= 0:\n        return None",
+                        }],
+                    }]
+                }, ensure_ascii=False), "gemini-4-neon-high"
+
+            created = await generate_limited_proposals(
+                repo_root=repo,
+                store=prop_store,
+                feedback_store=fb_store,
+                llm_call=_fake_llm,
+                source="manual",
+            )
+            self.assertIn(captured.feedback_id, seen_prompt["text"])
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].feedback_ids, [captured.feedback_id])
+            self.assertEqual(len(created[0].feedback_quotes), 1)
+            # 关联后原聊天建议自动标记为已生成方案
+            updated_fb = fb_store.get(captured.feedback_id)
+            self.assertIsNotNone(updated_fb)
+            assert updated_fb is not None
+            self.assertEqual(updated_fb.status, "addressed")
+            self.assertEqual(updated_fb.linked_proposal_id, created[0].proposal_id)
 
     async def test_limited_rsi_proposal_generate_approve_deploy_and_rollback(self) -> None:
         from dafeiyu_lite.rsi import (

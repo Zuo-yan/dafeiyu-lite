@@ -37,6 +37,7 @@ from .proposer import (
 from .engine import CodeRsiEngine, MetaPolicyBatchReport, VerifiedRollbackController
 from .diagnostics import DiagnosticFinding, scan_codebase_diagnostics
 from .agy_provider import AgyAcpPatchProvider, resolve_agy_binary, resolve_best_rsi_model, resolve_default_agy_model
+from .feedback import ChatFeedbackItem, RsiFeedbackStore, detect_chat_feedback, infer_hint_files
 from .patrol import PatrolLock, PatrolLockError, PatrolSummary, export_verified_candidate, run_rsi_patrol
 from .proposals import (
     CHANGE_TYPE_LABELS,
@@ -57,6 +58,7 @@ __all__ = [
     "CallablePatchProvider",
     "CandidateRecord",
     "CandidateState",
+    "ChatFeedbackItem",
     "CodeEvaluator",
     "CodeRsiEngine",
     "DiagnosticFinding",
@@ -77,6 +79,7 @@ __all__ = [
     "RSI_PROTECTED_PREFIXES",
     "ReplayPatchProvider",
     "RollbackOperation",
+    "RsiFeedbackStore",
     "RsiLedger",
     "RsiProposalStore",
     "RsiWebService",
@@ -87,8 +90,10 @@ __all__ = [
     "build_repair_prompt",
     "compute_patch_sha256",
     "default_rsi_settings",
+    "detect_chat_feedback",
     "evaluate_guardrails",
     "export_verified_candidate",
+    "infer_hint_files",
     "generate_limited_proposals",
     "is_rsi_protected_path",
     "load_rsi_settings_file",

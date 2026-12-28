@@ -24,6 +24,7 @@ from typing import Any, Awaitable, Callable, Sequence
 
 from .diagnostics import DiagnosticFinding, scan_codebase_diagnostics
 from .evaluator import CodeEvaluator
+from .feedback import ChatFeedbackItem, RsiFeedbackStore
 from .guardrails import evaluate_guardrails, is_rsi_protected_path, normalize_rel_path
 from .ledger import RsiLedger
 from .models import PatchEdit
@@ -93,6 +94,8 @@ class LimitedProposal:
     status: str = "pending_review"  # pending_review | testing | test_failed | deployed | dismissed | rolled_back
     test_summary: str = ""
     test_checks: list[dict[str, Any]] = field(default_factory=list)
+    feedback_ids: list[str] = field(default_factory=list)
+    feedback_quotes: list[str] = field(default_factory=list)
     backup_rel_dir: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -118,6 +121,8 @@ class LimitedProposal:
             "status": self.status,
             "test_summary": self.test_summary,
             "test_checks": list(self.test_checks),
+            "feedback_ids": list(self.feedback_ids),
+            "feedback_quotes": list(self.feedback_quotes),
             "can_rollback": bool(self.status == "deployed" and self.backup_rel_dir),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -157,6 +162,8 @@ class LimitedProposal:
             status=str(raw.get("status") or "pending_review"),
             test_summary=str(raw.get("test_summary") or ""),
             test_checks=[dict(c) for c in (raw.get("test_checks") or []) if isinstance(c, dict)],
+            feedback_ids=[str(x) for x in (raw.get("feedback_ids") or [])],
+            feedback_quotes=[str(x) for x in (raw.get("feedback_quotes") or [])],
             backup_rel_dir=str(raw.get("backup_rel_dir") or ""),
             created_at=float(raw.get("created_at") or 0.0),
             updated_at=float(raw.get("updated_at") or 0.0),
@@ -271,9 +278,10 @@ def _select_limited_targets(
     repo_root: Path,
     findings: Sequence[DiagnosticFinding],
     existing_proposals: Sequence[LimitedProposal],
+    pending_feedback: Sequence[ChatFeedbackItem] = (),
     max_files: int = 3,
 ) -> tuple[list[str], dict[str, list[DiagnosticFinding]]]:
-    """从静态体检结果里挑选最值得改进的 1~3 个非受保护文件（跳过当前已有待审提案的文件）。"""
+    """优先按用户聊天反馈/手动建议定位目标文件，再用静态体检线索补齐至 1~3 个非受保护文件。"""
     pending_files: set[str] = set()
     for p in existing_proposals:
         if p.status in ("pending_review", "testing"):
@@ -282,12 +290,11 @@ def _select_limited_targets(
     by_file: dict[str, list[DiagnosticFinding]] = {}
     for f in findings:
         rel = normalize_rel_path(f.rel_path)
-        if is_rsi_protected_path(rel) or rel in pending_files:
+        if is_rsi_protected_path(rel):
             continue
         abs_p = repo_root / rel
         if not abs_p.is_file():
             continue
-        # 优先选择体积适中的核心模块，避免单文件 100KB 塞爆上下文
         try:
             if abs_p.stat().st_size > MAX_FILE_PROMPT_CHARS * 2:
                 continue
@@ -295,12 +302,41 @@ def _select_limited_targets(
             continue
         by_file.setdefault(rel, []).append(f)
 
+    chosen: list[str] = []
+    # 1) 聊天反馈与用户主动提交的建议拥有最高优先级（允许指向待审外任意可改文件）
+    for fb in pending_feedback:
+        for rel in fb.hint_files:
+            norm = normalize_rel_path(rel)
+            if norm in chosen or is_rsi_protected_path(norm):
+                continue
+            abs_p = repo_root / norm
+            if not abs_p.is_file():
+                continue
+            try:
+                if abs_p.stat().st_size > MAX_FILE_PROMPT_CHARS * 2:
+                    continue
+            except OSError:
+                continue
+            chosen.append(norm)
+            if len(chosen) >= max_files:
+                break
+        if len(chosen) >= max_files:
+            break
+
+    # 2) 用静态体检高优先信号补足剩余名额
     def _score(rel: str) -> tuple[int, int, str]:
         flist = by_file[rel]
         high_cnt = sum(1 for x in flist if x.severity == "high")
         return (-high_cnt, -len(flist), rel)
 
-    chosen = sorted(by_file.keys(), key=_score)[:max_files]
+    if len(chosen) < max_files:
+        for rel in sorted(by_file.keys(), key=_score):
+            if rel in chosen or rel in pending_files:
+                continue
+            chosen.append(rel)
+            if len(chosen) >= max_files:
+                break
+
     if not chosen:
         # 静态体检无告警时，回退扫描非受保护的核心源码文件以持续发现体验/功能改进点
         pkg_dir = repo_root / "dafeiyu_lite"
@@ -325,9 +361,24 @@ def build_limited_proposal_prompt(
     repo_root: Path,
     target_files: Sequence[str],
     findings_by_file: dict[str, list[DiagnosticFinding]],
+    pending_feedback: Sequence[ChatFeedbackItem] = (),
     max_proposals: int = 3,
 ) -> str:
-    """构造「有限自我改进」提案提示词：强约束输出通俗人话说明 + 外科手术最小补丁。"""
+    """构造「有限自我改进」提案提示词：优先回应聊天反馈与用户建议，并输出通俗人话说明 + 最小补丁。"""
+    feedback_section = ""
+    if pending_feedback:
+        fb_lines: list[str] = []
+        for fb in pending_feedback[:6]:
+            ctx = f"（当时回复摘要：{fb.context_reply[:100]}）" if fb.context_reply else ""
+            hints = f" [可能相关文件: {', '.join(fb.hint_files)}]" if fb.hint_files else ""
+            fb_lines.append(f"- `{fb.feedback_id}` [{fb.category}]: {fb.user_text}{ctx}{hints}")
+        feedback_section = (
+            "## 最优先：用户在日常聊天与控制台提出的真实建议/问题\n"
+            "请**优先解决以下用户反馈**！如果某条提案回应了下方的一条或多条建议，请在 JSON 的 `feedback_ids` 字段填上对应的 `feedback_id` 列表：\n"
+            + "\n".join(fb_lines)
+            + "\n\n"
+        )
+
     file_blocks: list[str] = []
     for rel in target_files:
         abs_p = repo_root / rel
@@ -339,19 +390,20 @@ def build_limited_proposal_prompt(
             for f in (findings_by_file.get(rel) or [])[:8]
         )
         file_blocks.append(
-            f"### 候选文件：`{rel}`\n静态体检线索：\n{hints or '- 可结合代码实际逻辑发现真实边界 Bug 或体验改进点'}\n"
+            f"### 候选文件：`{rel}`\n静态体检线索：\n{hints or '- 请重点结合上方用户聊天反馈与代码实际逻辑给出改进'}\n"
             f"```python\n{content}\n```"
         )
 
     return (
-        "你是 dafeiyu-lite 的高级架构与可靠性工程师，正在执行每日一次的「有限递归自我改进（Limited RSI）」巡检。\n"
-        "你的任务是审查下方给出的源码与体检线索，提出 **1 到 " + str(max_proposals) + " 条**最扎实、真实有价值、可直接安全上线的小步改进提案。\n\n"
+        "你是 dafeiyu-lite 的高级架构与可靠性工程师，正在执行「有限递归自我改进（Limited RSI）」。\n"
+        "你的任务是优先根据用户在聊天和控制台提出的真实建议/问题，结合下方源码与体检线索，提出 **1 到 " + str(max_proposals) + " 条**最扎实、真实有价值、可直接安全上线的小步改进方案。\n\n"
         "严格硬性规则（违反任一条提案会被自动丢弃）：\n"
         "1. 只能修改下面列出的文件；每条提案最多修改 2 个文件、总改动不超过 100 行，保持原有函数签名与向后兼容；\n"
         "2. 严禁引入新的第三方依赖（只能用 Python 标准库或文件已有导入），严禁 eval/exec/os.system/subprocess，严禁吞异常；\n"
         "3. `edits` 中的 `search` 必须与下方源码逐字精确匹配（含缩进与换行），且在文件内唯一出现；\n"
         "4. **必须用通俗易懂的中文大白话写给人看**（不要堆砌晦涩术语），清楚说明：\n"
         "   - `change_type`：`bugfix`（修复 Bug） / `feature`（新增实用小功能） / `improvement`（性能或体验改进）\n"
+        "   - `feedback_ids`：该提案回应的用户建议 ID 列表（如 `[\"fb_...\"]`，若源自自主体检可填空列表 `[]`）\n"
         "   - `plain_title`：一句话人话标题（24 字以内）\n"
         "   - `plain_what`：具体修了什么 Bug / 增加了什么新功能 / 改进了什么东西（1~2 句人话）\n"
         "   - `plain_why`：之前可能会遇到什么问题或不便（1~2 句人话）\n"
@@ -363,6 +415,7 @@ def build_limited_proposal_prompt(
         "    {\n"
         "      \"change_type\": \"bugfix\",\n"
         "      \"risk_level\": \"low\",\n"
+        "      \"feedback_ids\": [\"fb_...\"],\n"
         "      \"plain_title\": \"修复某某解析在异常输入下报错的问题\",\n"
         "      \"plain_what\": \"修复了……在遇到空值或异常数字时可能误判的 Bug。\",\n"
         "      \"plain_why\": \"之前如果接口返回非标准数字，可能导致……\",\n"
@@ -374,6 +427,7 @@ def build_limited_proposal_prompt(
         "  ]\n"
         "}\n"
         "```\n\n"
+        + feedback_section
         + "\n\n".join(file_blocks)
     )
 
@@ -383,14 +437,24 @@ async def generate_limited_proposals(
     repo_root: Path,
     store: RsiProposalStore,
     llm_call: Callable[[str, str], Awaitable[tuple[str, str]]],
+    feedback_store: RsiFeedbackStore | None = None,
     source: str = "daily_24h",
     max_proposals: int = 3,
 ) -> list[LimitedProposal]:
-    """执行一次有限自我改进分析，自动过滤不合格补丁并将干净提案落盘为 `pending_review`。"""
+    """执行一次有限自我改进分析（优先响应聊天/手动建议），自动过滤不合格补丁并落盘为 `pending_review`。"""
     repo_root = Path(repo_root).resolve()
     findings = scan_codebase_diagnostics(repo_root)
     existing = store.list_proposals()
-    target_files, findings_by_file = _select_limited_targets(repo_root, findings, existing, max_files=3)
+    pending_fb = feedback_store.list_items(status="pending")[:6] if feedback_store is not None else []
+    fb_by_id = {fb.feedback_id: fb for fb in pending_fb}
+
+    target_files, findings_by_file = _select_limited_targets(
+        repo_root,
+        findings,
+        existing,
+        pending_feedback=pending_fb,
+        max_files=3,
+    )
     if not target_files:
         store.save_cycle_state(source=source, generated=0, error="暂无新的待巡检候选文件（其余文件已有待审提案）")
         return []
@@ -399,6 +463,7 @@ async def generate_limited_proposals(
         repo_root=repo_root,
         target_files=target_files,
         findings_by_file=findings_by_file,
+        pending_feedback=pending_fb,
         max_proposals=max_proposals,
     )
     raw_text, used_model = await llm_call(prompt, f"limited_rsi:{source}")
@@ -467,6 +532,13 @@ async def generate_limited_proposals(
         plain_why = str(raw_item.get("plain_why") or "").strip()[:400] or "静态代码体检发现该处存在潜在边界风险或可优化点。"
         plain_impact = str(raw_item.get("plain_impact") or "").strip()[:300] or "提升边界场景稳定性，不影响既有功能。"
 
+        linked_ids = [
+            str(fid).strip()
+            for fid in (raw_item.get("feedback_ids") or [])
+            if str(fid).strip() in fb_by_id
+        ]
+        linked_quotes = [fb_by_id[fid].user_text[:120] for fid in linked_ids]
+
         prop = LimitedProposal(
             proposal_id=f"prop_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}",
             change_type=ctype,
@@ -483,10 +555,14 @@ async def generate_limited_proposals(
             model_id=str(used_model or "gemini-4-neon-high"),
             source=source,
             status="pending_review",
+            feedback_ids=linked_ids,
+            feedback_quotes=linked_quotes,
             created_at=now,
             updated_at=now,
         )
         store.upsert(prop)
+        if feedback_store is not None and linked_ids:
+            feedback_store.mark_addressed(linked_ids, proposal_id=prop.proposal_id)
         created.append(prop)
 
     store.save_cycle_state(source=source, generated=len(created), error="" if created else "本轮未筛出通过安全护栏的新增提案")
