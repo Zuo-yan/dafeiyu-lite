@@ -24,7 +24,7 @@ from .guardrails import RSI_PROTECTED_PREFIXES
 from .ledger import RsiLedger
 from .models import ProblemTicket
 from .patrol import PatrolLockError, _git_meta, run_rsi_patrol
-from .proposer import BUILTIN_META_POLICIES
+from .proposer import BUILTIN_META_POLICIES, CallablePatchProvider
 
 _SAFE_CANDIDATE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _VALID_SUITES = frozenset({"hard", "bench", "all"})
@@ -364,12 +364,25 @@ class RsiWebService:
 
         async def _worker() -> None:
             try:
-                async with AgyAcpPatchProvider(
-                    repo_root=self.repo_root,
-                    model_id=eff_model,
-                    timeout_sec=llm_timeout,
-                    sandbox_dir=self.out_dir / "agy_sandbox",
-                ) as provider:
+                backend = getattr(self.hub, "backend", None)
+                complete_text = getattr(backend, "complete_text", None)
+                if callable(complete_text):
+                    # 复用主服务常驻 agy/codex 后端的独立作用域会话（零额外进程，省 ~230 MiB 内存）
+                    async def _hub_llm(prompt: str, purpose: str) -> tuple[str, str]:
+                        text, used_model, _lat, _usage = await complete_text(
+                            scope_key=f"rsi_code_lab:{purpose}",
+                            prompt_text=prompt,
+                            model_override=eff_model,
+                            timeout_sec=llm_timeout,
+                            reset_scope=True,
+                        )
+                        return str(text), str(used_model or eff_model or resolve_default_agy_model(self.repo_root))
+
+                    provider = CallablePatchProvider(
+                        _hub_llm,
+                        model_id=eff_model or resolve_default_agy_model(self.repo_root),
+                        purpose="webui_rsi",
+                    )
                     await run_rsi_patrol(
                         repo_root=self.repo_root,
                         out_dir=self.out_dir,
@@ -382,6 +395,25 @@ class RsiWebService:
                         save_local_branch=eff_branch,
                         test_timeout_sec=test_timeout,
                     )
+                else:
+                    async with AgyAcpPatchProvider(
+                        repo_root=self.repo_root,
+                        model_id=eff_model,
+                        timeout_sec=llm_timeout,
+                        sandbox_dir=self.out_dir / "agy_sandbox",
+                    ) as provider:
+                        await run_rsi_patrol(
+                            repo_root=self.repo_root,
+                            out_dir=self.out_dir,
+                            db_path=self.db_path,
+                            tickets=chosen,
+                            overlays_by_ticket=chosen_overlays,
+                            provider=provider,
+                            meta_policy=policy,
+                            max_rounds=eff_rounds,
+                            save_local_branch=eff_branch,
+                            test_timeout_sec=test_timeout,
+                        )
             except asyncio.CancelledError:
                 self._last_error = "实验任务已取消"
                 raise

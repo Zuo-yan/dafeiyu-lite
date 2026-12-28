@@ -1,10 +1,21 @@
 {
-  "current_version": "0.51.5",
+  "current_version": "0.51.6",
   "releases": [
+    {
+      "version": "0.51.6",
+      "date": "2026-12-28",
+      "tag": "实验",
+      "title": "优化 RSI 控制台零额外进程复用主后端内存、修复本地候选分支导出与账本统计字段",
+      "highlights": [
+        "控制台发起 Code-RSI 沙箱实测时优先复用主服务常驻 agy/codex 后端的独立作用域会话（零额外子进程，在 952 MiB 小内存机器上节省约 230 MiB 内存并消除冷启动耗时）。",
+        "修复 Linux 上 save_local_branch 导出本地 rsi-candidate/* 候选分支时误访问 PosixPath.root 的边界 Bug，并补齐真实 Git 仓库回归测试。",
+        "修正 RSI 控制台账本元策略对比卡中 avg_accepted_diff_lines 字段读取，与 SQLite 账本聚合结果严格对齐。"
+      ]
+    },
     {
       "version": "0.51.5",
       "date": "2026-12-28",
-      "tag": "实验",
+      "tag": "功能",
       "title": "实验分支实装代码级 RSI 引擎、控制台独立 RSI 设置页与低峰定时巡检",
       "highlights": [
         "基于 v0.51.4 开设独立测试分支 test/rsi-code-lab，完整引入 dafeiyu_lite/rsi/ 代码级自我改进引擎（契约锁定、反自改静态安全护栏、隔离沙箱、7 层盲测评估门禁、SQLite 事务账本与恢复验证回滚控制器）。",

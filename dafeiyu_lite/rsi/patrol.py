@@ -254,8 +254,8 @@ def _save_candidate_to_local_branch(
     if check.returncode == 0:
         return branch_name
 
-    with SandboxWorkspace(repo_root, prefer_git_worktree=True) as sb:
-        if sb.root is None or not (sb.root / ".git").exists():
+    with SandboxWorkspace(repo_root, prefer_git_worktree=True) as sb_root:
+        if not sb_root or not (sb_root / ".git").exists():
             return ""
         steps = [
             ["git", "checkout", "-b", branch_name],
@@ -271,7 +271,7 @@ def _save_candidate_to_local_branch(
             ],
         ]
         for cmd in steps:
-            proc = subprocess.run(cmd, cwd=str(sb.root), capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, cwd=str(sb_root), capture_output=True, text=True, check=False)
             if proc.returncode != 0:
                 return ""
     return branch_name

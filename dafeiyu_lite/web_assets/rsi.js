@@ -259,7 +259,8 @@ window.FishRsiLab = (() => {
         const total = Number(st.experiments_total || 0);
         const acc = Number(st.experiments_accepted || 0);
         const rate = total > 0 ? `${Math.round((acc / total) * 100)}%` : '-';
-        const avgDiff = st.avg_diff_lines ? `${Number(st.avg_diff_lines).toFixed(1)} 行` : '-';
+        const avgDiffVal = st.avg_accepted_diff_lines ?? st.avg_diff_lines;
+        const avgDiff = avgDiffVal ? `${Number(avgDiffVal).toFixed(1)} 行` : '-';
         cell.append(
           el('span', '', label),
           el('strong', 'tabular', `通过 ${acc}/${total} (${rate}) · 平均 Diff ${avgDiff}`)

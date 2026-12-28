@@ -619,6 +619,15 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
             )
 
             before_src = (repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8")
+            # 初始化真实 git 仓库以端到端验证 save_local_branch 导出本地 rsi-candidate/* 分支
+            import subprocess
+            for git_cmd in (
+                ["git", "init"],
+                ["git", "add", "."],
+                ["git", "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "init"],
+            ):
+                subprocess.run(git_cmd, cwd=str(repo), capture_output=True, check=True)
+
             async with AgyAcpPatchProvider(
                 repo_root=repo,
                 sandbox_dir=out_dir / "agy_sandbox",
@@ -631,6 +640,7 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     tickets=[ticket],
                     provider=provider,
                     max_rounds=1,
+                    save_local_branch=True,
                 )
 
             self.assertTrue(closed["flag"])
@@ -638,6 +648,7 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(seen_cfg["sandbox"], repo)
             self.assertEqual(summary.mode, "live")
             self.assertEqual(len(summary.accepted_candidates), 1)
+            self.assertTrue(summary.accepted_candidates[0]["local_branch"].startswith("rsi-candidate/patrol_t1-"))
             # 巡检严禁覆写运行中的源码工作区
             self.assertEqual((repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8"), before_src)
             self.assertTrue((out_dir / "last_patrol.json").is_file())
