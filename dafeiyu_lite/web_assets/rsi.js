@@ -132,6 +132,7 @@ window.FishRsiLab = (() => {
     if ($('rsi-max-rounds')) $('rsi-max-rounds').value = String(s.max_rounds ?? 2);
     if ($('rsi-llm-timeout')) $('rsi-llm-timeout').value = String(s.llm_timeout_sec ?? 180);
     if ($('rsi-test-timeout')) $('rsi-test-timeout').value = String(s.test_timeout_sec ?? 90);
+    if ($('rsi-collect-chat')) $('rsi-collect-chat').checked = s.collect_from_chat !== false;
     if ($('rsi-save-branch')) $('rsi-save-branch').checked = !!s.save_local_branch;
 
     const ticketSel = $('rsi-ticket-select');
@@ -180,24 +181,23 @@ window.FishRsiLab = (() => {
     } else if (data.last_error) {
       stageBar.textContent = `最近一次运行提示：${data.last_error}`;
     } else if (cycle.last_cycle_at) {
-      const nextText = cycle.next_cycle_at ? ` · 下次自动巡检：${fmtTs(cycle.next_cycle_at)}` : '';
-      stageBar.textContent = `最近一轮有限自我改进：${fmtTs(cycle.last_cycle_at)}（生成 ${cycle.last_cycle_generated || 0} 条提案）${nextText}`;
+      const nextText = cycle.next_cycle_at ? ` · 下次自动改进：${fmtTs(cycle.next_cycle_at)}` : '';
+      stageBar.textContent = `最近一轮有限自我改进：${fmtTs(cycle.last_cycle_at)}（生成 ${cycle.last_cycle_generated || 0} 条待确认方案）${nextText}`;
     } else {
-      stageBar.textContent = '有限自我改进已就绪：点击「立即生成本轮人话提案」即可由最强模型审查源码并生成待你逐条审批的改进方案。';
+      stageBar.textContent = '有限自我改进已就绪：日常聊天会自动收集你的改进要求，你也可以在右侧直接提建议，点击「立即进行改进」即可生成方案。';
     }
     panel.append(stageBar);
 
     const grid = el('div', 'updater-status-grid');
     const pendingCnt = cycle.pending_count ?? 0;
     const deployedCnt = cycle.deployed_count ?? 0;
-    const findingsCount = data.findings?.count ?? 0;
-    const highCount = data.findings?.by_severity?.high ?? 0;
+    const fbPendingCnt = cycle.pending_feedback_count ?? 0;
 
     const kpis = [
-      ['待你确认提案', `${pendingCnt} 条`],
+      ['待处理建议/问题', `${fbPendingCnt} 条`],
+      ['待你确认方案', `${pendingCnt} 条`],
       ['已测试上线', `${deployedCnt} 条`],
       ['当前推理模型', data.resolved_model || 'gemini-4-neon-high'],
-      ['静态体检信号', `${findingsCount} 条（高危 ${highCount}）`],
     ];
     for (const [label, value] of kpis) {
       const cell = el('div', 'updater-kv');
@@ -241,8 +241,8 @@ window.FishRsiLab = (() => {
 
     if (!filtered.length) {
       const msg = proposalFilter === 'pending'
-        ? '目前没有待确认的改进提案。点击上方「立即生成本轮人话提案」，或等待 24 小时自动巡检生成。'
-        : (proposalFilter === 'deployed' ? '还没有已上线的有限自我改进记录。' : '暂无历史提案记录。');
+        ? '目前没有待确认的改进方案。可以先在右侧写下建议或问题，然后点上方「立即进行改进」。'
+        : (proposalFilter === 'deployed' ? '还没有已上线的有限自我改进记录。' : '暂无历史改进记录。');
       box.append(el('div', 'empty-state', msg));
       return;
     }
@@ -257,13 +257,20 @@ window.FishRsiLab = (() => {
       titleWrap.append(
         el('span', typeCls, p.change_type_label || p.change_type),
         el('span', stCls, stLabel),
-        el('span', 'badge', p.risk_label || '低风险'),
-        el('strong', 'rsi-proposal-title', p.plain_title)
+        el('span', 'badge', p.risk_label || '低风险')
       );
+      if ((p.feedback_quotes || []).length) {
+        titleWrap.append(el('span', 'badge warn', '回应你的建议'));
+      }
+      titleWrap.append(el('strong', 'rsi-proposal-title', p.plain_title));
 
       const meta = el('span', 'muted tabular rsi-proposal-time', `${p.model_id || '-'} · ${fmtTs(p.created_at)}`);
       head.append(titleWrap, meta);
       card.append(head);
+
+      if ((p.feedback_quotes || []).length) {
+        card.append(el('div', 'rsi-quote-banner', `对应你的建议：「${p.feedback_quotes[0]}」`));
+      }
 
       const explain = el('div', 'rsi-plain-explain');
       for (const [k, v] of [
@@ -464,6 +471,41 @@ window.FishRsiLab = (() => {
     }
   }
 
+  function renderFeedback(data) {
+    const box = $('rsi-feedback-list');
+    if (!box) return;
+    box.replaceChildren();
+    const items = (data.feedback || []).filter(x => x.status !== 'ignored');
+    if (!items.length) {
+      box.append(el('div', 'empty-state', '暂无待处理的建议或问题。日常聊天中向大肥鱼提需求会自动收集到这里，也可以直接在上方填写。'));
+      return;
+    }
+    for (const f of items.slice(0, 15)) {
+      const card = el('article', 'rsi-fb-card' + (f.status === 'addressed' ? ' is-addressed' : ''));
+      const head = el('div', 'row-between rsi-fb-head');
+      const badges = el('div', 'rsi-item-title-wrap');
+      const catCls = TYPE_BADGE_CLS[f.category] || 'badge';
+      badges.append(
+        el('span', catCls, f.category_label || f.category),
+        el('span', 'badge', f.channel_label || f.channel),
+        el('span', f.status === 'addressed' ? 'badge ok' : 'badge warn', f.status === 'addressed' ? '已生成方案' : '待改进')
+      );
+      head.append(badges);
+      if (f.status === 'pending') {
+        const ign = el('button', 'btn btn-ghost btn-sm', '忽略');
+        ign.type = 'button';
+        ign.addEventListener('click', () => ignoreFeedbackItem(f.feedback_id));
+        head.append(ign);
+      }
+      card.append(head);
+      card.append(el('p', 'rsi-fb-text', f.user_text));
+      const metaParts = [fmtTs(f.created_at)];
+      if ((f.hint_files || []).length) metaParts.push(`关联：${f.hint_files.join(', ')}`);
+      card.append(el('div', 'rsi-item-meta tabular', metaParts.join(' · ')));
+      box.append(card);
+    }
+  }
+
   function render(data) {
     snapshot = data;
     updateNavBadge(data);
@@ -471,6 +513,7 @@ window.FishRsiLab = (() => {
     renderStatusPanel(data);
     syncForm(data);
     renderProposals(data);
+    renderFeedback(data);
     renderCandidates(data);
     renderLedgerAndFindings(data);
     if (data.running) ensurePoll();
@@ -515,10 +558,50 @@ window.FishRsiLab = (() => {
         body: JSON.stringify({ max_proposals: 3 }),
       });
       if (res.status) render(res.status);
-      showToast(`已启动本轮有限自我改进分析（模型 ${res.active_task?.model_id || 'Neon-High'}），完成后会自动展示人话提案`, 'success');
+      showToast(`已启动本轮改进（模型 ${res.active_task?.model_id || 'Neon-High'}），完成后会自动展示待确认方案`, 'success');
     } catch (err) {
-      showToast('生成提案失败：' + err.message, 'error');
+      showToast('启动改进失败：' + err.message, 'error');
       if (btn && !snapshot?.running) btn.disabled = false;
+    }
+  }
+
+  async function submitManualFeedback(e) {
+    e.preventDefault();
+    const input = $('rsi-feedback-input');
+    const cat = $('rsi-feedback-category')?.value || 'improvement';
+    const text = (input?.value || '').trim();
+    if (!text) {
+      showToast('请先写下想改进的内容或遇到的问题', 'warn');
+      input?.focus();
+      return;
+    }
+    const btn = $('btn-rsi-feedback-add');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/rsi/feedback', {
+        method: 'POST',
+        body: JSON.stringify({ text, category: cat }),
+      });
+      if (input) input.value = '';
+      if (res.status) render(res.status);
+      showToast('已记入建议与问题箱，点「立即进行改进」会优先为你处理', 'success');
+    } catch (err) {
+      showToast('提交建议失败：' + err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function ignoreFeedbackItem(fid) {
+    try {
+      const res = await api(`/api/rsi/feedback/${encodeURIComponent(fid)}/ignore`, {
+        method: 'POST',
+        body: '{}',
+      });
+      if (res.status) render(res.status);
+      showToast('已忽略该条建议', 'success');
+    } catch (err) {
+      showToast('操作失败：' + err.message, 'error');
     }
   }
 
@@ -661,6 +744,7 @@ window.FishRsiLab = (() => {
     $('btn-rsi-scan')?.addEventListener('click', runScan);
     $('btn-rsi-run')?.addEventListener('click', runLiveExperiment);
     $('btn-rsi-refresh')?.addEventListener('click', () => load(false));
+    $('rsi-feedback-form')?.addEventListener('submit', submitManualFeedback);
 
     $('rsi-proposal-filters')?.addEventListener('click', e => {
       const btn = e.target.closest('[data-rsi-filter]');
@@ -679,6 +763,7 @@ window.FishRsiLab = (() => {
         max_rounds: Number($('rsi-max-rounds')?.value || 2),
         llm_timeout_sec: Number($('rsi-llm-timeout')?.value || 180),
         test_timeout_sec: Number($('rsi-test-timeout')?.value || 90),
+        collect_from_chat: !!$('rsi-collect-chat')?.checked,
         save_local_branch: !!$('rsi-save-branch')?.checked,
       });
     });

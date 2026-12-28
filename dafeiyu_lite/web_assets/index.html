@@ -2498,7 +2498,7 @@
           <div id="rsi-status-panel" class="updater-panel" aria-live="polite"></div>
 
           <div class="rsi-primary-actions">
-            <button id="btn-rsi-propose" class="btn btn-primary" type="button" disabled>立即生成本轮人话提案</button>
+            <button id="btn-rsi-propose" class="btn btn-primary" type="button" disabled>立即进行改进</button>
             <button id="btn-rsi-scan" class="btn btn-secondary" type="button">仅运行静态体检</button>
             <button id="btn-rsi-refresh" class="btn btn-ghost" type="button">刷新状态</button>
           </div>
@@ -2534,6 +2534,7 @@
                   <input id="rsi-test-timeout" class="input tabular" type="number" min="30" max="240" step="10" value="90" required>
                 </label>
                 <div class="updater-wide updater-flags">
+                  <label class="mem-pin-check"><input type="checkbox" id="rsi-collect-chat" checked>自动从主人聊天中收集 Bug 反馈、功能愿望与改进建议（仅收主人发言，防群聊注入）</label>
                   <label class="mem-pin-check"><input type="checkbox" id="rsi-save-branch" checked>高级沙箱 7 门禁通过后同时写入本地 <code>rsi-candidate/*</code> 候选分支（绝不自动 push）</label>
                 </div>
                 <div class="updater-wide">
@@ -2541,7 +2542,7 @@
                   <div id="rsi-protected-chips" class="updater-verify-chips"></div>
                 </div>
                 <div class="updater-wide updater-actions-row">
-                  <button class="btn btn-primary" type="submit">保存 RSI 设置</button>
+                  <button class="btn btn-primary" type="submit">保存设置</button>
                   <button class="btn btn-ghost" type="button" id="rsi-cancel">放弃修改</button>
                 </div>
               </fieldset>
@@ -2549,22 +2550,47 @@
           </details>
         </section>
 
-        <section class="card" aria-labelledby="rsi-proposals-title">
-          <div class="card-header">
-            <div>
-              <h2 id="rsi-proposals-title" class="card-title">有限自我改进提案（逐条确认上线）</h2>
-              <p class="card-desc">每条用人话说明修了什么 Bug、加了什么功能或改进了什么；只有你点「同意并测试上线」，才会先在隔离沙箱跑全套测试，全绿后备份上线。</p>
+        <div class="rsi-workbench">
+          <section class="card rsi-proposals-col" aria-labelledby="rsi-proposals-title">
+            <div class="card-header">
+              <div>
+                <h2 id="rsi-proposals-title" class="card-title">有限自我改进方案（逐条确认上线）</h2>
+                <p class="card-desc">用人话写明修了什么 Bug、加了什么功能或改进了什么；只有点「同意并测试上线」，才会先在隔离沙箱跑全套测试，全绿后备份上线。</p>
+              </div>
+              <div id="rsi-proposal-filters" class="rsi-filter-pills" role="group" aria-label="筛选提案状态">
+                <button type="button" class="filter-pill active" data-rsi-filter="pending">待确认</button>
+                <button type="button" class="filter-pill" data-rsi-filter="deployed">已上线</button>
+                <button type="button" class="filter-pill" data-rsi-filter="all">全部</button>
+              </div>
             </div>
-            <div id="rsi-proposal-filters" class="rsi-filter-pills" role="group" aria-label="筛选提案状态">
-              <button type="button" class="filter-pill active" data-rsi-filter="pending">待确认</button>
-              <button type="button" class="filter-pill" data-rsi-filter="deployed">已上线</button>
-              <button type="button" class="filter-pill" data-rsi-filter="all">全部</button>
+            <div id="rsi-proposals-list" class="rsi-list">
+              <div class="empty-state">正在读取改进方案…</div>
             </div>
-          </div>
-          <div id="rsi-proposals-list" class="rsi-list">
-            <div class="empty-state">正在读取改进提案…</div>
-          </div>
-        </section>
+          </section>
+
+          <aside class="card rsi-feedback-col" aria-labelledby="rsi-feedback-title">
+            <div class="card-header">
+              <div>
+                <h2 id="rsi-feedback-title" class="card-title">建议与问题箱</h2>
+                <p class="card-desc">自动收集你在聊天中提到的改进要求，也可以直接在这里写下新想法或遇到的 Bug，点「立即进行改进」时会优先处理。</p>
+              </div>
+            </div>
+            <form id="rsi-feedback-form" class="rsi-feedback-form" autocomplete="off">
+              <div class="rsi-feedback-row">
+                <select id="rsi-feedback-category" class="select" aria-label="建议类型">
+                  <option value="bugfix">反馈 Bug</option>
+                  <option value="feature">想要新功能</option>
+                  <option value="improvement" selected>体验与改进建议</option>
+                </select>
+                <button id="btn-rsi-feedback-add" class="btn btn-primary btn-sm" type="submit">提交建议</button>
+              </div>
+              <textarea id="rsi-feedback-input" class="input rsi-feedback-textarea" rows="3" maxlength="400" placeholder="例如：提醒时间说「两小时半后」偶尔没识别到，帮我修一下；或者：希望查天气时顺便提醒带不带伞…"></textarea>
+            </form>
+            <div id="rsi-feedback-list" class="rsi-list">
+              <div class="empty-state">暂无待处理的聊天建议或问题</div>
+            </div>
+          </aside>
+        </div>
 
         <section class="card" aria-labelledby="rsi-advanced-title">
           <div class="card-header">
