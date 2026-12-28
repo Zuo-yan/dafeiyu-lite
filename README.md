@@ -1,6 +1,6 @@
 # 大肥鱼轻量单服务版 (`dafeiyu-lite`)
 
-- **当前版本**：`0.53.0`
+- **当前版本**：`0.53.1`
 - **默认主后端与模型**：`agy_acp` / `gemini-4-neon-low`（支持在 WebUI 运行时热切换 `Google AI Plan` 与 `OpenAI GPT Plan`）
 - **内置控制台**：`http://127.0.0.1:18080/`（默认仅监听本机回环，通过 SSH 隧道或可选 Caddy Unix Socket 鉴权代理访问）
 
@@ -8,7 +8,7 @@
 
 ---
 
-## 1. 核心能力 (`v0.53.0`)
+## 1. 核心能力 (`v0.53.1`)
 
 1. **双官方协议后端运行时热切换（Google AI Plan / OpenAI GPT Plan）**：
    - `agy_acp`（Google AI Plan · 官方 `agy acp --stdio`）：动态发现并按家族分组展示 Gemini 4（Neon / Carbon / Hydrogen）与 Claude 5.5（Sonnet / Opus）模型，自动过滤 Orchestrator 调度模型，支持三级容灾模型路由保护（按池配额跳过 + 熔断冷却 + 控制面超时进程自愈重启 + 推理超时即时 cancel 交棒），同屏展示 Gemini 与 Claude & GPT 双池订阅配额及重置倒计时；
@@ -35,6 +35,15 @@
    - 仅驱动未修改官方二进制，绝不提取/反代 OAuth Token；WebUI 默认仅监听 `127.0.0.1`，公网反代需开启 scrypt 会话鉴权、同源写保护与请求频控（已登录会话可正常使用网页试聊沙箱）；
    - 开启 `strict_tos_mode` 时，私聊与群聊 `@` 硬性仅响应已绑定主人账号；
    - 每轮按双方所在时区计算当地时间和时差，自动处理夏令时。支持公历、农历节日和自定义纪念日，默认在当天主人发来消息时自然祝贺，按日防重。
+
+### RSI 有限自我改进（测试分支）
+
+首次启用后默认等待 24 小时，重启会保留原计划。控制台可以调整间隔或手动生成方案。完全递归模式尚未开放。
+
+- 聊天建议默认仅收集已验证主人的可保存文本。临时试聊、引用、间接输入、明确拒绝记录或包含敏感信息的内容会跳过。每轮只处理一个来源中的一个会话，手动建议单独处理。
+- 逐条查看代码差异并确认后，系统在隔离副本中运行编译和匹配的回归测试。没有合适的测试、源码已变化或激活账本不可用时，停止应用并给出原因。滚动 24 小时默认最多激活 4 次，撤回不返还次数。
+- 撤回前会校验全部备份和当前文件。若同一文件还有更新，请先处理后续改动。暂停改进后仍可安全撤回。受管部署通过独立的 systemd 服务检查重启结果，启动失败时只尝试一次针对本提案的恢复。未自动重启时请核实服务是否已加载新文件。
+- 高级实验按任务执行额外的隐藏用例或性能基准。模拟故障只保留实验报告。真实候选可导出为经过验证的本地分支，不会自动推送 GitHub。
 
 ### 上下文与用量
 
@@ -144,8 +153,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_local.ps1
 # 运行离线单元测试（历史导入用例自动生成临时数据）
 python -m unittest discover -s tests -v
 
-# 扫码会话回归测试（Node.js 18+，无需安装 npm 依赖）
-node --test tests/qr_sessions.test.cjs
+# 扫码会话与状态显示回归（Node.js 18+，无需安装 npm 依赖）
+node --test tests/qr_sessions.test.cjs tests/live_status.test.cjs
+
+# RSI 控制台交互回归（测试环境需 Playwright 和 Chromium、Chrome 或 Edge）
+python tests/check_rsi_console.py
 
 # 若你在生产环境调整了表情包标签/新增了表情包，可只读导出刷新种子清单：
 python scripts/export_sticker_manifest.py runtime/dafeiyu_lite.sqlite3 > data/stickers_manifest.json
