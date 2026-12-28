@@ -6,6 +6,7 @@ import datetime
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -16,7 +17,9 @@ from dafeiyu_lite.decision_client import PreflightDecision
 from dafeiyu_lite.embedding_client import EmbeddingResult
 from dafeiyu_lite.guardrails import QuotaSnapshot
 from dafeiyu_lite.memory_cues import is_trivial_chitchat
-from dafeiyu_lite.persona import build_delta_turn_prompt, build_turn_prompt, load_reply_schema
+from dafeiyu_lite.persona import (
+    build_delta_turn_prompt, build_turn_prompt, load_reply_schema, sticker_prompt_signature,
+)
 from dafeiyu_lite.runtime_hub import RuntimeHub
 from dafeiyu_lite.spacetime import build_compact_spacetime_note, build_spacetime_note
 from dafeiyu_lite.storage import MemoryRecord, StickerRecord
@@ -264,6 +267,33 @@ class MemoryPhase1Tests(unittest.IsolatedAsyncioTestCase):
         ).prompt_text
         self.assertLess(len(delta), 220)
         self.assertIn("沿用上轮候选", delta)
+
+    def test_delta_uses_only_current_candidates_and_notices_edited_scenes(self) -> None:
+        laugh = StickerRecord(
+            id=1, alias="大笑", file_name="one.gif", fmt="gif", legacy_id=None,
+            is_exclusive=True, tags="笑", scene="听到笑话", description="",
+            enabled=True, usage_count=0, last_used_at=0, created_at=1,
+        )
+        wink = replace(laugh, id=2, alias="眨眼", tags="打趣", scene="旧场景")
+        gone = replace(laugh, id=3, alias="被移除")
+        current = [laugh, replace(wink, scene="熟人玩梗"), replace(gone, id=4, alias="鼓掌", scene="祝贺")]
+        previous = sticker_prompt_signature("normal", [laugh, wink, gone])
+
+        def delta(signature, mode="normal"):
+            return build_delta_turn_prompt(
+                schema={}, scope_type="private", sender_label="主人", is_owner=True,
+                current_text="真有意思", available_stickers=current, sticker_mode=mode,
+                previous_stickers_sig=signature,
+            ).prompt_text
+
+        text = delta(previous)
+        self.assertIn("大笑、眨眼（打趣｜熟人玩梗）、鼓掌（笑｜祝贺）", text)
+        for omitted in ("听到笑话", "旧场景", "被移除"):
+            self.assertNotIn(omitted, text)
+        self.assertNotIn("鼓掌", delta(previous, "blocked"))
+        self.assertIn("软冷却", delta(previous, "soft_cooldown"))
+        for unknown in ("", "legacy", sticker_prompt_signature("blocked", current)):
+            self.assertIn("听到笑话", delta(unknown))
 
     def test_agy_backend_delta_state_tracking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

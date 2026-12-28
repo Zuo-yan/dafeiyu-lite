@@ -71,7 +71,7 @@ from .integrations import IntegrationContext, IntegrationHost, IntegrationManage
 from .memory_lifecycle import ContextCompactor, MemoryConsolidator, MemoryReconciler, pick_compaction_model
 from .persona import (
     PromptBundle, _extract_json_object, build_continuation_prompt, build_delta_turn_prompt,
-    build_turn_prompt, extract_mood_op, load_persona_text, load_reply_schema,
+    build_turn_prompt, extract_mood_op, load_persona_text, load_reply_schema, sticker_prompt_signature,
 )
 from .backends.base import ReplyResult
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
@@ -3266,10 +3266,7 @@ class RuntimeHub:
                     else:
                         life_hash = "empty"
                     eff_sticker_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")
-                    stickers_sig = content_sha1(repr((eff_sticker_mode, [
-                        (item.alias, item.tags, item.scene) if isinstance(item, StickerRecord) else str(item)
-                        for item in candidates
-                    ])))
+                    stickers_sig = sticker_prompt_signature(eff_sticker_mode, candidates)
                     # 仅成功的生成可以复用。超时或任务取消后，下一次必须重新发送完整上下文。
                     reset_prompt = preview or self._prompt_scopes.pop(backend_scope, None) != persona_hash
                     if not reset_prompt and isinstance(self.backend, WindowBackend):
@@ -3396,6 +3393,7 @@ class RuntimeHub:
                                 allow_sticker=allow_sticker,
                                 sticker_mode=sticker_mode,
                                 reuse_stickers=reuse_stickers,
+                                previous_stickers_sig=delta_state.get("stickers_sig") or "",
                                 runtime_context_note=delta_runtime_note,
                                 spacetime_note=delta_spacetime,
                                 allow_native_web_search=allow_native_search,

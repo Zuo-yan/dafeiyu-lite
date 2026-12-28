@@ -146,6 +146,25 @@ def _episode_section(
     return title + "\n" + sep.join(blocks), marks
 
 
+def _sticker_label(item: StickerRecord | str) -> str:
+    if not isinstance(item, StickerRecord):
+        return str(item)
+    hint = "｜".join(p for p in (item.tags, item.scene) if p)
+    return f"{item.alias}（{hint}）" if hint else item.alias
+
+
+def sticker_prompt_signature(mode: str, items: Iterable[StickerRecord | str]) -> str:
+    """只保存本轮候选的逐条摘要。换窗、禁发、冷却后不从更早轮次拼接旧候选。"""
+    if mode == "blocked":
+        return mode
+    return ":".join([mode, *(_sticker_digest(item) for item in items)])
+
+
+def _sticker_digest(item: StickerRecord | str) -> str:
+    fields = (item.alias, item.tags, item.scene) if isinstance(item, StickerRecord) else str(item)
+    return hashlib.sha256(repr(fields).encode("utf-8")).hexdigest()
+
+
 def build_turn_prompt(
     *,
     persona_text: str,
@@ -369,14 +388,7 @@ def build_turn_prompt(
 
     effective_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")
     if effective_mode != "blocked":
-        sticker_labels: list[str] = []
-        for item in available_stickers:
-            if isinstance(item, StickerRecord):
-                hint_parts = [p for p in (item.tags, item.scene) if p]
-                hint = "｜".join(hint_parts)
-                sticker_labels.append(f"{item.alias}（{hint}）" if hint else item.alias)
-            else:
-                sticker_labels.append(str(item))
+        sticker_labels = [_sticker_label(item) for item in available_stickers]
         stickers_str = "、".join(sticker_labels) if sticker_labels else "（无）"
         if effective_mode == "soft_cooldown":
             sticker_rule = "表情包（软冷却）：默认留空\"\"，仅情绪张力极强且绝配名场面时破例选1张。"
@@ -418,6 +430,7 @@ def build_delta_turn_prompt(
     allow_sticker: bool = True,
     sticker_mode: str = "normal",
     reuse_stickers: bool = False,
+    previous_stickers_sig: str = "",
     runtime_context_note: str = "",
     spacetime_note: str = "",
     allow_native_web_search: bool = False,
@@ -503,18 +516,22 @@ def build_delta_turn_prompt(
         else:
             lines.append("【表情包】沿用上轮候选（默认留空\"\"）。")
     else:
-        stk_labels = []
+        # 相邻两轮常只替换一张候选。完整列出允许的别名，仅为新增或改动的图片补充场景。
+        previous = set(previous_stickers_sig.split(":")[1:])
+        labels = []
+        reused = False
         for item in available_stickers:
-            if isinstance(item, StickerRecord):
-                hint = "｜".join(p for p in (item.tags, item.scene) if p)
-                stk_labels.append(f"{item.alias}（{hint}）" if hint else item.alias)
+            if previous and isinstance(item, StickerRecord) and _sticker_digest(item) in previous:
+                labels.append(item.alias)
+                reused = True
             else:
-                stk_labels.append(str(item))
-        stk_str = "、".join(stk_labels) if stk_labels else "（无）"
+                labels.append(_sticker_label(item))
+        stk_str = "、".join(labels) or "（无）"
+        hint_rule = "未注场景沿用上轮" if reused else "按括号内场景"
         if eff_mode == "soft_cooldown":
-            lines.append(f"【表情包·软冷却】默认留空\"\"，按括号内场景，绝配才选1张：{stk_str}")
+            lines.append(f'【表情包·软冷却】默认留空""，{hint_rule}，绝配才选1张。仅限：{stk_str}')
         else:
-            lines.append(f"【表情包】默认留空\"\"，按括号内场景，贴合时选1张：{stk_str}")
+            lines.append(f'【表情包】默认留空""，{hint_rule}，贴合时选1张。仅限：{stk_str}')
 
     flags: list[str] = []
     if not allow_memory_write:
