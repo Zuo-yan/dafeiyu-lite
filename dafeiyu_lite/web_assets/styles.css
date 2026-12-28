@@ -9720,6 +9720,113 @@ html[data-theme="dark"] #quick-nav {
 }
 
 /* ==================== Code-RSI 递归自我改进页面 ==================== */
+.rsi-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 12px;
+}
+.rsi-mode-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--md-sys-color-surface-container-lowest);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rsi-mode-card.is-active {
+  border-color: var(--accent);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+.rsi-mode-card.is-locked {
+  opacity: 0.7;
+  border-style: dashed;
+}
+.rsi-mode-head {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rsi-mode-title {
+  font-size: 14px;
+}
+.rsi-mode-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-soft);
+}
+.rsi-mode-card.is-active .rsi-mode-desc {
+  color: var(--md-sys-color-on-primary-container);
+  opacity: 0.9;
+}
+.rsi-primary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.rsi-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rsi-proposal-card {
+  gap: 10px;
+}
+.rsi-proposal-title {
+  font-size: 15px;
+  color: var(--text);
+}
+.rsi-proposal-time {
+  font-size: 12px;
+}
+.rsi-plain-explain {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--border);
+}
+.rsi-plain-line {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.rsi-plain-key {
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.rsi-plain-val {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.rsi-proposal-foot {
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.rsi-test-ok-box {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--md-sys-color-secondary-container);
+  border: 1px solid var(--border);
+  color: var(--md-sys-color-on-secondary-container);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.rsi-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 14px;
+}
 #rsi-fields {
   min-width: 0;
   display: grid;
@@ -9845,9 +9952,14 @@ html[data-theme="dark"] #quick-nav {
   color: var(--text);
 }
 @container (max-width: 600px) {
+  .rsi-mode-grid,
   #rsi-fields,
   .rsi-meta-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .rsi-plain-line {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
   }
 }
 

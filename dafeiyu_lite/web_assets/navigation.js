@@ -39,9 +39,9 @@
     ['guardrails', 'QQ 官方接口', 'gr-qq-private-ms', '私聊 群聊 回复 正在输入'],
     ['integrations', '已安装的拓展', 'int-catalog-filters', '已安装 插件 连接'],
     ['changelog', 'GitHub 仓库同步', 'updater-title', '自动同步 自动更新 自动部署 回滚 升级'],
-    ['rsi', 'RSI 策略与沙箱实测', 'rsi-card-title', '递归自我改进 元策略 巡检 体检 门禁'],
-    ['rsi', '已验证候选补丁', 'rsi-candidates-title', 'diff 补丁 分支 审阅'],
-    ['rsi', '实验账本与静态体检', 'rsi-ledger-title', 'ledger m0 m1 统计 发现'],
+    ['rsi', '有限自我改进与 24 小时巡检', 'rsi-card-title', '递归自我改进 有限 完全 元策略 巡检 体检 门禁'],
+    ['rsi', '待确认改进提案（人话审批）', 'rsi-proposals-title', '提案 同意 测试 上线 回滚 bug 新功能'],
+    ['rsi', '沙箱基准实验与账本审计', 'rsi-advanced-title', 'ledger m0 m1 统计 发现 diff'],
   ].map(([tab, title, target, aliases, subtab]) => ({
     tab, title, target, subtab, search: [title, aliases, COVER_COPY[tab][0]].join(' ').toLowerCase(),
   }));

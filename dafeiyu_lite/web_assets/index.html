@@ -2479,45 +2479,45 @@
         </div>
       </section>
 
-      <!-- ==================== 8. RSI 递归自我改进 ==================== -->
+      <!-- ==================== 8. 递归自我改进 ==================== -->
       <section id="tab-rsi" class="tab-panel">
         <section class="card updater-card" aria-labelledby="rsi-card-title">
           <div class="card-header">
             <div>
               <h2 id="rsi-card-title" class="card-title">Code-RSI 递归自我改进</h2>
-              <p id="rsi-summary" class="card-desc">正在读取 Code-RSI 状态与账本…</p>
+              <p id="rsi-summary" class="card-desc">正在读取自我改进模式与 24 小时巡检状态…</p>
             </div>
             <label class="toggle-switch">
-              <input id="rsi-enabled" type="checkbox" role="switch" aria-label="启用 Code-RSI 递归自我改进" disabled>
+              <input id="rsi-enabled" type="checkbox" role="switch" aria-label="启用递归自我改进" disabled>
               <span class="toggle-slider"></span>
             </label>
           </div>
 
+          <div id="rsi-mode-cards" class="rsi-mode-grid" role="group" aria-label="自我改进模式"></div>
+
           <div id="rsi-status-panel" class="updater-panel" aria-live="polite"></div>
 
-          <div class="rsi-run-toolbar">
-            <label class="field rsi-ticket-field">选择隔离沙箱实验任务单
-              <select id="rsi-ticket-select" class="select"></select>
-            </label>
-            <div class="rsi-toolbar-btns">
-              <button id="btn-rsi-run" class="btn btn-primary" type="button" disabled>发起沙箱实测</button>
-              <button id="btn-rsi-scan" class="btn btn-secondary" type="button">运行静态体检</button>
-              <button id="btn-rsi-refresh" class="btn btn-ghost" type="button">刷新</button>
-            </div>
+          <div class="rsi-primary-actions">
+            <button id="btn-rsi-propose" class="btn btn-primary" type="button" disabled>立即生成本轮人话提案</button>
+            <button id="btn-rsi-scan" class="btn btn-secondary" type="button">仅运行静态体检</button>
+            <button id="btn-rsi-refresh" class="btn btn-ghost" type="button">刷新状态</button>
           </div>
 
-          <details class="updater-options" open>
-            <summary>RSI 策略与安全参数</summary>
+          <details class="updater-options">
+            <summary>策略、模型与安全参数</summary>
             <form id="rsi-form" autocomplete="off">
               <fieldset id="rsi-fields" disabled>
+                <label class="field">巡检间隔（小时，默认每 24 小时）
+                  <input id="rsi-interval-hours" class="input tabular" type="number" min="24" max="168" step="24" value="24" required>
+                </label>
+                <label class="field">推理模型（留空自动使用最强模型，如 Neon-High）
+                  <input class="input" id="rsi-model" list="rsi-model-datalist" placeholder="留空自动使用当前最强模型" spellcheck="false">
+                  <datalist id="rsi-model-datalist"></datalist>
+                </label>
                 <label class="field">元策略（Level-2 Meta-Policy）
                   <select class="select" id="rsi-policy"></select>
                 </label>
-                <label class="field">提案模型（留空跟随深思/主模型）
-                  <input class="input" id="rsi-model" list="rsi-model-datalist" placeholder="留空自动跟随当前模型" spellcheck="false">
-                  <datalist id="rsi-model-datalist"></datalist>
-                </label>
-                <label class="field">默认任务套件
+                <label class="field">默认实验套件
                   <select class="select" id="rsi-suite">
                     <option value="hard">Hard 高难套件（跨文件/多故障/盲定位）</option>
                     <option value="bench">基础套件（T1–T6 Bug/热点/抗注入）</option>
@@ -2528,13 +2528,13 @@
                   <input id="rsi-max-rounds" class="input tabular" type="number" min="1" max="4" step="1" value="2" required>
                 </label>
                 <label class="field">单轮模型推理超时（秒）
-                  <input id="rsi-llm-timeout" class="input tabular" type="number" min="30" max="300" step="10" value="120" required>
+                  <input id="rsi-llm-timeout" class="input tabular" type="number" min="30" max="300" step="10" value="180" required>
                 </label>
                 <label class="field">单门禁测试超时（秒）
                   <input id="rsi-test-timeout" class="input tabular" type="number" min="30" max="240" step="10" value="90" required>
                 </label>
                 <div class="updater-wide updater-flags">
-                  <label class="mem-pin-check"><input type="checkbox" id="rsi-save-branch" checked>7 门禁通过后同时写入本地 <code>rsi-candidate/*</code> 候选分支（绝不自动 push）</label>
+                  <label class="mem-pin-check"><input type="checkbox" id="rsi-save-branch" checked>高级沙箱 7 门禁通过后同时写入本地 <code>rsi-candidate/*</code> 候选分支（绝不自动 push）</label>
                 </div>
                 <div class="updater-wide">
                   <p class="card-desc">安全红线（不可自改受保护路径）：</p>
@@ -2549,41 +2549,61 @@
           </details>
         </section>
 
-        <section class="card" aria-labelledby="rsi-candidates-title">
+        <section class="card" aria-labelledby="rsi-proposals-title">
           <div class="card-header">
             <div>
-              <h2 id="rsi-candidates-title" class="card-title">已验证候选补丁</h2>
-              <p class="card-desc">仅展示通过契约、静态防作弊护栏、回归单测、盲测 Holdout 与成对微基准的补丁产物</p>
+              <h2 id="rsi-proposals-title" class="card-title">有限自我改进提案（逐条确认上线）</h2>
+              <p class="card-desc">每条用人话说明修了什么 Bug、加了什么功能或改进了什么；只有你点「同意并测试上线」，才会先在隔离沙箱跑全套测试，全绿后备份上线。</p>
+            </div>
+            <div id="rsi-proposal-filters" class="rsi-filter-pills" role="group" aria-label="筛选提案状态">
+              <button type="button" class="filter-pill active" data-rsi-filter="pending">待确认</button>
+              <button type="button" class="filter-pill" data-rsi-filter="deployed">已上线</button>
+              <button type="button" class="filter-pill" data-rsi-filter="all">全部</button>
             </div>
           </div>
-          <div id="rsi-candidates-list" class="rsi-list">
-            <div class="empty-state">正在读取候选补丁…</div>
+          <div id="rsi-proposals-list" class="rsi-list">
+            <div class="empty-state">正在读取改进提案…</div>
           </div>
         </section>
 
-        <section class="card" aria-labelledby="rsi-ledger-title">
+        <section class="card" aria-labelledby="rsi-advanced-title">
           <div class="card-header">
             <div>
-              <h2 id="rsi-ledger-title" class="card-title">实验账本与元策略对照</h2>
-              <p class="card-desc">SQLite WAL 事务账本记录每轮独立评测与 m0 / m1 跨任务归因统计</p>
+              <h2 id="rsi-advanced-title" class="card-title">沙箱基准实验与账本审计</h2>
+              <p class="card-desc">可选运行冻结基准任务单、审阅 7 门禁候选 Diff 与静态代码体检信号</p>
             </div>
           </div>
-          <div id="rsi-meta-compare" class="updater-status-grid rsi-meta-grid"></div>
-          <div id="rsi-experiments-list" class="rsi-log-list">
-            <div class="empty-state">正在读取账本…</div>
-          </div>
-        </section>
 
-        <section class="card" aria-labelledby="rsi-findings-title">
-          <div class="card-header">
-            <div>
-              <h2 id="rsi-findings-title" class="card-title">静态代码体检发现</h2>
-              <p class="card-desc">纯 AST 零模型开销扫描出的潜在 Bug 与热路径优化信号</p>
+          <div class="rsi-run-toolbar">
+            <label class="field rsi-ticket-field">高级：选择隔离沙箱基准任务单
+              <select id="rsi-ticket-select" class="select"></select>
+            </label>
+            <div class="rsi-toolbar-btns">
+              <button id="btn-rsi-run" class="btn btn-secondary" type="button" disabled>运行基准任务</button>
             </div>
           </div>
-          <div id="rsi-findings-list" class="rsi-log-list">
-            <div class="empty-state">正在读取体检结果…</div>
-          </div>
+
+          <details class="updater-options">
+            <summary>已验证候选补丁与实验账本</summary>
+            <div class="rsi-subblock">
+              <div id="rsi-candidates-list" class="rsi-list">
+                <div class="empty-state">暂无基准候选补丁</div>
+              </div>
+              <div id="rsi-meta-compare" class="updater-status-grid rsi-meta-grid"></div>
+              <div id="rsi-experiments-list" class="rsi-log-list">
+                <div class="empty-state">正在读取账本…</div>
+              </div>
+            </div>
+          </details>
+
+          <details class="updater-options">
+            <summary>静态代码体检发现</summary>
+            <div class="rsi-subblock">
+              <div id="rsi-findings-list" class="rsi-log-list">
+                <div class="empty-state">正在读取体检结果…</div>
+              </div>
+            </div>
+          </details>
         </section>
       </section>
     </main>
