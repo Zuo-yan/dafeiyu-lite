@@ -34,6 +34,11 @@ from dafeiyu_lite.self_updater import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _write_lf(path: Path, text: str) -> None:
+    """统一写 LF 换行，确保 Windows 测试夹具与隔离暂存仓 Git 配置一致。"""
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
 def _git(args: list[str], cwd: Path) -> str:
     proc = subprocess.run(
         ["git", *args],
@@ -61,41 +66,38 @@ def _init_sample_upstream_and_live(base_tmp: Path) -> tuple[Path, Path, Path]:
     _git(["remote", "add", "origin", str(bare_repo)], author_repo)
 
     # v1.0.0 初始代码
-    (author_repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _write_lf(author_repo / "VERSION", "1.0.0\n")
     (author_repo / "dafeiyu_lite").mkdir()
-    (author_repo / "dafeiyu_lite" / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
-    (author_repo / "dafeiyu_lite" / "web_auth.py").write_text("AUTH_REV = 'live_custom_auth'\n", encoding="utf-8")
-    (author_repo / "dafeiyu_lite" / "feature_mod.py").write_text(
+    _write_lf(author_repo / "dafeiyu_lite" / "__init__.py", '__version__ = "1.0.0"\n')
+    _write_lf(author_repo / "dafeiyu_lite" / "web_auth.py", "AUTH_REV = 'live_custom_auth'\n")
+    _write_lf(
+        author_repo / "dafeiyu_lite" / "feature_mod.py",
         "def greet():\n    return 'hello v1'\n",
-        encoding="utf-8",
     )
     (author_repo / "tests").mkdir()
-    (author_repo / "tests" / "test_smoke.py").write_text(
+    smoke_src = (
         "import unittest\n"
         "from dafeiyu_lite import feature_mod\n"
         "class SmokeTest(unittest.TestCase):\n"
         "    def test_greet(self):\n"
-        "        self.assertTrue(feature_mod.greet())\n",
-        encoding="utf-8",
+        "        self.assertTrue(feature_mod.greet())\n"
     )
+    _write_lf(author_repo / "tests" / "test_smoke.py", smoke_src)
     _git(["add", "-A"], author_repo)
     _git(["commit", "-m", "chore: initial v1.0.0"], author_repo)
     _git(["push", "-u", "origin", "main"], author_repo)
 
     # 模拟线上目录（无 .git + 独有运行期/私密资产）
-    (live_dir / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _write_lf(live_dir / "VERSION", "1.0.0\n")
     (live_dir / "dafeiyu_lite").mkdir()
-    (live_dir / "dafeiyu_lite" / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
-    (live_dir / "dafeiyu_lite" / "web_auth.py").write_text("AUTH_REV = 'live_custom_auth'\n", encoding="utf-8")
-    (live_dir / "dafeiyu_lite" / "feature_mod.py").write_text(
+    _write_lf(live_dir / "dafeiyu_lite" / "__init__.py", '__version__ = "1.0.0"\n')
+    _write_lf(live_dir / "dafeiyu_lite" / "web_auth.py", "AUTH_REV = 'live_custom_auth'\n")
+    _write_lf(
+        live_dir / "dafeiyu_lite" / "feature_mod.py",
         "def greet():\n    return 'hello v1'\n",
-        encoding="utf-8",
     )
     (live_dir / "tests").mkdir()
-    (live_dir / "tests" / "test_smoke.py").write_text(
-        (author_repo / "tests" / "test_smoke.py").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    _write_lf(live_dir / "tests" / "test_smoke.py", smoke_src)
     (live_dir / "runtime").mkdir()
     (live_dir / "runtime" / "dafeiyu_lite.sqlite3").write_text("SECRET_DB_CONTENT", encoding="utf-8")
     (live_dir / "data" / "stickers").mkdir(parents=True)
@@ -166,11 +168,11 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             bare_repo, author_repo, live_dir = _init_sample_upstream_and_live(base)
 
             # 上游新增功能，鉴权模块与线上版本一致。
-            (author_repo / "VERSION").write_text("1.1.0\n", encoding="utf-8")
-            (author_repo / "dafeiyu_lite" / "__init__.py").write_text('__version__ = "1.1.0"\n', encoding="utf-8")
-            (author_repo / "dafeiyu_lite" / "new_upstream_feature.py").write_text(
+            _write_lf(author_repo / "VERSION", "1.1.0\n")
+            _write_lf(author_repo / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(
+                author_repo / "dafeiyu_lite" / "new_upstream_feature.py",
                 "def magic():\n    return 42\n",
-                encoding="utf-8",
             )
             _git(["add", "-A"], author_repo)
             _git(["commit", "-m", "feat: add new_upstream_feature (v1.1.0)"], author_repo)
@@ -228,25 +230,25 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             bare_repo, author_repo, live_dir = _init_sample_upstream_and_live(base)
 
             # 线上本地做了独有定制
-            (live_dir / "dafeiyu_lite" / "feature_mod.py").write_text(
+            _write_lf(
+                live_dir / "dafeiyu_lite" / "feature_mod.py",
                 "def greet():\n    return 'hello local custom'\n\ndef local_only():\n    return 'kept'\n",
-                encoding="utf-8",
             )
 
             # 上游修改同一文件的同一区域并新增测试断言
-            (author_repo / "VERSION").write_text("1.2.0\n", encoding="utf-8")
-            (author_repo / "dafeiyu_lite" / "__init__.py").write_text('__version__ = "1.2.0"\n', encoding="utf-8")
-            (author_repo / "dafeiyu_lite" / "feature_mod.py").write_text(
+            _write_lf(author_repo / "VERSION", "1.2.0\n")
+            _write_lf(author_repo / "dafeiyu_lite" / "__init__.py", '__version__ = "1.2.0"\n')
+            _write_lf(
+                author_repo / "dafeiyu_lite" / "feature_mod.py",
                 "def greet():\n    return 'hello upstream v2'\n\ndef upstream_only():\n    return 'new_feat'\n",
-                encoding="utf-8",
             )
-            (author_repo / "tests" / "test_smoke.py").write_text(
+            _write_lf(
+                author_repo / "tests" / "test_smoke.py",
                 "import unittest\n"
                 "from dafeiyu_lite import feature_mod\n"
                 "class SmokeTest(unittest.TestCase):\n"
                 "    def test_both(self):\n"
                 "        self.assertEqual(feature_mod.upstream_only(), 'new_feat')\n",
-                encoding="utf-8",
             )
             _git(["add", "-A"], author_repo)
             _git(["commit", "-m", "feat: upgrade feature_mod (v1.2.0)"], author_repo)
@@ -331,9 +333,9 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             updater = SelfUpdater(app_root=live, runtime_dir=live/"runtime", allow_local_repos=True,
                                   llm_complete=llm)
             settings = UpdateSettings(repo_url=str(bare), auto_restart=False)
-            (author/"VERSION").write_text("1.1.0\n")
-            (author/"dafeiyu_lite/__init__.py").write_text('__version__ = "1.1.0"\n')
-            (author/"dafeiyu_lite/feature_mod.py").write_text("def greet(): return 42\n")
+            _write_lf(author/"VERSION", "1.1.0\n")
+            _write_lf(author/"dafeiyu_lite/__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(author/"dafeiyu_lite/feature_mod.py", "def greet(): return 42\n")
             _git(["add", "-A"], author)
             _git(["commit", "-m", "release"], author)
             _git(["push", "origin", "main"], author)
@@ -353,12 +355,54 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             self.assertEqual(writes, [live / "VERSION"])
             self.assertEqual((live/"VERSION").read_text(), "1.0.0\n")
             self.assertEqual((live/"dafeiyu_lite/feature_mod.py").read_text(), original)
-            (live/"dafeiyu_lite/feature_mod.py").write_text("def greet(): return 12\n")
+            _write_lf(live/"dafeiyu_lite/feature_mod.py", "def greet(): return 12\n")
             failed = asyncio.run(updater.run_update(settings, apply_deploy=False, trigger="auto_schedule"))
             self.assertFalse(failed["ok"])
             self.assertIn("冲突", failed["error"])
+            self.assertIn("dafeiyu_lite/feature_mod.py", failed["error"])
             self.assertIn("12", (live/"dafeiyu_lite/feature_mod.py").read_text())
             llm.assert_not_awaited()
+
+    def test_external_upgrade_reanchors_staging_baseline_without_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False, run_unit_tests=True)
+
+            chk0 = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk0["ok"])
+            self.assertFalse(chk0["has_update"])
+
+            _write_lf(author / "VERSION", "1.1.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'hello v1.1'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: v1.1.0"], author)
+            _git(["push", "origin", "main"], author)
+
+            _write_lf(author / "VERSION", "1.2.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.2.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'hello v1.2'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: v1.2.0"], author)
+            _git(["push", "origin", "main"], author)
+
+            # 模拟外部手动把运行目录升级到 v1.1.0（未经过 self_updater）
+            _write_lf(live / "VERSION", "1.1.0\n")
+            _write_lf(live / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(live / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'hello v1.1'\n")
+
+            chk1 = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk1["ok"], chk1)
+            self.assertEqual(chk1["local_version"], "1.1.0")
+            self.assertEqual(chk1["remote_version"], "1.2.0")
+            self.assertEqual(chk1["behind_count"], 1)
+
+            res = asyncio.run(updater.run_update(settings, apply_deploy=True, trigger="webui"))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["merge_mode"], "clean_merge")
+            self.assertEqual(res["to_version"], "1.2.0")
+            self.assertIn("hello v1.2", (live / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
 
     def test_integrity_errors_cannot_be_reported_as_passed(self):
         with tempfile.TemporaryDirectory() as td:

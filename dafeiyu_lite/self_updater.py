@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import sys
 import tarfile
 import time
@@ -178,6 +179,21 @@ def merge_version_texts(ours_text: str, theirs_text: str) -> str:
         return v_ours + "\n"
     chosen = v_theirs if is_newer_version(v_theirs, v_ours) or v_theirs == v_ours else v_ours
     return chosen + "\n"
+
+
+def _rmtree_force(path: Path) -> None:
+    """跨平台删除暂存目录（兼容 Windows 下 Git 只读 `.git/objects/*` 文件）。"""
+    def _clear_readonly(func: Callable[[str], Any], target: str, _exc: Any) -> None:
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly)
+    else:
+        shutil.rmtree(path, onerror=_clear_readonly)
 
 
 def _read_version_file(root: Path) -> str:
@@ -623,7 +639,7 @@ class SelfUpdater:
             if self.repo_dir.is_symlink():
                 raise SelfUpdateError("暂存目录不能为符号链接")
             if self.repo_dir.exists():
-                await asyncio.to_thread(shutil.rmtree, self.repo_dir)
+                await asyncio.to_thread(_rmtree_force, self.repo_dir)
             await self._run_git(
                 ["clone", "--no-tags", "--depth", "180", "--branch", branch, git_url, str(self.repo_dir)],
                 token=settings.github_token,
@@ -656,6 +672,30 @@ class SelfUpdater:
             )
             # 确保 origin/<branch> 指向 FETCH_HEAD
             await self._run_git(["update-ref", f"refs/remotes/origin/{branch}", "FETCH_HEAD"], cwd=self.repo_dir)
+
+            # 若运行目录已通过外部方式升级到新版本，自动重定位 local-live 基线，避免假冲突
+            live_ver = _read_version_file(self.app_root)
+            rc_mb, mb_out, _ = await self._run_git(
+                ["merge-base", "local-live", f"origin/{branch}"], cwd=self.repo_dir, check=False,
+            )
+            mb_sha = mb_out.strip() if rc_mb == 0 else ""
+            need_reanchor = rc_mb != 0
+            if not need_reanchor and mb_sha and live_ver:
+                rc_mv, mv_out, _ = await self._run_git(
+                    ["show", f"{mb_sha}:VERSION"], cwd=self.repo_dir, check=False,
+                )
+                mb_ver = mv_out.strip() if rc_mv == 0 else ""
+                if mb_ver and mb_ver != live_ver:
+                    need_reanchor = True
+            if need_reanchor and live_ver:
+                try:
+                    rebased_sha = await self._find_best_ancestor_commit(branch, live_ver)
+                except SelfUpdateError:
+                    rebased_sha = ""
+                if rebased_sha and rebased_sha != mb_sha:
+                    await self._run_git(["checkout", "-B", "local-live", rebased_sha], cwd=self.repo_dir)
+                    self._state["last_applied_sha"] = rebased_sha
+                    self._state["local_version"] = live_ver
 
         applied = self._state.get("last_applied_sha")
         if applied:
@@ -1289,6 +1329,15 @@ class SelfUpdater:
                     if not (self.repo_dir / ".git" / "MERGE_HEAD").is_file():
                         raise SelfUpdateError("Git 合并失败，未修改运行目录：" + (err_m or out_m).strip()[:180])
                     if not can_ask_model:
+                        _, u_out, _ = await self._run_git(
+                            ["diff", "--name-only", "--diff-filter=U"], cwd=self.repo_dir, check=False,
+                        )
+                        conflicts = [line.strip() for line in u_out.splitlines() if line.strip()]
+                        if conflicts:
+                            files_label = "、".join(conflicts[:6]) + (" 等" if len(conflicts) > 6 else "")
+                            raise SelfUpdateError(
+                                f"本地修改与上游冲突（{files_label}），请人工审查后重新同步，未修改运行目录"
+                            )
                         raise SelfUpdateError("本地修改与上游冲突，请人工审查后重新同步，未修改运行目录")
                     merge_mode = "ai_conflict_merge"
                     ai_resolved, used_model = await self._resolve_conflicts(

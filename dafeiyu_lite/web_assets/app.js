@@ -6479,6 +6479,7 @@ function renderSelfUpdaterPanel(snap) {
   const branchLabel = snap.configured_branch || snap.branch || 'main';
   const localVer = snap.local_version || '--';
   const remoteVer = snap.remote_version || '';
+  const stageText = !snap.enabled ? '同步已暂停' : (snap.stage_message || '可以检查更新');
   const remoteSha = (snap.last_remote_sha || '').slice(0, 8);
   const deployBtnLabel = snap.ready_to_deploy ? '确认部署' : '验证并部署';
 
@@ -6560,14 +6561,14 @@ function renderSelfUpdaterPanel(snap) {
       <div class="updater-kv"><span>环境依赖</span><strong>${snap.git_available ? 'git 正常' : '缺少 git'} · ${snap.node_available ? 'node 正常' : '无 node'}</strong></div>
     </div>
     <div class="updater-stage-bar ${running ? 'is-running' : (snap.last_error ? 'is-error' : '')}">
-      <span>${esc(!snap.enabled ? '同步已暂停' : snap.stage_message || '可以检查更新')}</span>
+      <span>${esc(stageText)}</span>
     </div>
     ${reason ? `<div class="updater-hint">${esc(reason)}</div>` : ''}
     ${snap.skipped_sha && snap.skipped_sha === snap.last_remote_sha ? '<div class="updater-hint">已回滚此提交，不会再次自动部署。</div>' : ''}
     ${snap.last_run_summary ? `<div class="updater-summary-line">最近更新摘要：${esc(snap.last_run_summary)}</div>` : ''}
     ${aiNoteHtml}
     ${verifyHtml}
-    ${snap.last_error ? `<div class="updater-error-box">${esc(snap.last_error)}</div>` : ''}
+    ${snap.last_error && !stageText.includes(snap.last_error) ? `<div class="updater-error-box">${esc(snap.last_error)}</div>` : ''}
     <div class="updater-actions-row">
       <button type="button" class="btn btn-secondary btn-sm" data-updater-action="check" ${disabled ? 'disabled' : ''}>检查更新</button>
       <button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy" ${canDeploy ? '' : 'disabled'}>${esc(deployBtnLabel)}</button>
