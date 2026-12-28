@@ -17,6 +17,7 @@ const COVER_COPY = {
   sandbox: ['试聊沙箱', '在这里测试新设定，不会向 QQ 发消息。'],
   guardrails: ['合规与护栏', '管理访问边界、请求频率和回复策略。'],
   changelog: ['系统更新', '管理 GitHub 同步、恢复备份和查看版本记录。'],
+  rsi: ['RSI 递归自我改进', '代码级体检、隔离沙箱自修、7 门禁盲测与候选补丁审计。'],
 };
 
 const state = {
@@ -311,6 +312,11 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
   } else {
     updaterRevision++;
     stopSelfUpdaterPoll();
+  }
+  if (tabName === 'rsi') {
+    window.FishRsiLab?.load();
+  } else {
+    window.FishRsiLab?.stopPoll?.();
   }
 }
 

@@ -9,6 +9,7 @@
     notebook: '手账', persona: '性格 设定 提示词 markdown 模板 人设',
     stickers: '表情包 图片 贴纸', memories: '记忆 历史', integrations: '插件 扩展 拓展',
     guardrails: '安全 合规', sandbox: '对话 测试 聊天', changelog: '版本 更新 日志',
+    rsi: '递归 自我改进 沙箱 自修 体检 补丁 账本 code-rsi',
   };
   const pages = Object.entries(COVER_COPY).map(([tab, [title]]) => ({
     tab, title, search: [title, tab, keywords[tab]].join(' ').toLowerCase(),
@@ -38,6 +39,9 @@
     ['guardrails', 'QQ 官方接口', 'gr-qq-private-ms', '私聊 群聊 回复 正在输入'],
     ['integrations', '已安装的拓展', 'int-catalog-filters', '已安装 插件 连接'],
     ['changelog', 'GitHub 仓库同步', 'updater-title', '自动同步 自动更新 自动部署 回滚 升级'],
+    ['rsi', 'RSI 策略与沙箱实测', 'rsi-card-title', '递归自我改进 元策略 巡检 体检 门禁'],
+    ['rsi', '已验证候选补丁', 'rsi-candidates-title', 'diff 补丁 分支 审阅'],
+    ['rsi', '实验账本与静态体检', 'rsi-ledger-title', 'ledger m0 m1 统计 发现'],
   ].map(([tab, title, target, aliases, subtab]) => ({
     tab, title, target, subtab, search: [title, aliases, COVER_COPY[tab][0]].join(' ').toLowerCase(),
   }));

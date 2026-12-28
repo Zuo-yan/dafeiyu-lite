@@ -2478,6 +2478,114 @@
           </div>
         </div>
       </section>
+
+      <!-- ==================== 8. RSI 递归自我改进 ==================== -->
+      <section id="tab-rsi" class="tab-panel">
+        <section class="card updater-card" aria-labelledby="rsi-card-title">
+          <div class="card-header">
+            <div>
+              <h2 id="rsi-card-title" class="card-title">Code-RSI 递归自我改进</h2>
+              <p id="rsi-summary" class="card-desc">正在读取 Code-RSI 状态与账本…</p>
+            </div>
+            <label class="toggle-switch">
+              <input id="rsi-enabled" type="checkbox" role="switch" aria-label="启用 Code-RSI 递归自我改进" disabled>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div id="rsi-status-panel" class="updater-panel" aria-live="polite"></div>
+
+          <div class="rsi-run-toolbar">
+            <label class="field rsi-ticket-field">选择隔离沙箱实验任务单
+              <select id="rsi-ticket-select" class="select"></select>
+            </label>
+            <div class="rsi-toolbar-btns">
+              <button id="btn-rsi-run" class="btn btn-primary" type="button" disabled>发起沙箱实测</button>
+              <button id="btn-rsi-scan" class="btn btn-secondary" type="button">运行静态体检</button>
+              <button id="btn-rsi-refresh" class="btn btn-ghost" type="button">刷新</button>
+            </div>
+          </div>
+
+          <details class="updater-options" open>
+            <summary>RSI 策略与安全参数</summary>
+            <form id="rsi-form" autocomplete="off">
+              <fieldset id="rsi-fields" disabled>
+                <label class="field">元策略（Level-2 Meta-Policy）
+                  <select class="select" id="rsi-policy"></select>
+                </label>
+                <label class="field">提案模型（留空跟随深思/主模型）
+                  <input class="input" id="rsi-model" list="rsi-model-datalist" placeholder="留空自动跟随当前模型" spellcheck="false">
+                  <datalist id="rsi-model-datalist"></datalist>
+                </label>
+                <label class="field">默认任务套件
+                  <select class="select" id="rsi-suite">
+                    <option value="hard">Hard 高难套件（跨文件/多故障/盲定位）</option>
+                    <option value="bench">基础套件（T1–T6 Bug/热点/抗注入）</option>
+                    <option value="all">全部套件（T1–T10）</option>
+                  </select>
+                </label>
+                <label class="field">单任务最大自修轮次（1–4）
+                  <input id="rsi-max-rounds" class="input tabular" type="number" min="1" max="4" step="1" value="2" required>
+                </label>
+                <label class="field">单轮模型推理超时（秒）
+                  <input id="rsi-llm-timeout" class="input tabular" type="number" min="30" max="300" step="10" value="120" required>
+                </label>
+                <label class="field">单门禁测试超时（秒）
+                  <input id="rsi-test-timeout" class="input tabular" type="number" min="30" max="240" step="10" value="90" required>
+                </label>
+                <div class="updater-wide updater-flags">
+                  <label class="mem-pin-check"><input type="checkbox" id="rsi-save-branch" checked>7 门禁通过后同时写入本地 <code>rsi-candidate/*</code> 候选分支（绝不自动 push）</label>
+                </div>
+                <div class="updater-wide">
+                  <p class="card-desc">安全红线（不可自改受保护路径）：</p>
+                  <div id="rsi-protected-chips" class="updater-verify-chips"></div>
+                </div>
+                <div class="updater-wide updater-actions-row">
+                  <button class="btn btn-primary" type="submit">保存 RSI 设置</button>
+                  <button class="btn btn-ghost" type="button" id="rsi-cancel">放弃修改</button>
+                </div>
+              </fieldset>
+            </form>
+          </details>
+        </section>
+
+        <section class="card" aria-labelledby="rsi-candidates-title">
+          <div class="card-header">
+            <div>
+              <h2 id="rsi-candidates-title" class="card-title">已验证候选补丁</h2>
+              <p class="card-desc">仅展示通过契约、静态防作弊护栏、回归单测、盲测 Holdout 与成对微基准的补丁产物</p>
+            </div>
+          </div>
+          <div id="rsi-candidates-list" class="rsi-list">
+            <div class="empty-state">正在读取候选补丁…</div>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="rsi-ledger-title">
+          <div class="card-header">
+            <div>
+              <h2 id="rsi-ledger-title" class="card-title">实验账本与元策略对照</h2>
+              <p class="card-desc">SQLite WAL 事务账本记录每轮独立评测与 m0 / m1 跨任务归因统计</p>
+            </div>
+          </div>
+          <div id="rsi-meta-compare" class="updater-status-grid rsi-meta-grid"></div>
+          <div id="rsi-experiments-list" class="rsi-log-list">
+            <div class="empty-state">正在读取账本…</div>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="rsi-findings-title">
+          <div class="card-header">
+            <div>
+              <h2 id="rsi-findings-title" class="card-title">静态代码体检发现</h2>
+              <p class="card-desc">纯 AST 零模型开销扫描出的潜在 Bug 与热路径优化信号</p>
+            </div>
+          </div>
+          <div id="rsi-findings-list" class="rsi-log-list">
+            <div class="empty-state">正在读取体检结果…</div>
+          </div>
+        </section>
+      </section>
     </main>
     </div>
   </div>
@@ -2785,6 +2893,16 @@
         <span title="更新记录">更新</span>
         <span id="nav-changelog-ver" class="nav-count tabular">v-</span>
       </button>
+      <button class="nav-item" data-tab="rsi" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+          <path d="M3 3v5h5"/>
+          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+          <path d="M16 16h5v5"/>
+        </svg>
+        <span title="RSI 递归自我改进">RSI</span>
+        <span id="nav-rsi-badge" class="nav-count">实验</span>
+      </button>
     </nav>
 
   </aside>
@@ -2816,6 +2934,7 @@
 <script src="/assets/pet.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/reminders.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/notebook.js?v=__ASSET_VERSION__"></script>
+<script src="/assets/rsi.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/app.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/navigation.js?v=__ASSET_VERSION__"></script>
 </body>

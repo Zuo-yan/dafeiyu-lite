@@ -24,6 +24,7 @@ from .companionship import MeetingConflict
 from .memory_backup import MAX_UPLOAD_BYTES
 from .qq_media import image_extension
 from .runtime_hub import RuntimeHub
+from .rsi import PatrolLockError, RsiWebService
 from .stickers import STICKERS
 from .storage import MemoryRecord, StickerRecord, TurnRecord
 from .web_auth import ConsoleAuth
@@ -134,6 +135,7 @@ class WebUIServer:
     def __init__(self, hub: RuntimeHub) -> None:
         self.hub = hub
         self._backup_lock = asyncio.Lock()
+        self.rsi_service = RsiWebService(hub)
         self.app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -224,6 +226,12 @@ class WebUIServer:
         app.router.add_post("/api/self-updater/reset-staging", self._handle_self_updater_reset_staging)
         app.router.add_post("/api/self-updater/run", self._handle_self_updater_run)
         app.router.add_post("/api/self-updater/rollback", self._handle_self_updater_rollback)
+        app.router.add_get("/api/rsi/status", self._handle_rsi_status)
+        app.router.add_post("/api/rsi/settings", self._handle_rsi_settings)
+        app.router.add_post("/api/rsi/scan", self._handle_rsi_scan)
+        app.router.add_post("/api/rsi/run", self._handle_rsi_run)
+        app.router.add_get("/api/rsi/candidates/{cid}/diff", self._handle_rsi_candidate_diff)
+        app.router.add_delete("/api/rsi/candidates/{cid}", self._handle_rsi_candidate_delete)
         app.router.add_get("/api/gemini-credentials", self._handle_get_gemini_credentials)
         app.router.add_post("/api/gemini-credentials", self._handle_save_gemini_credentials)
         app.router.add_post("/api/gemini-credentials/test", self._handle_test_gemini_credentials)
@@ -258,6 +266,7 @@ class WebUIServer:
         return int(self.hub.config.webui_port)
 
     async def stop(self) -> None:
+        await self.rsi_service.close()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -1201,6 +1210,76 @@ class WebUIServer:
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
 
+    # ==================== Code-RSI 递归自我改进控制台 API ====================
+
+    async def _handle_rsi_status(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.rsi_service.get_status())
+
+    async def _handle_rsi_settings(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+        updated = self.rsi_service.save_settings(body)
+        return web.json_response({"ok": True, "settings": updated, "status": self.rsi_service.get_status()})
+
+    async def _handle_rsi_scan(self, _request: web.Request) -> web.Response:
+        try:
+            res = await self.rsi_service.trigger_scan()
+            return web.json_response(res)
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_rsi_run(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+        ticket_id = str(body.get("ticket_id") or "").strip()
+        if not ticket_id:
+            return web.json_response({"ok": False, "error": "请选择要运行的实验任务单"}, status=400)
+        try:
+            res = self.rsi_service.start_live_run(
+                ticket_id=ticket_id,
+                model_id=str(body.get("model_id") or ""),
+                policy_id=str(body.get("policy_id") or ""),
+                max_rounds=body.get("max_rounds"),
+                save_local_branch=body.get("save_local_branch"),
+            )
+            return web.json_response({**res, "status": self.rsi_service.get_status()})
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_rsi_candidate_diff(self, request: web.Request) -> web.Response:
+        cid = request.match_info.get("cid", "")
+        try:
+            diff_text = self.rsi_service.get_candidate_diff(cid)
+            return web.json_response({"ok": True, "candidate_id": cid, "diff": diff_text})
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except FileNotFoundError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=404)
+
+    async def _handle_rsi_candidate_delete(self, request: web.Request) -> web.Response:
+        cid = request.match_info.get("cid", "")
+        try:
+            removed = self.rsi_service.delete_candidate(cid)
+            if not removed:
+                return web.json_response({"ok": False, "error": "候选补丁不存在"}, status=404)
+            return web.json_response({"ok": True, "status": self.rsi_service.get_status()})
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
     async def _handle_get_changelog(self, _request: web.Request) -> web.StreamResponse:
         path = ASSETS_DIR / "changelog.json"
         if not path.is_file():
@@ -1778,6 +1857,76 @@ class WebUIServer:
             return web.json_response({"ok": True, **result})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    # ==================== Code-RSI 递归自我改进控制台 API ====================
+
+    async def _handle_rsi_status(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.rsi_service.get_status())
+
+    async def _handle_rsi_settings(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+        updated = self.rsi_service.save_settings(body)
+        return web.json_response({"ok": True, "settings": updated, "status": self.rsi_service.get_status()})
+
+    async def _handle_rsi_scan(self, _request: web.Request) -> web.Response:
+        try:
+            res = await self.rsi_service.trigger_scan()
+            return web.json_response(res)
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_rsi_run(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+        ticket_id = str(body.get("ticket_id") or "").strip()
+        if not ticket_id:
+            return web.json_response({"ok": False, "error": "请选择要运行的实验任务单"}, status=400)
+        try:
+            res = self.rsi_service.start_live_run(
+                ticket_id=ticket_id,
+                model_id=str(body.get("model_id") or ""),
+                policy_id=str(body.get("policy_id") or ""),
+                max_rounds=body.get("max_rounds"),
+                save_local_branch=body.get("save_local_branch"),
+            )
+            return web.json_response({**res, "status": self.rsi_service.get_status()})
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_rsi_candidate_diff(self, request: web.Request) -> web.Response:
+        cid = request.match_info.get("cid", "")
+        try:
+            diff_text = self.rsi_service.get_candidate_diff(cid)
+            return web.json_response({"ok": True, "candidate_id": cid, "diff": diff_text})
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except FileNotFoundError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=404)
+
+    async def _handle_rsi_candidate_delete(self, request: web.Request) -> web.Response:
+        cid = request.match_info.get("cid", "")
+        try:
+            removed = self.rsi_service.delete_candidate(cid)
+            if not removed:
+                return web.json_response({"ok": False, "error": "候选补丁不存在"}, status=404)
+            return web.json_response({"ok": True, "status": self.rsi_service.get_status()})
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
 
 
 async def _serve_standalone(port: int) -> None:
