@@ -11,33 +11,62 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
 from pathlib import Path
+from typing import Mapping
 
-from ..backends.agy_acp import AgyAcpBackend
+from ..backends.agy_acp import AgyAcpBackend, filter_and_sort_models
 from ..config import AppConfig
 from .models import PatchProposal
 from .patcher import parse_patch_proposal
 
-DEFAULT_FALLBACK_MODEL = "gemini-4-neon-medium"
+DEFAULT_FALLBACK_MODEL = "gemini-4-neon-high"
 
 
-def resolve_default_agy_model(repo_root: Path) -> str:
-    """从 `runtime/settings.json` 读取首选强推理模型（仅读非敏感模型字段）。"""
-    settings_path = Path(repo_root) / "runtime" / "settings.json"
-    if settings_path.is_file():
-        try:
-            data = json.loads(settings_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for key in ("dynamic_deep_model", "agy_model"):
-                    val = str(data.get(key) or "").strip()
-                    if val:
-                        return val
-        except Exception:
-            pass
+def resolve_best_rsi_model(
+    catalog: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+) -> str:
+    """自动选择当前目录里最强的推理模型（默认优先旗舰 `-high`，如 `gemini-4-neon-high`）。"""
+    if catalog:
+        sorted_cat = filter_and_sort_models(dict(catalog))
+        if sorted_cat:
+            ordered = list(sorted_cat.keys())
+            top_id = ordered[0]
+            top_fam = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", top_id.lower())
+            for cand in ordered:
+                if cand.lower() == f"{top_fam}-high":
+                    return cand
+            for cand in ordered:
+                if cand.lower() == f"{top_fam}-xhigh":
+                    return cand
+            for cand in ordered:
+                if cand.lower() == f"{top_fam}-medium":
+                    return cand
+            return top_id
+
+    # 目录尚未拉取时优先使用内置旗舰 Neon-High；若 settings.json 显式配置了更高代旗舰则沿用并升档至 -high
+    if repo_root is not None:
+        settings_path = Path(repo_root) / "runtime" / "settings.json"
+        if settings_path.is_file():
+            try:
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    deep = str(data.get("dynamic_deep_model") or "").strip()
+                    if deep and any(k in deep.lower() for k in ("neon", "opus", "ultra")):
+                        fam = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", deep)
+                        return f"{fam}-high"
+            except Exception:
+                pass
     return DEFAULT_FALLBACK_MODEL
+
+
+def resolve_default_agy_model(repo_root: Path, catalog: Mapping[str, str] | None = None) -> str:
+    """解析 RSI 默认最强推理模型（兼容旧调用签名）。"""
+    return resolve_best_rsi_model(catalog=catalog, repo_root=repo_root)
 
 
 def resolve_agy_binary(explicit: str = "") -> str:

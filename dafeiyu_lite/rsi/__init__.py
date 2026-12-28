@@ -36,14 +36,23 @@ from .proposer import (
 )
 from .engine import CodeRsiEngine, MetaPolicyBatchReport, VerifiedRollbackController
 from .diagnostics import DiagnosticFinding, scan_codebase_diagnostics
-from .agy_provider import AgyAcpPatchProvider, resolve_agy_binary, resolve_default_agy_model
+from .agy_provider import AgyAcpPatchProvider, resolve_agy_binary, resolve_best_rsi_model, resolve_default_agy_model
 from .patrol import PatrolLock, PatrolLockError, PatrolSummary, export_verified_candidate, run_rsi_patrol
+from .proposals import (
+    CHANGE_TYPE_LABELS,
+    LimitedProposal,
+    RsiProposalStore,
+    generate_limited_proposals,
+    rollback_proposal,
+    test_and_deploy_proposal,
+)
 from .webui_service import RsiWebService, default_rsi_settings, load_rsi_settings_file, normalize_rsi_settings
 
 __all__ = [
     "AgyAcpPatchProvider",
     "BUILTIN_META_POLICIES",
     "BenchmarkComparison",
+    "CHANGE_TYPE_LABELS",
     "CONTRACT_VERSION",
     "CallablePatchProvider",
     "CandidateRecord",
@@ -55,6 +64,7 @@ __all__ = [
     "EvalReport",
     "GuardrailReport",
     "GuardrailViolation",
+    "LimitedProposal",
     "MetaPolicy",
     "MetaPolicyBatchReport",
     "PatchEdit",
@@ -68,6 +78,7 @@ __all__ = [
     "ReplayPatchProvider",
     "RollbackOperation",
     "RsiLedger",
+    "RsiProposalStore",
     "RsiWebService",
     "SandboxWorkspace",
     "VerifiedRollbackController",
@@ -78,13 +89,17 @@ __all__ = [
     "default_rsi_settings",
     "evaluate_guardrails",
     "export_verified_candidate",
+    "generate_limited_proposals",
     "is_rsi_protected_path",
     "load_rsi_settings_file",
     "normalize_rsi_settings",
     "parse_patch_proposal",
     "render_unified_diff",
     "resolve_agy_binary",
+    "resolve_best_rsi_model",
     "resolve_default_agy_model",
+    "rollback_proposal",
     "run_rsi_patrol",
     "scan_codebase_diagnostics",
+    "test_and_deploy_proposal",
 ]

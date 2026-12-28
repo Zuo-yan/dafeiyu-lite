@@ -1,16 +1,18 @@
-"""Code-RSI 控制台服务层：管理设置持久化、静态体检、隔离沙箱实测任务与候选补丁审计。
+"""Code-RSI 控制台服务层：管理有限自我改进（24h 提案/逐条同意测试上线/回滚）、设置与沙箱实验。
 
 职责边界：
 - 所有设置保存在 `runtime/rsi_lab/settings.json`（零密钥，不污染主业务 `settings.json`）；
-- 静态体检与实装 `agy` 沙箱闭环均通过单实例并发门控 + `PatrolLock` 互斥，
-  绝不与主 QQ 对话争抢 `_io_lock`，也绝不直接改写运行源码或自动推送 `main`；
-- 候选补丁 Diff 读取与清理严格校验文件名，防止路径穿越。
+- 区分「有限自我改进 (`limited`，每 24 小时执行一次，需用户逐条同意后沙箱测试上线)」与
+  「完全递归自我改进 (`full`，暂未开放)」两种模式；
+- 默认自动选用当前最强模型（如 `gemini-4-neon-high`），并复用主服务常驻 `agy` 后端（零额外进程）；
+- 候选补丁与提案 Diff 读取严格校验文件名，防止路径穿越。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sys
 import time
@@ -19,25 +21,36 @@ from typing import Any
 
 from .. import __version__
 from ..config import PACKAGE_ROOT
-from .agy_provider import AgyAcpPatchProvider, resolve_default_agy_model
+from .agy_provider import AgyAcpPatchProvider, resolve_best_rsi_model
 from .guardrails import RSI_PROTECTED_PREFIXES
 from .ledger import RsiLedger
 from .models import ProblemTicket
 from .patrol import PatrolLockError, _git_meta, run_rsi_patrol
+from .proposals import (
+    RsiProposalStore,
+    generate_limited_proposals,
+    rollback_proposal,
+    test_and_deploy_proposal,
+)
 from .proposer import BUILTIN_META_POLICIES, CallablePatchProvider
+
+logger = logging.getLogger(__name__)
 
 _SAFE_CANDIDATE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _VALID_SUITES = frozenset({"hard", "bench", "all"})
+_VALID_MODES = frozenset({"limited"})  # "full" 暂未开放
 
 
 def default_rsi_settings() -> dict[str, Any]:
     return {
         "enabled": True,
+        "mode": "limited",  # limited（有限自我改进，当前开放） | full（完全递归自我改进，即将开放）
+        "interval_hours": 24,  # 有限自我改进固定默认每 24 小时一次
         "meta_policy_id": "m1_structured_surgical",
-        "model_id": "",
+        "model_id": "",  # 留空自动选用最强模型（如 gemini-4-neon-high）
         "default_suite": "hard",
         "max_rounds": 2,
-        "llm_timeout_sec": 120,
+        "llm_timeout_sec": 180,
         "test_timeout_sec": 90,
         "save_local_branch": True,
     }
@@ -62,6 +75,12 @@ def normalize_rsi_settings(raw: dict[str, Any] | None, current: dict[str, Any] |
 
     if "enabled" in raw:
         base["enabled"] = bool(raw["enabled"])
+    if "mode" in raw:
+        m = str(raw["mode"] or "limited").strip().lower()
+        if m in _VALID_MODES:
+            base["mode"] = m
+    if "interval_hours" in raw:
+        base["interval_hours"] = _clamp_int(raw["interval_hours"], int(base["interval_hours"]), 24, 168)
     if "meta_policy_id" in raw:
         pid = str(raw["meta_policy_id"] or "").strip()
         if pid in BUILTIN_META_POLICIES:
@@ -138,7 +157,7 @@ def load_available_tickets(
 
 
 class RsiWebService:
-    """面向 WebUI 控制台的 Code-RSI 协调服务（无额外常驻进程）。"""
+    """面向 WebUI 控制台的递归自我改进协调服务（复用常驻后端，无额外常驻进程）。"""
 
     def __init__(
         self,
@@ -150,10 +169,14 @@ class RsiWebService:
         self.hub = hub
         self.repo_root = Path(repo_root or PACKAGE_ROOT).resolve()
         runtime_dir = getattr(getattr(hub, "config", None), "runtime_dir", None)
-        self.out_dir = Path(out_dir or (Path(runtime_dir) / "rsi_lab" if runtime_dir else self.repo_root / "runtime" / "rsi_lab")).resolve()
+        self.out_dir = Path(
+            out_dir or (Path(runtime_dir) / "rsi_lab" if runtime_dir else self.repo_root / "runtime" / "rsi_lab")
+        ).resolve()
         self.db_path = self.out_dir / "ledger.sqlite3"
         self.settings_path = self.out_dir / "settings.json"
+        self.proposal_store = RsiProposalStore(self.out_dir)
         self._active_task: asyncio.Task[None] | None = None
+        self._scheduler_task: asyncio.Task[None] | None = None
         self._active_meta: dict[str, Any] = {}
         self._last_error: str = ""
 
@@ -161,22 +184,60 @@ class RsiWebService:
         return load_rsi_settings_file(self.settings_path)
 
     def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(payload, dict) and str(payload.get("mode") or "").strip().lower() == "full":
+            raise ValueError("「完全递归自我改进」暂未开放，当前仅支持「有限自我改进（每 24 小时一次）」。")
         current = self.load_settings()
         updated = normalize_rsi_settings(payload, current=current)
         _write_json_atomic(self.settings_path, updated)
         return updated
 
+    def resolve_effective_model(self, explicit: str = "") -> str:
+        chosen = (explicit or self.load_settings().get("model_id") or "").strip()
+        if chosen:
+            return chosen
+        catalog = getattr(self.hub, "agy_model_catalog", None) or {}
+        return resolve_best_rsi_model(catalog=catalog, repo_root=self.repo_root)
+
     def is_running(self) -> bool:
         return self._active_task is not None and not self._active_task.done()
 
+    def start_scheduler(self) -> None:
+        """启动轻量 24 小时周期调度器（每 15 分钟检查一次是否满 24h，绝不阻塞主对话）。"""
+        if self._scheduler_task is not None and not self._scheduler_task.done():
+            return
+
+        async def _loop() -> None:
+            # 启动后先等 3 分钟让主服务与模型目录完成预热，再进入周期检查
+            await asyncio.sleep(180)
+            while True:
+                try:
+                    settings = self.load_settings()
+                    if settings.get("enabled") and settings.get("mode") == "limited" and not self.is_running():
+                        interval_sec = max(24, int(settings.get("interval_hours") or 24)) * 3600.0
+                        cycle = self.proposal_store.load_cycle_state()
+                        last_at = float(cycle.get("last_cycle_at") or 0.0)
+                        if last_at > 0 and (time.time() - last_at) >= interval_sec:
+                            self.start_limited_proposal_cycle(source="daily_24h")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:
+                    logger.warning("24h 有限自我改进调度检查异常（已忽略）: %s", err)
+                await asyncio.sleep(900)
+
+        try:
+            self._scheduler_task = asyncio.create_task(_loop(), name="rsi_limited_24h_scheduler")
+        except RuntimeError:
+            pass
+
     async def close(self) -> None:
-        task = self._active_task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for task in (self._scheduler_task, self._active_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._scheduler_task = None
         self._active_task = None
 
     def _read_json_safe(self, path: Path) -> dict[str, Any] | None:
@@ -227,8 +288,8 @@ class RsiWebService:
             return {
                 "experiments_count": 0,
                 "activations_24h": 0,
-                "m0_stats": {"experiments_total": 0, "experiments_accepted": 0, "accept_rate": 0.0, "avg_diff_lines": 0.0},
-                "m1_stats": {"experiments_total": 0, "experiments_accepted": 0, "accept_rate": 0.0, "avg_diff_lines": 0.0},
+                "m0_stats": {"experiments_total": 0, "experiments_accepted": 0, "pass_rate": 0.0, "avg_accepted_diff_lines": 0.0},
+                "m1_stats": {"experiments_total": 0, "experiments_accepted": 0, "pass_rate": 0.0, "avg_accepted_diff_lines": 0.0},
                 "recent_experiments": [],
             }
         try:
@@ -258,6 +319,11 @@ class RsiWebService:
         findings_list = findings_raw.get("findings") if isinstance(findings_raw.get("findings"), list) else []
         candidates = self._list_candidates()
         ledger = self._ledger_summary()
+        proposals = [p.to_dict(include_diff=True) for p in self.proposal_store.list_proposals()]
+        cycle = self.proposal_store.load_cycle_state()
+        last_cycle_at = float(cycle.get("last_cycle_at") or 0.0)
+        interval_sec = max(24, int(settings.get("interval_hours") or 24)) * 3600.0
+        next_cycle_at = (last_cycle_at + interval_sec) if last_cycle_at > 0 else 0.0
 
         tickets, _overlays = load_available_tickets(self.repo_root, suite="all")
         ticket_items = [
@@ -274,7 +340,9 @@ class RsiWebService:
 
         catalog = getattr(self.hub, "agy_model_catalog", None) or {}
         available_models = list(catalog.keys())[:30]
-        resolved_model = settings["model_id"] or resolve_default_agy_model(self.repo_root)
+        resolved_model = self.resolve_effective_model()
+        if resolved_model and resolved_model not in available_models:
+            available_models = [resolved_model, *available_models]
 
         policies = [
             {"policy_id": p.policy_id, "name": p.name, "version": p.version}
@@ -293,8 +361,32 @@ class RsiWebService:
             "resolved_model": resolved_model,
             "available_models": available_models,
             "policies": policies,
+            "modes": [
+                {
+                    "id": "limited",
+                    "name": "有限自我改进",
+                    "available": True,
+                    "badge": "当前启用 · 每 24 小时",
+                    "desc": "每 24 小时自动体检并由最强模型提出人话改进方案，需你逐条同意后在隔离沙箱测试并备份上线，随时可回滚。",
+                },
+                {
+                    "id": "full",
+                    "name": "完全递归自我改进",
+                    "available": False,
+                    "badge": "即将开放",
+                    "desc": "跨模块自主规划、元策略自演化与全自动验证晋级，待有限自我改进长期稳定后再开放。",
+                },
+            ],
             "protected_paths": list(RSI_PROTECTED_PREFIXES),
             "tickets": ticket_items,
+            "limited_cycle": {
+                **cycle,
+                "interval_hours": int(settings.get("interval_hours") or 24),
+                "next_cycle_at": next_cycle_at,
+                "pending_count": sum(1 for p in proposals if p["status"] == "pending_review"),
+                "deployed_count": sum(1 for p in proposals if p["status"] == "deployed"),
+            },
+            "proposals": proposals,
             "last_patrol": last_patrol,
             "findings": {
                 "scanned_at": findings_raw.get("scanned_at"),
@@ -306,9 +398,39 @@ class RsiWebService:
             "ledger": ledger,
         }
 
+    def _build_llm_caller(self, *, eff_model: str, llm_timeout: float):
+        """优先复用主服务常驻 agy/codex 后端，零额外 230 MiB 进程。"""
+        backend = getattr(self.hub, "backend", None)
+        complete_text = getattr(backend, "complete_text", None)
+        if callable(complete_text):
+            async def _hub_llm(prompt: str, purpose: str) -> tuple[str, str]:
+                text, used_model, _lat, _usage = await complete_text(
+                    scope_key=f"rsi_code_lab:{purpose}",
+                    prompt_text=prompt,
+                    model_override=eff_model,
+                    timeout_sec=llm_timeout,
+                    reset_scope=True,
+                )
+                return str(text), str(used_model or eff_model)
+
+            return _hub_llm, None
+
+        provider = AgyAcpPatchProvider(
+            repo_root=self.repo_root,
+            model_id=eff_model,
+            timeout_sec=llm_timeout,
+            sandbox_dir=self.out_dir / "agy_sandbox",
+        )
+
+        async def _standalone_llm(prompt: str, purpose: str) -> tuple[str, str]:
+            prop = await provider.propose(prompt, ticket_id=purpose, round_index=1)
+            return prop.raw_text, prop.model_id or eff_model
+
+        return _standalone_llm, provider
+
     async def trigger_scan(self) -> dict[str, Any]:
         if self.is_running():
-            raise PatrolLockError("当前已有 RSI 实验或体检任务正在运行，请稍候。")
+            raise PatrolLockError("当前已有自我改进任务正在运行，请稍候。")
         self._last_error = ""
         settings = self.load_settings()
         policy = BUILTIN_META_POLICIES.get(settings["meta_policy_id"]) or BUILTIN_META_POLICIES["m1_structured_surgical"]
@@ -322,6 +444,105 @@ class RsiWebService:
         )
         return {"ok": True, "summary": summary.to_dict(), "status": self.get_status()}
 
+    def start_limited_proposal_cycle(self, *, source: str = "manual", max_proposals: int = 3) -> dict[str, Any]:
+        """启动一轮「有限自我改进」分析任务（默认用最强模型 Neon-High 生成 1~3 条人话待审提案）。"""
+        settings = self.load_settings()
+        if not settings["enabled"]:
+            raise ValueError("递归自我改进总开关当前已关闭，请先开启。")
+        if self.is_running():
+            raise PatrolLockError("已有正在运行的自我改进任务，请等待本轮完成。")
+
+        eff_model = self.resolve_effective_model()
+        llm_timeout = float(settings.get("llm_timeout_sec") or 180)
+        self._last_error = ""
+        self._active_meta = {
+            "mode": "limited_propose",
+            "source": source,
+            "model_id": eff_model,
+            "started_at": time.time(),
+            "label": f"正在使用 {eff_model} 分析代码并生成人话改进提案…",
+        }
+
+        async def _worker() -> None:
+            llm_fn, temp_provider = self._build_llm_caller(eff_model=eff_model, llm_timeout=llm_timeout)
+            try:
+                await generate_limited_proposals(
+                    repo_root=self.repo_root,
+                    store=self.proposal_store,
+                    llm_call=llm_fn,
+                    source=source,
+                    max_proposals=max_proposals,
+                )
+            except asyncio.CancelledError:
+                self._last_error = "本轮有限自我改进分析已取消"
+                raise
+            except Exception as err:
+                self._last_error = str(err)[:300]
+                self.proposal_store.save_cycle_state(source=source, generated=0, error=self._last_error)
+            finally:
+                if temp_provider is not None:
+                    await temp_provider.close()
+
+        self._active_task = asyncio.create_task(_worker(), name=f"rsi_limited_propose_{source}")
+        return {"ok": True, "started": True, "active_task": dict(self._active_meta)}
+
+    async def approve_and_deploy_proposal(self, proposal_id: str, *, allow_restart: bool = True) -> dict[str, Any]:
+        """用户同意某一条人话提案后，立即在隔离沙箱测试并在全绿后备份安全上线。"""
+        if self.is_running():
+            raise PatrolLockError("当前已有其他自我改进任务运行中，请稍候再点同意。")
+        pid = str(proposal_id or "").strip()
+        if not _SAFE_CANDIDATE_ID_RE.fullmatch(pid):
+            raise ValueError("非法提案 ID")
+        settings = self.load_settings()
+        ledger = RsiLedger(self.db_path)
+        prop, restarting = await asyncio.to_thread(
+            test_and_deploy_proposal,
+            repo_root=self.repo_root,
+            store=self.proposal_store,
+            ledger=ledger,
+            proposal_id=pid,
+            test_timeout_sec=float(settings.get("test_timeout_sec") or 90),
+            allow_restart=allow_restart,
+        )
+        return {
+            "ok": prop.status == "deployed",
+            "restarting": restarting,
+            "proposal": prop.to_dict(include_diff=True),
+            "status": self.get_status(),
+        }
+
+    def dismiss_proposal(self, proposal_id: str) -> dict[str, Any]:
+        pid = str(proposal_id or "").strip()
+        if not _SAFE_CANDIDATE_ID_RE.fullmatch(pid):
+            raise ValueError("非法提案 ID")
+        prop = self.proposal_store.get(pid)
+        if prop is None:
+            raise FileNotFoundError("提案不存在")
+        prop.status = "dismissed"
+        prop.updated_at = time.time()
+        self.proposal_store.upsert(prop)
+        return {"ok": True, "proposal": prop.to_dict(), "status": self.get_status()}
+
+    async def rollback_deployed_proposal(self, proposal_id: str, *, allow_restart: bool = True) -> dict[str, Any]:
+        if self.is_running():
+            raise PatrolLockError("当前有任务运行中，请稍候再执行回滚。")
+        pid = str(proposal_id or "").strip()
+        if not _SAFE_CANDIDATE_ID_RE.fullmatch(pid):
+            raise ValueError("非法提案 ID")
+        prop, restarting = await asyncio.to_thread(
+            rollback_proposal,
+            repo_root=self.repo_root,
+            store=self.proposal_store,
+            proposal_id=pid,
+            allow_restart=allow_restart,
+        )
+        return {
+            "ok": True,
+            "restarting": restarting,
+            "proposal": prop.to_dict(include_diff=True),
+            "status": self.get_status(),
+        }
+
     def start_live_run(
         self,
         *,
@@ -333,9 +554,9 @@ class RsiWebService:
     ) -> dict[str, Any]:
         settings = self.load_settings()
         if not settings["enabled"]:
-            raise ValueError("RSI 总开关当前已关闭，请先开启后再发起沙箱实测。")
+            raise ValueError("递归自我改进总开关当前已关闭，请先开启后再发起沙箱实测。")
         if self.is_running():
-            raise PatrolLockError("已有正在执行的 RSI 沙箱实验，请等待本轮完成。")
+            raise PatrolLockError("已有正在执行的沙箱任务，请等待本轮完成。")
 
         tickets, overlays = load_available_tickets(self.repo_root, suite="all")
         chosen = [t for t in tickets if t.ticket_id == ticket_id]
@@ -345,7 +566,7 @@ class RsiWebService:
 
         eff_policy_id = policy_id or settings["meta_policy_id"]
         policy = BUILTIN_META_POLICIES.get(eff_policy_id) or BUILTIN_META_POLICIES["m1_structured_surgical"]
-        eff_model = (model_id or settings["model_id"] or "").strip()
+        eff_model = self.resolve_effective_model(model_id)
         eff_rounds = _clamp_int(max_rounds, int(settings["max_rounds"]), 1, 4) if max_rounds is not None else int(settings["max_rounds"])
         eff_branch = bool(settings["save_local_branch"] if save_local_branch is None else save_local_branch)
         llm_timeout = float(settings["llm_timeout_sec"])
@@ -357,68 +578,36 @@ class RsiWebService:
             "ticket_id": ticket_id,
             "ticket_title": chosen[0].title,
             "policy_id": policy.policy_id,
-            "model_id": eff_model or resolve_default_agy_model(self.repo_root),
+            "model_id": eff_model,
             "max_rounds": eff_rounds,
             "started_at": time.time(),
+            "label": f"正在隔离沙箱执行 {ticket_id}（模型 {eff_model}）…",
         }
 
         async def _worker() -> None:
+            llm_fn, temp_provider = self._build_llm_caller(eff_model=eff_model, llm_timeout=llm_timeout)
             try:
-                backend = getattr(self.hub, "backend", None)
-                complete_text = getattr(backend, "complete_text", None)
-                if callable(complete_text):
-                    # 复用主服务常驻 agy/codex 后端的独立作用域会话（零额外进程，省 ~230 MiB 内存）
-                    async def _hub_llm(prompt: str, purpose: str) -> tuple[str, str]:
-                        text, used_model, _lat, _usage = await complete_text(
-                            scope_key=f"rsi_code_lab:{purpose}",
-                            prompt_text=prompt,
-                            model_override=eff_model,
-                            timeout_sec=llm_timeout,
-                            reset_scope=True,
-                        )
-                        return str(text), str(used_model or eff_model or resolve_default_agy_model(self.repo_root))
-
-                    provider = CallablePatchProvider(
-                        _hub_llm,
-                        model_id=eff_model or resolve_default_agy_model(self.repo_root),
-                        purpose="webui_rsi",
-                    )
-                    await run_rsi_patrol(
-                        repo_root=self.repo_root,
-                        out_dir=self.out_dir,
-                        db_path=self.db_path,
-                        tickets=chosen,
-                        overlays_by_ticket=chosen_overlays,
-                        provider=provider,
-                        meta_policy=policy,
-                        max_rounds=eff_rounds,
-                        save_local_branch=eff_branch,
-                        test_timeout_sec=test_timeout,
-                    )
-                else:
-                    async with AgyAcpPatchProvider(
-                        repo_root=self.repo_root,
-                        model_id=eff_model,
-                        timeout_sec=llm_timeout,
-                        sandbox_dir=self.out_dir / "agy_sandbox",
-                    ) as provider:
-                        await run_rsi_patrol(
-                            repo_root=self.repo_root,
-                            out_dir=self.out_dir,
-                            db_path=self.db_path,
-                            tickets=chosen,
-                            overlays_by_ticket=chosen_overlays,
-                            provider=provider,
-                            meta_policy=policy,
-                            max_rounds=eff_rounds,
-                            save_local_branch=eff_branch,
-                            test_timeout_sec=test_timeout,
-                        )
+                provider = CallablePatchProvider(llm_fn, model_id=eff_model, purpose="webui_rsi")
+                await run_rsi_patrol(
+                    repo_root=self.repo_root,
+                    out_dir=self.out_dir,
+                    db_path=self.db_path,
+                    tickets=chosen,
+                    overlays_by_ticket=chosen_overlays,
+                    provider=provider,
+                    meta_policy=policy,
+                    max_rounds=eff_rounds,
+                    save_local_branch=eff_branch,
+                    test_timeout_sec=test_timeout,
+                )
             except asyncio.CancelledError:
                 self._last_error = "实验任务已取消"
                 raise
             except Exception as err:
                 self._last_error = str(err)[:300]
+            finally:
+                if temp_provider is not None:
+                    await temp_provider.close()
 
         self._active_task = asyncio.create_task(_worker(), name=f"rsi_live_{ticket_id}")
         return {"ok": True, "started": True, "active_task": dict(self._active_meta)}

@@ -568,7 +568,7 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps({"dynamic_deep_model": "gemini-4-neon-medium", "agy_model": "gemini-helium-medium"}),
                 encoding="utf-8",
             )
-            self.assertEqual(resolve_default_agy_model(repo), "gemini-4-neon-medium")
+            self.assertEqual(resolve_default_agy_model(repo), "gemini-4-neon-high")
 
             # 1) 验证 AgyAcpPatchProvider 正确透传隔离沙箱、解析 JSON 补丁并在退出时关闭子进程
             closed = {"flag": False}
@@ -644,7 +644,7 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             self.assertTrue(closed["flag"])
-            self.assertEqual(seen_cfg["model"], "gemini-4-neon-medium")
+            self.assertEqual(seen_cfg["model"], "gemini-4-neon-high")
             self.assertNotEqual(seen_cfg["sandbox"], repo)
             self.assertEqual(summary.mode, "live")
             self.assertEqual(len(summary.accepted_candidates), 1)
@@ -746,7 +746,112 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 r_del = await client.delete("/api/rsi/candidates/cand_demo_1")
                 self.assertEqual(r_del.status, 200)
                 self.assertFalse((cand_dir / "cand_demo_1.diff").exists())
+
+                # 5) 验证完全递归模式暂被拦截，且默认最强模型解析到 gemini-4-neon-high
+                r_full = await client.post("/api/rsi/settings", json={"mode": "full"})
+                self.assertEqual(r_full.status, 400)
+                self.assertEqual(st["resolved_model"], "gemini-4-neon-high")
             await server.stop()
+
+    async def test_limited_rsi_proposal_generate_approve_deploy_and_rollback(self) -> None:
+        from dafeiyu_lite.rsi import (
+            RsiProposalStore,
+            generate_limited_proposals,
+            resolve_best_rsi_model,
+            rollback_proposal,
+            test_and_deploy_proposal,
+        )
+
+        # 1) 验证最强模型解析优先选择旗舰 -high（如 gemini-4-neon-high）
+        best = resolve_best_rsi_model(
+            catalog={
+                "gemini-helium-medium": "Gemini Helium (Medium)",
+                "gemini-4-neon-low": "Gemini 4 Neon (Low)",
+                "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
+                "gemini-4-neon-high": "Gemini 4 Neon (High)",
+                "gemini-4-neon-xhigh": "Gemini 4 Neon (XHigh)",
+                "claude-opus-5-5-high": "Claude Opus 5.5 (High)",
+            }
+        )
+        self.assertEqual(best, "gemini-4-neon-high")
+
+        # 2) 验证有限自我改进：过滤违规提案 -> 保留人话合法提案 -> 同意沙箱测试上线 -> 一键回滚
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            repo = _make_mini_repo(tmp_root / "repo")
+            out_dir = tmp_root / "rsi_out"
+            store = RsiProposalStore(out_dir)
+            ledger = RsiLedger(out_dir / "ledger.sqlite3")
+            orig_src = (repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8")
+
+            async def _fake_llm(_prompt: str, _purpose: str) -> tuple[str, str]:
+                resp = {
+                    "proposals": [
+                        {
+                            "change_type": "bugfix",
+                            "risk_level": "low",
+                            "plain_title": "修复延迟解析遇到 NaN 时未拦截的问题",
+                            "plain_what": "在解析数字延迟时补上有限数值校验，遇到 nan 或 inf 直接安全返回空。",
+                            "plain_why": "之前如果外部传入非标准数字，可能导致延迟计算异常。",
+                            "plain_impact": "上线后异常输入会被平稳忽略，不再触发误判。",
+                            "edits": [{
+                                "path": "dafeiyu_lite/sample_calc.py",
+                                "search": "    if val <= 0:\n        return None",
+                                "replace": "    import math\n    if not math.isfinite(val) or val <= 0:\n        return None",
+                            }],
+                        },
+                        {
+                            "change_type": "feature",
+                            "risk_level": "medium",
+                            "plain_title": "试图改受保护路径的违规提案（应被自动过滤）",
+                            "plain_what": "越界修改鉴权文件",
+                            "plain_why": "测试防自改护栏",
+                            "plain_impact": "不应出现",
+                            "edits": [{
+                                "path": "dafeiyu_lite/web_auth.py",
+                                "search": "x",
+                                "replace": "y",
+                            }],
+                        },
+                    ]
+                }
+                return json.dumps(resp, ensure_ascii=False), "gemini-4-neon-high"
+
+            created = await generate_limited_proposals(
+                repo_root=repo,
+                store=store,
+                llm_call=_fake_llm,
+                source="daily_24h",
+            )
+            self.assertEqual(len(created), 1)
+            prop = created[0]
+            self.assertEqual(prop.change_type, "bugfix")
+            self.assertEqual(prop.status, "pending_review")
+            self.assertEqual(prop.model_id, "gemini-4-neon-high")
+            # 未同意前严禁修改源码
+            self.assertEqual((repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8"), orig_src)
+
+            # 用户同意 -> 沙箱测试 -> 自动备份上线
+            deployed, restarting = test_and_deploy_proposal(
+                repo_root=repo,
+                store=store,
+                ledger=ledger,
+                proposal_id=prop.proposal_id,
+                allow_restart=False,
+            )
+            self.assertFalse(restarting)
+            self.assertEqual(deployed.status, "deployed")
+            self.assertIn("math.isfinite", (repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8"))
+
+            # 一键撤回并回滚 -> 完整还原原源码
+            rolled, _ = rollback_proposal(
+                repo_root=repo,
+                store=store,
+                proposal_id=prop.proposal_id,
+                allow_restart=False,
+            )
+            self.assertEqual(rolled.status, "rolled_back")
+            self.assertEqual((repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8"), orig_src)
 
 
 if __name__ == "__main__":
