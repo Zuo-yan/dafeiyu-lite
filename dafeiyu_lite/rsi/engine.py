@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import secrets
-import shutil
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -26,12 +24,12 @@ from .models import (
 from .patcher import (
     PatchApplicationError,
     apply_edits_in_memory,
-    apply_edits_to_tree,
     compute_patch_sha256,
     render_unified_diff,
 )
 from .proposer import PatchProvider, build_proposal_prompt, build_repair_prompt
-from .sandbox import read_files_snapshot
+from .revisions import RecoveryError, Revision, read_sources
+from .sandbox import read_files_snapshot, resolve_git_head_sha, source_digest
 
 
 @dataclass(slots=True)
@@ -437,21 +435,23 @@ class VerifiedRollbackController:
         self.ledger = ledger
         self.evolution_frozen: bool = False
         self.freeze_reason: str = ""
-        self._last_known_good: dict[str, Path] = {}
+        self._last_known_good: tuple[str, Path, Revision] | None = None
+
+    @staticmethod
+    def _verify(verify_fn: Callable[[Path], tuple[bool, str]], root: Path) -> tuple[bool, str]:
+        try:
+            return verify_fn(root)
+        except Exception as error:
+            return False, f"健康检查异常（{type(error).__name__}）"
 
     def snapshot_files(self, rel_paths: Sequence[str], *, label: str = "lkg") -> Path:
-        snap_dir = self.backup_dir / f"{label}_{int(time.time())}_{secrets.token_hex(3)}"
-        snap_dir.mkdir(parents=True, exist_ok=True)
-        for raw in rel_paths:
-            rel = normalize_rel_path(raw)
-            src = (self.target_root / rel).resolve()
-            src.relative_to(self.target_root)
-            if src.is_file():
-                dst = snap_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                self._last_known_good[rel] = dst
-        return snap_dir
+        """保留原有快照接口。未绑定已验证候选的普通快照不能用于自动回滚。"""
+        before = read_sources(self.target_root, rel_paths)
+        if not label or not all(c.isalnum() or c in "_-" for c in label):
+            raise ValueError("快照名称无效")
+        folder = self.backup_dir / f"{label}_{secrets.token_hex(12)}"
+        Revision(before, before, "").save(folder, label)
+        return folder
 
     def promote_with_post_verify(
         self,
@@ -465,35 +465,39 @@ class VerifiedRollbackController:
         """事务校验激活额度 -> 备份 LKG -> 应用补丁 -> 上线后验证；失败则自动触发验证型回滚。"""
         if self.evolution_frozen:
             return False, f"自动晋级已冻结：{self.freeze_reason}", None
-        if not candidate.eval_report or candidate.eval_report.contract.simulation:
+        report = candidate.eval_report
+        if (not report or not report.accepted or report.contract.simulation
+                or candidate.state != CandidateState.ACCEPTED or not report.guardrails.passed):
             return False, "缺少真实基线验证或仅为模拟实验，不能晋级", None
+        contract = report.contract
+        if (candidate.ticket_id != contract.task_id or candidate.model_id != contract.model_id
+                or candidate.author_meta_policy_id != contract.meta_policy_id
+                or set(candidate.changed_files) != set(report.guardrails.changed_files)
+                or not set(candidate.changed_files).issubset(contract.allowed_files)
+                or contract.base_sha != resolve_git_head_sha(self.target_root)
+                or source_digest(read_files_snapshot(self.target_root, contract.allowed_files)) != contract.source_digest):
+            return False, "候选与当前任务或源码基线不一致，已停止晋级", None
 
-        ok_act, act_info = self.ledger.try_record_activation(
-            candidate_id=candidate.candidate_id,
-            ticket_id=candidate.ticket_id,
-            source="code_rsi_evaluated",
-            from_sha=from_sha,
-            to_sha=to_sha,
-            patch_sha256=candidate.patch_sha256,
-        )
-        if not ok_act:
-            return False, act_info, None
-
-        snap_dir = self.snapshot_files(candidate.changed_files, label=f"pre_{candidate.candidate_id}")
         try:
-            apply_edits_to_tree(self.target_root, list(edits))
-        except Exception as err:
-            rb = self.execute_verified_rollback(
-                idempotency_key=f"rb_{candidate.candidate_id}_apply_err",
-                from_ref=candidate.candidate_id,
-                to_ref=snap_dir.name,
-                reason=f"应用补丁失败: {err}",
-                verify_fn=verify_fn,
-                bad_candidate_id=candidate.candidate_id,
-            )
-            return False, f"应用补丁异常并已执行回滚({rb.state})", rb
+            revision = Revision.prepare(read_sources(self.target_root, candidate.changed_files), edits, candidate.patch_sha256)
+            snap_dir = self.backup_dir / f"pre_{secrets.token_hex(12)}"
+            with revision.transaction(self.target_root) as switch:
+                with self.ledger.activation(
+                    candidate_id=candidate.candidate_id, ticket_id=candidate.ticket_id,
+                    source="code_rsi_evaluated", from_sha=from_sha, to_sha=to_sha,
+                    patch_sha256=candidate.patch_sha256,
+                ) as act_info:
+                    revision.save(snap_dir, candidate.candidate_id)
+                    switch()
+        except RecoveryError as error:
+            self.evolution_frozen = True
+            self.freeze_reason = str(error)
+            return False, self.freeze_reason, None
+        except (ValueError, OSError, SyntaxError) as error:
+            return False, f"候选未应用（{type(error).__name__}），请核对文件及激活账本", None
 
-        ok_v, v_detail = verify_fn(self.target_root)
+        self._last_known_good = candidate.candidate_id, snap_dir, revision
+        ok_v, v_detail = self._verify(verify_fn, self.target_root)
         if ok_v:
             return True, f"晋级生效并通过上线后验证（activation={act_info}）", None
 
@@ -527,30 +531,25 @@ class VerifiedRollbackController:
         if not created:
             return op
 
-        if bad_candidate_id:
-            self.ledger.quarantine_candidate(bad_candidate_id)
+        try:
+            if not self._last_known_good:
+                raise ValueError("无可用快照")
+            candidate_id, folder, revision = self._last_known_good
+            if (from_ref != candidate_id or to_ref != folder.name
+                    or bad_candidate_id and bad_candidate_id != candidate_id):
+                raise ValueError("候选和恢复快照不匹配")
+            if bad_candidate_id:
+                self.ledger.quarantine_candidate(bad_candidate_id)
+            revision.check_base(folder)
+            with revision.transaction(self.target_root, reverse=True) as restore:
+                restore()
+                self.ledger.update_rollback_state(op.rollback_id, state="switched", verification_detail="已还原候选前文件")
+                revision.check_base(self.target_root)
+            self.ledger.update_rollback_state(op.rollback_id, state="verifying", verification_detail="正在验证恢复目标")
+            ok_rec, rec_detail = self._verify(verify_fn, self.target_root)
+        except (OSError, ValueError, RecoveryError, SyntaxError) as error:
+            ok_rec, rec_detail = False, f"快照或运行文件复核失败（{type(error).__name__}）"
 
-        if not self._last_known_good:
-            self.evolution_frozen = True
-            self.freeze_reason = "无可用 last_known_good 快照，拒绝盲目回滚"
-            return self.ledger.update_rollback_state(
-                op.rollback_id,
-                state="recovery_failed",
-                verification_detail=self.freeze_reason,
-            )
-
-        # 原子还原受影响文件
-        for rel, snap_file in self._last_known_good.items():
-            dst = (self.target_root / rel).resolve()
-            dst.relative_to(self.target_root)
-            tmp = dst.parent / f".{dst.name}.rbk_{secrets.token_hex(3)}"
-            shutil.copy2(snap_file, tmp)
-            os.replace(tmp, dst)
-
-        self.ledger.update_rollback_state(op.rollback_id, state="switched", verification_detail="已原子切回 last_known_good")
-        self.ledger.update_rollback_state(op.rollback_id, state="verifying", verification_detail="正在验证恢复目标健康状态")
-
-        ok_rec, rec_detail = verify_fn(self.target_root)
         if ok_rec:
             return self.ledger.update_rollback_state(
                 op.rollback_id,

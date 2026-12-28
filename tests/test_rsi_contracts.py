@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 from dafeiyu_lite.rsi import (
     BUILTIN_META_POLICIES, CallablePatchProvider, CodeRsiEngine, ProblemTicket, ReplayPatchProvider,
-    RsiLedger, RsiWebService, export_verified_candidate, run_rsi_patrol,
+    PatchEdit, RsiLedger, RsiWebService, VerifiedRollbackController, export_verified_candidate, run_rsi_patrol,
 )
 from dafeiyu_lite.rsi.evaluator import _run_python_subprocess
 
@@ -86,6 +86,44 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.accepted_candidates, [])
         self.assertFalse((self.out / "candidates").exists())
         self.assertFalse(self.git("branch", "--list", "rsi-candidate/*"))
+
+    async def test_advanced_promotion_rejects_changed_content_and_corrupt_snapshot(self):
+        result = await self.engine.run_ticket(ticket=TICKET, provider=self.provider, meta_policy=POLICY)
+        candidate = result.accepted_candidate
+        controller = VerifiedRollbackController(target_root=self.repo, backup_dir=self.out / "snap", ledger=self.ledger)
+        edit = PatchEdit(TARGET, "return 0", "return 1")
+        original = self.target.read_bytes()
+        snapshot = controller.snapshot_files([TARGET])
+        self.assertEqual((snapshot / TARGET).read_bytes(), original)
+        args = dict(candidate=candidate, from_sha="base", verify_fn=lambda root: (True, "ok"))
+        self.assertFalse(controller.promote_with_post_verify(edits=[replace(edit, replace="return 2")], **args)[0])
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+        self.assertTrue(controller.promote_with_post_verify(edits=[edit], **args)[0])
+        folder, = list(controller.backup_dir.glob("pre_*"))
+        (folder / TARGET).write_bytes(b"# corrupt")
+        op = controller.execute_verified_rollback(
+            idempotency_key="corrupt", from_ref=candidate.candidate_id, to_ref=folder.name,
+            verify_fn=lambda root: (True, "ok"), reason="test")
+        self.assertEqual(op.state, "recovery_failed")
+        self.assertTrue(controller.evolution_frozen)
+        self.assertIn("return 1", self.target.read_text())
+
+    async def test_health_exception_rolls_back_but_never_discards_a_later_edit(self):
+        result = await self.engine.run_ticket(ticket=TICKET, provider=self.provider, meta_policy=POLICY)
+        controller = VerifiedRollbackController(target_root=self.repo, backup_dir=self.out / "snap", ledger=self.ledger)
+
+        def concurrent_change(root):
+            self.target.write_bytes(b"# later\n" + self.target.read_bytes())
+            raise RuntimeError("offline failure")
+
+        success, _, op = controller.promote_with_post_verify(
+            candidate=result.accepted_candidate, from_sha="base", verify_fn=concurrent_change,
+            edits=[PatchEdit(TARGET, "return 0", "return 1")])
+        self.assertFalse(success)
+        self.assertEqual(op.state, "recovery_failed")
+        self.assertTrue(controller.evolution_frozen)
+        self.assertIn("# later", self.target.read_text())
 
     async def test_branch_must_match_verified_tree_even_on_retry(self):
         self.init_repo()

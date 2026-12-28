@@ -348,12 +348,16 @@ class RsiLedger:
                 self._insert_candidate(conn, evaluated)
 
             row = conn.execute(
-                "SELECT state, ticket_id, patch_sha256 FROM candidates WHERE candidate_id=?", (candidate_id,)
+                "SELECT state, ticket_id, patch_sha256, eval_report_json FROM candidates WHERE candidate_id=?",
+                (candidate_id,),
             ).fetchone()
             if not row or row["state"] != CandidateState.ACCEPTED:
                 raise ActivationRejected("候选尚未通过评估，禁止激活")
             if (row["ticket_id"], row["patch_sha256"]) != (ticket_id, patch_sha256):
                 raise ActivationRejected("候选与已验证补丁不一致")
+            evidence = json.loads(row["eval_report_json"])
+            if not evidence.get("accepted") or evidence.get("contract", {}).get("simulation", True):
+                raise ActivationRejected("历史候选缺少真实基线证明或只通过模拟验证，需重新评估")
             act_id = f"act_{secrets.token_hex(6)}"
             conn.execute(
                 """INSERT INTO activations
