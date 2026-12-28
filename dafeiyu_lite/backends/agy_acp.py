@@ -13,7 +13,7 @@ from typing import Callable
 
 from .. import __version__
 from ..config import AppConfig
-from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot
+from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot, finite_quota_value
 from ..inference_metrics import first_text, measure_call, token_counts
 from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import ReplyRequest, ReplyResult
@@ -141,10 +141,12 @@ def _parse_usage_json(raw_text: str) -> list[QuotaPool] | None:
         return None
     try:
         payload = json.loads(stripped)
-    except json.JSONDecodeError:
+    except ValueError:
         return None
 
-    groups = (((payload.get("command") or {}).get("data") or {}).get("groups")) or []
+    command = payload.get("command") if isinstance(payload, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
     if not isinstance(groups, list) or not groups:
         return None
 
@@ -160,14 +162,17 @@ def _parse_usage_json(raw_text: str) -> list[QuotaPool] | None:
         weekly: float | None = None
         five_h_reset = ""
         weekly_reset = ""
-        for b in grp.get("buckets") or []:
+        buckets = grp.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for b in buckets:
             if not isinstance(b, dict):
                 continue
             win = str(b.get("window") or "").lower()
-            frac = b.get("remaining_fraction")
-            if not isinstance(frac, (int, float)):
+            frac = finite_quota_value(b.get("remaining_fraction"))
+            if frac is None:
                 continue
-            pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+            pct = round(max(0.0, min(1.0, frac)) * 100.0, 1)
             reset_at = _normalize_reset_time(str(b.get("reset_time") or ""))
             if win == "5h":
                 five_h = pct
@@ -201,7 +206,9 @@ def _parse_usage_text(text: str) -> list[QuotaPool]:
     for m in pattern.finditer(text):
         raw_group = m.group("group").strip()
         win = m.group("window").lower()
-        pct = float(m.group("pct"))
+        pct = finite_quota_value(m.group("pct"))
+        if pct is None or not 0 <= pct <= 100:
+            continue
         reset_at = _normalize_reset_time(m.group("reset") or "")
         gkey = raw_group.lower()
         if gkey not in grouped:

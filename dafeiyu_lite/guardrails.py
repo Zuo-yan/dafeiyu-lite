@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Awaitable, Callable
+
+
+def finite_quota_value(raw: object) -> float | None:
+    """只接受有限数值。布尔值、空值或越界整数不代表有效的剩余额度。"""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        return None
+    try:
+        value = float(raw)
+    except (ValueError, OverflowError, TypeError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 @dataclass(slots=True)

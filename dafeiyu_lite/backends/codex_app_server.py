@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .. import __version__
 from ..config import AppConfig
-from ..guardrails import QuotaGuard, QuotaSnapshot
+from ..guardrails import QuotaGuard, QuotaSnapshot, finite_quota_value
 from ..inference_metrics import first_text, measure_call, token_counts
 from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import ReplyRequest, ReplyResult
@@ -177,12 +177,21 @@ class CodexAppServerBackend(WindowBackend):
             async with self._io_lock:
                 await self._ensure_started()
                 result = await self._rpc_simple("account/rateLimits/read", timeout=15.0)
-            bucket = (result.get("rateLimitsByLimitId") or {}).get("codex") or result.get("rateLimits") or {}
-            remaining = {
-                window["windowDurationMins"]: 100.0 - float(window["usedPercent"])
-                for key in ("primary", "secondary")
-                if isinstance((window := bucket.get(key)), dict) and window.get("usedPercent") is not None
-            }
+            if not isinstance(result, dict):
+                raise ValueError("Codex 配额响应格式不正确")
+            buckets = result.get("rateLimitsByLimitId")
+            bucket = buckets.get("codex") if isinstance(buckets, dict) else None
+            if not isinstance(bucket, dict) or not bucket:
+                bucket = result.get("rateLimits")
+            remaining: dict[int, float] = {}
+            for key in ("primary", "secondary"):
+                window = bucket.get(key) if isinstance(bucket, dict) else None
+                if not isinstance(window, dict):
+                    continue
+                minutes = finite_quota_value(window.get("windowDurationMins"))
+                used = finite_quota_value(window.get("usedPercent"))
+                if minutes in (300, 10080) and used is not None:
+                    remaining[int(minutes)] = max(0.0, min(100.0, 100.0 - used))
             five_h = remaining.get(300, 0.0)
             weekly = remaining.get(10080, 0.0)
             return QuotaSnapshot(
