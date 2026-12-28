@@ -303,6 +303,21 @@ class RsiLedger:
         with closing(self._connect()) as conn:
             return conn.execute("SELECT 1 FROM activations WHERE candidate_id=?", (candidate_id,)).fetchone() is not None
 
+    def limited_activation_times(self) -> dict[tuple[str, str], float]:
+        """启动时一次性读取有限审批的提交时间，按提案和实际补丁联合核对。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT candidate_id, patch_sha256, activated_at FROM activations WHERE source='limited'")
+            return {(row["candidate_id"], row["patch_sha256"]): row["activated_at"] for row in rows}
+
+    def unfinished_limited_rollbacks(self) -> list[RollbackOperation]:
+        """仅取有限审批的人工撤回，排除高级实验和重启看门狗的记录。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT * FROM rollbacks WHERE idempotency_key GLOB 'limited_*'
+                   AND state IN ('requested', 'switched', 'verifying') ORDER BY created_at"""
+            )
+            return [self._row_to_rollback(row) for row in rows]
+
     @contextmanager
     def activation(
         self,

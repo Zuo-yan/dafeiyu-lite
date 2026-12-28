@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Sequence
 
 from .evaluator import CodeEvaluator
 from .ledger import RsiLedger
-from .models import CandidateRecord, CandidateState, PatchEdit, ProblemTicket
+from .models import CandidateRecord, CandidateState, PatchEdit, ProblemTicket, RollbackOperation
 from .patcher import PatchApplicationError, compute_patch_sha256
 from .patrol import PatrolLock
 from .revisions import RecoveryError, Revision, fingerprints, read_sources, revision_id
@@ -87,13 +87,14 @@ def _edits(prop: LimitedProposal) -> list[PatchEdit]:
     return [PatchEdit(rel_path=e["path"], search=e["search"], replace=e["replace"]) for e in prop.edits]
 
 
-def _enabled(store: RsiProposalStore) -> None:
+def _enabled(store: RsiProposalStore, *, testing_id: str = "") -> None:
     settings = store.out_dir / "settings.json"
     if settings.exists():
         data = json.loads(settings.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("enabled", True) is not True or data.get("mode", "limited") != "limited":
             raise ValueError("有限自我改进已停用，不能批准上线")
-    if any(p.status == "recovery_failed" for p in store.list_proposals()):
+    if any(p.status == "recovery_failed" or (p.status == "testing" and p.proposal_id != testing_id)
+           for p in store.list_proposals()):
         raise ValueError("前次恢复尚未通过验证，已暂停上线，请先检查文件与备份")
 
 
@@ -164,6 +165,8 @@ def test_and_deploy_proposal(
     root = Path(repo_root).resolve()
     with PatrolLock(store.out_dir / "patrol.lock"):
         _enabled(store)
+        if ledger.unfinished_limited_rollbacks():
+            raise ValueError("仍有未核实的撤回记录，已暂停审批")
         prop = _load(store, proposal_id, APPROVABLE)
         prop.test_checks = []
         prop.backup_rel_dir = ""
@@ -171,7 +174,7 @@ def test_and_deploy_proposal(
         try:
             evaluator = CodeEvaluator(python_executable=python_executable, test_timeout_sec=test_timeout_sec)
             revision, record = _check_candidate(root, prop, evaluator)
-            _enabled(store)
+            _enabled(store, testing_id=proposal_id)
             current = _load(store, proposal_id, frozenset({"testing"}))
             if current.patch_sha256 != prop.patch_sha256 or current.edits != prop.edits:
                 raise ValueError("验证期间提案已变化")
@@ -188,13 +191,16 @@ def test_and_deploy_proposal(
                     switch()
                     prop.deployed_at = time.time()
                     prop.test_checks.append({"name": "备份与文件复核", "ok": True, "detail": "逐文件一致"})
-                    _save_status(store, prop, "deployed", "回归与写入复核通过，已保存回滚备份")
         except Exception as error:
             prop.deployed_at = 0.0
             failed = "recovery_failed" if isinstance(error, RecoveryError) else "test_failed"
             _save_status(store, prop, failed, _failure_message(error))
             return prop, False
-        # 保持原有双返回值，进程控制由持有更新锁的服务层统一处理。
+        # 账本提交前始终保留 testing。此处落盘中断时由启动复核接管，不把已提交的激活误报为可重试。
+        try:
+            _save_status(store, prop, "deployed", "回归与写入复核通过，已保存回滚备份")
+        except (OSError, ValueError) as error:
+            raise ValueError("文件与激活记录已提交，提案状态未保存。请检查存储并重启服务复核，勿重复审批") from error
         return prop, False
 
 
@@ -216,6 +222,8 @@ def rollback_proposal(
         revision = _backup(store, prop)
         revision.check_applied(root)
         ledger = ledger or RsiLedger(store.out_dir / "ledger.sqlite3")
+        if ledger.unfinished_limited_rollbacks():
+            raise ValueError("仍有未核实的撤回记录，请先确认恢复结果")
         op, created = ledger.begin_rollback(
             idempotency_key=f"limited_{proposal_id}_{secrets.token_hex(6)}", from_ref=proposal_id,
             to_ref=prop.backup_rel_dir, reason="人工撤回有限提案",
@@ -240,17 +248,49 @@ def rollback_proposal(
         return prop, False
 
 
+def _recover_rollback(store: RsiProposalStore, root: Path, ledger: RsiLedger, op: RollbackOperation) -> None:
+    """只核对中断时留下的文件，不自动续写，也不把混合版本当成正常状态。"""
+    prop = store.get(op.from_ref)
+    if prop is None or prop.backup_rel_dir != op.to_ref:
+        raise ValueError("未完成的撤回缺少对应提案或备份")
+    try:
+        revision = _backup(store, prop)
+        files = read_sources(root, prop.target_files)
+        if files == revision.before:
+            status, state, message = "rolled_back", "verified", "已核实中断前撤回完成，文件与备份一致"
+            prop.rolled_back_at = prop.rolled_back_at or op.updated_at
+        elif files == revision.after:
+            status, state, message = "deployed", "cancelled", "撤回中断，已核实文件仍为上线版本，可重新撤回"
+            prop.rolled_back_at = 0.0
+        else:
+            raise ValueError("文件不一致")
+    except (OSError, ValueError, KeyError, TypeError):
+        status, state, message = "recovery_failed", "recovery_failed", "撤回中断，无法确认完整性，请核对源码与备份"
+    _save_status(store, prop, status, message)
+    ledger.update_rollback_state(op.rollback_id, state=state, verification_detail=message)
+
+
 def recover_interrupted(store: RsiProposalStore, repo_root: Path, ledger: RsiLedger) -> None:
     """服务启动时辨别旧版卡住的测试与上次未完成的磁盘切换，绝不重放审批。"""
     with PatrolLock(store.out_dir / "patrol.lock"):
+        for op in ledger.unfinished_limited_rollbacks():
+            _recover_rollback(store, repo_root, ledger, op)
+        activated = ledger.limited_activation_times()
         for prop in store.list_proposals():
+            committed_at = activated.get((prop.proposal_id, prop.patch_sha256))
+            # v0.53.1 在提交事务前写入 deployed。更早版本的备份目录没有随机后缀，也没有激活账本。
+            if (prop.status == "deployed" and prop.backup_rel_dir.startswith(f"deploy_backups/{prop.proposal_id}-")
+                    and committed_at is None):
+                _save_status(store, prop, "recovery_failed", "缺少已提交的激活记录，请核对源码、备份与账本")
+                continue
             if prop.status != "testing":
                 continue
             if prop.backup_rel_dir:
                 try:
                     revision = _backup(store, prop)
-                    if ledger.has_activation(prop.proposal_id):
+                    if committed_at is not None:
                         revision.check_applied(repo_root)
+                        prop.deployed_at = committed_at
                         _save_status(store, prop, "deployed", "已核实上次激活记录与文件")
                         continue
                     revision.check_base(repo_root)

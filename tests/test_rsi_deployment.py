@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -234,6 +234,53 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ledger.count_activations_last_24h(), 0)
         self.assertEqual(self.ledger.list_experiments(), [])
         self.assertTrue((await self.approve(pid))["ok"])
+
+    async def test_activation_is_not_published_until_commit(self):
+        pid = await self.propose()
+        original = self.store.upsert
+
+        def interrupt_final_save(prop):
+            if prop.status == "deployed":
+                self.assertEqual(self.store.get(pid).status, "testing")
+                self.assertTrue(self.ledger.has_activation(pid))
+                raise OSError("模拟提交后无法保存最终状态")
+            return original(prop)
+
+        with patch.object(self.store, "upsert", interrupt_final_save), self.assertRaisesRegex(ValueError, "勿重复审批"):
+            await self.approve(pid)
+        self.assertEqual(self.ledger.count_activations_last_24h(), 1)
+        recovered = self.open_service().proposal_store.get(pid)
+        self.assertEqual(recovered.status, "deployed")
+        self.assertEqual(recovered.deployed_at, self.ledger.limited_activation_times()[pid, recovered.patch_sha256])
+        self.assertIn("return 1", self.target.read_text())
+
+    async def test_uncommitted_v0531_activation_blocks_new_writes(self):
+        pid = await self.propose()
+        self.assertTrue((await self.approve(pid))["ok"])
+        with closing(sqlite3.connect(self.service.db_path)) as db, db:
+            db.execute("DELETE FROM activations")
+        self.assertEqual(self.open_service().proposal_store.get(pid).status, "recovery_failed")
+        with self.assertRaisesRegex(ValueError, "恢复"):
+            await self.approve(await self.propose(1, 2))
+        self.assertIn("return 1", self.target.read_text())
+
+    async def test_interrupted_rollback_checks_all_files_without_writing(self):
+        pid = await self.propose(also_second=True)
+        self.assertTrue((await self.approve(pid))["ok"])
+        prop = self.store.get(pid)
+        paths = [self.repo / name for name in prop.target_files]
+        for n, status in ((0, "deployed"), (1, "recovery_failed"), (2, "rolled_back")):
+            with self.subTest(restored=n):
+                self.ledger.begin_rollback(idempotency_key=f"limited_{pid}_{n}", from_ref=pid,
+                                           to_ref=prop.backup_rel_dir, reason="模拟中断")
+                if n:
+                    paths[n-1].write_bytes((self.out / prop.backup_rel_dir / prop.target_files[n-1]).read_bytes())
+                snapshot = [p.read_bytes() for p in paths]
+                for _ in range(2):
+                    self.assertEqual(self.open_service().proposal_store.get(pid).status, status)
+                    self.assertEqual([p.read_bytes() for p in paths], snapshot)
+                self.assertFalse(self.ledger.unfinished_limited_rollbacks())
+                self.assertEqual(self.ledger.count_activations_last_24h(), 1)
 
     async def test_partial_write_failure_is_compensated_in_both_directions(self):
         pid = await self.propose(also_second=True)

@@ -303,7 +303,7 @@ class RollbackOperation:
     from_ref: str
     to_ref: str
     reason: str
-    state: str  # "requested" | "switched" | "verifying" | "verified" | "recovery_failed"
+    state: str  # "requested" | "switched" | "verifying" | "verified" | "cancelled" | "recovery_failed"
     verification_detail: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
