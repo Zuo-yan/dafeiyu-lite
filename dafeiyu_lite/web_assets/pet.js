@@ -585,6 +585,13 @@
     }
   }
 
+  // 只使用导航栏真正空出的区域。手机、收起的导航栏和短屏没有浮动座位。
+  function hasDockSpace() {
+    if (window.innerWidth <= 900 || document.documentElement.classList.contains('g-rail-collapsed')) return false;
+    const nav = document.querySelector('.nav-rail-slot .nav-list');
+    return !!nav && nav.getBoundingClientRect().bottom + 156 <= window.innerHeight;
+  }
+
   function syncStoolVisuals() {
     const activeKey = getActiveStoolKey();
     petState.seatHost = activeKey;
@@ -594,13 +601,14 @@
     const dockAnchor = $('dock-stool-anchor');
     const actor = $('pet-actor');
     const backdropOpen = Boolean($('backdrop')?.classList.contains('open'));
+    const seatVisible = !backdropOpen && (activeKey !== 'dock' || hasDockSpace());
     const seated = petState.mode === 'seated';
     const hosting = seated || petState.hopping;
     const videoHosted = hosting && petState.useVideo && petState.videoReady;
     const activeSeatedKey = hosting ? activeKey : '';
 
     if (dockWrap) {
-      const showDock = activeKey === 'dock' && !backdropOpen;
+      const showDock = activeKey === 'dock' && seatVisible;
       dockWrap.inert = !showDock;
       dockWrap.classList.toggle('active', showDock);
       dockWrap.setAttribute('aria-hidden', String(!showDock));
@@ -628,14 +636,14 @@
     if (actor) {
       // 无论视频模式还是 Safari/降级静态坐姿，均保持 actor 容器可见以承载气泡与粒子特效；
       // 静态坐姿通过 .static-seat 隐藏内部视频/立绘与命中区，避免与小岛静态立绘重影
-      const hideForBackdrop = seated && backdropOpen;
-      const showActor = (!seated) || !hideForBackdrop;
+      const showActor = !backdropOpen && (seated ? seatVisible : seatVisible || petState.activeTab === 'overview');
+      actor.inert = !showActor;
       actor.classList.toggle('visible', showActor);
       actor.classList.toggle('is-seated', seated);
       actor.classList.toggle('static-seat', seated && !videoHosted);
       actor.classList.toggle('fallback-mode', !petState.useVideo);
       actor.setAttribute('aria-hidden', String(!showActor));
-      if (hideForBackdrop) hideBubble();
+      if (!showActor) hideBubble();
 
       if (seated) {
         setActorSizeClass(activeSeatedKey || activeKey);
@@ -647,7 +655,7 @@
         setActorSizeClass('roam');
       }
     }
-    syncTankFrontOverlay(activeKey, seated && videoHosted && !backdropOpen);
+    syncTankFrontOverlay(activeKey, seated && videoHosted && seatVisible);
     syncDutyIndicators();
   }
 
@@ -1309,7 +1317,7 @@
 
   /* ==================== 自主生命力调度（原地表演 + 东张西望 + 自主漫步 + 自动睡眠） ==================== */
   function isUserEditingOrModalOpen() {
-    if (document.hidden) return true;
+    if (document.hidden || $('pet-actor')?.inert || $('quick-nav')?.open || document.querySelector('dialog[open]')) return true;
     if ($('backdrop')?.classList.contains('open')) return true;
     if (petState.menuOpen) return true;
     const ae = document.activeElement;
@@ -1380,7 +1388,7 @@
         }
 
         const roll = Math.random();
-        if (petState.enabled && roll < 0.26) {
+        if (petState.enabled && window.innerWidth > 900 && roll < 0.26) {
           // 26% 自主跳下小板凳巡逻漫步
           roamOnce();
         } else if (roll < 0.36 && petState.quotaInfo?.quota && Date.now() - petState.lastQuotaReportAt > 120000) {
@@ -2019,7 +2027,15 @@
       setEnabled(!petState.enabled);
     });
 
+    // 总览下方的主动互动仍可用，唤回到页头舞台，避免在操作按钮上表演。
+    function revealPerformer() {
+      if (petState.seatHost === 'dock' && !hasDockSpace()) {
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        syncStoolVisuals();
+      }
+    }
     $('btn-duty-pet-walk')?.addEventListener('click', () => {
+      revealPerformer();
       if (!petState.enabled) {
         setEnabled(true);
         return;
@@ -2032,10 +2048,12 @@
     });
 
     $('btn-duty-pet-act')?.addEventListener('click', () => {
+      revealPerformer();
       performAct(null, { sayLine: true });
     });
 
     $('btn-duty-pet-sleep')?.addEventListener('click', () => {
+      revealPerformer();
       if (petState.sleepPhase) wakeUp({ silent: false });
       else enterSleep();
     });
@@ -2057,6 +2075,8 @@
     };
 
     window.addEventListener('scroll', scheduleViewportSync, { passive: true });
+    $('btn-rail-toggle')?.addEventListener('click', scheduleViewportSync);
+    document.querySelector('.nav-rail-slot')?.addEventListener('transitionend', scheduleViewportSync);
     window.addEventListener('resize', scheduleViewportSync, { passive: true });
     $('dock-stool')?.addEventListener('transitionend', (e) => {
       if (e.propertyName === 'transform' && petState.mode === 'seated' && petState.seatHost === 'dock') {

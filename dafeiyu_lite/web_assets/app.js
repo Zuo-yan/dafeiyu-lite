@@ -5,32 +5,18 @@
  * - 抽屉式表情包管理、内联记忆编辑、自定义确认框与 Sonner 风格 Toast 栈
  */
 
-const TAB_TITLES = {
-  overview: '运行总览',
-  models: '模型与接口',
-  cognition: '认知与印象',
-  notebook: '私聊手账',
-  persona: '极简人设工坊',
-  stickers: '表情包库',
-  memories: '记忆与上下文',
-  integrations: '拓展功能与连接',
-  guardrails: '合规与护栏',
-  sandbox: '网页试聊沙箱',
-  changelog: '系统更新',
-};
-
 const COVER_COPY = {
-  overview: ['Overview', '运行总览', '查看引擎、订阅余量与两地时间。'],
-  models: ['Engine', '模型与接口', '切换推理引擎，管理路由、审核与接口凭据。'],
-  cognition: ['Profile', '认知与印象', '看看她眼中的你，调整陪伴方式。'],
-  notebook: ['Notebook', '私聊手账', '翻日记、教黑话，或约好下次提醒和关心你的时间。'],
-  persona: ['Persona', '人设工坊', '写下大肥鱼的性格、语气和故事。'],
-  stickers: ['Stickers', '表情收藏', '整理表情、情绪标签和适用场景。'],
-  memories: ['Memory', '记忆与上下文', '回顾对话，整理值得记住的事。'],
-  integrations: ['Extensions', '拓展中心', '为大肥鱼接入音乐、游戏、天气与更多日常。'],
-  sandbox: ['Playground', '试聊沙箱', '在这里测试新设定，不会向 QQ 发消息。'],
-  guardrails: ['Safety', '合规与护栏', '管理访问边界、请求频率和回复策略。'],
-  changelog: ['Updates', '系统更新', '管理 GitHub 同步、恢复备份和查看版本记录。'],
+  overview: ['运行总览', '引擎状态、订阅余量和最近的对话。'],
+  models: ['模型与接口', '管理对话模型、容灾路由和接口凭据。'],
+  cognition: ['认知与印象', '看看她眼中的你，调整陪伴方式。'],
+  notebook: ['私聊手账', '翻日记、教黑话，或约好下次提醒和关心你的时间。'],
+  persona: ['人设工坊', '写下大肥鱼的性格、语气和故事。'],
+  stickers: ['表情收藏', '整理表情、情绪标签和适用场景。'],
+  memories: ['记忆与上下文', '回顾对话，整理值得记住的事。'],
+  integrations: ['拓展中心', '为大肥鱼接入音乐、游戏、天气与更多日常。'],
+  sandbox: ['试聊沙箱', '在这里测试新设定，不会向 QQ 发消息。'],
+  guardrails: ['合规与护栏', '管理访问边界、请求频率和回复策略。'],
+  changelog: ['系统更新', '管理 GitHub 同步、恢复备份和查看版本记录。'],
 };
 
 const state = {
@@ -253,6 +239,7 @@ function switchModelsSubtab(subtab) {
   state.modelsSubtab = valid;
   document.querySelectorAll('#models-subtabs .seg-tab').forEach((btn) => {
     const active = btn.dataset.modelsSub === valid;
+    btn.tabIndex = active ? 0 : -1;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', String(active));
   });
@@ -266,7 +253,7 @@ function switchModelsSubtab(subtab) {
 }
 
 function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
-  if (!Object.prototype.hasOwnProperty.call(TAB_TITLES, tabName)) tabName = 'overview';
+  if (!Object.prototype.hasOwnProperty.call(COVER_COPY, tabName)) tabName = 'overview';
   if (tabName !== 'overview' && $('metric-dialog')?.open) $('metric-dialog').close();
   state.activeTab = tabName;
   document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
@@ -276,7 +263,7 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     else el.removeAttribute('aria-current');
   });
   $(`tab-${tabName}`).classList.add('active');
-  const [code, title, deck] = COVER_COPY[tabName];
+  const [title, deck] = COVER_COPY[tabName];
   document.body.dataset.page = tabName;
   const direct = document.querySelector(`[data-jump-tab="${tabName}"]`);
   for (const btn of $('phone-dock').children) {
@@ -284,8 +271,6 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     else btn.removeAttribute('aria-current');
   }
   $('console-controls').open = false;
-  $('page-number').textContent = String(Object.keys(COVER_COPY).indexOf(tabName) + 1).padStart(2, '0');
-  $('page-code').textContent = code;
   $('page-title').textContent = title;
   $('page-deck').textContent = deck;
   const cover = document.querySelector('.cover-copy');
@@ -307,7 +292,7 @@ function switchTab(tabName, { updateHash = true, subtab = '' } = {}) {
     loadModelsConfig();
   }
   if (tabName === 'cognition') loadCognition();
-  if (tabName === 'notebook') window.FishNotebook?.load();
+  if (tabName === 'notebook') window.FishNotebook?.load(subtab);
   if (tabName === 'persona') {
     setPersonaMode(false);
     if ($('persona-editor').value === state.personaSavedText) loadPersona();
@@ -828,7 +813,7 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
       const shortTitle = key === 'agy_acp' ? 'Google AI Plan' : 'OpenAI GPT Plan';
       const brand = key === 'codex_app_server' ? 'gpt' : 'gemini';
       return `
-        <button type="button" class="backend-pill compact ${isSel ? 'selected' : ''} ${info.available ? '' : 'unavailable'}" data-backend="${esc(key)}" title="${esc(info.label || shortTitle)}">
+        <button type="button" class="backend-pill compact ${isSel ? 'selected' : ''} ${info.available ? '' : 'unavailable'}" data-backend="${esc(key)}" aria-pressed="${isSel}" title="${esc(info.label || shortTitle)}">
           <span class="dot ${info.available ? (isLive ? 'ok' : 'warn') : 'off'}"></span>
           ${brandIconHtml(brand, 'xs')}
           <span>${esc(shortTitle)}</span>
@@ -862,10 +847,10 @@ function renderDispatchWorkbench(s, { syncFromServer = false } = {}) {
     const decisionConfigured = !!(state.lastGuardrails?.gemini_api_key_configured ?? s.guardrails?.gemini_api_key_configured);
     if (!isAgy) {
       modeNote.hidden = false;
-      modeNote.textContent = '当前所选 OpenAI GPT Plan（codex app-server）为单协议通道，固定使用下方所选模型；双模型分工、全权智能调度与动态思考请切回 Google AI Plan（agy acp）。';
+      modeNote.textContent = 'OpenAI GPT Plan 使用固定模型。如需双模型、智能调度或动态思考，请选择 Google AI Plan。';
     } else if ((effectiveMode !== 'fixed' || draft.effortEnabled) && !decisionConfigured) {
       modeNote.hidden = false;
-      modeNote.textContent = '未检测到 Gemini Decision 2 凭据：动态模型调度与动态思考仍可正常运作，将自动使用 0ms 本地规则识别闲聊与深度任务。';
+      modeNote.textContent = '未配置 Gemini Decision 2，当前用本地规则区分闲聊和深度任务。';
     } else {
       modeNote.hidden = true;
       modeNote.textContent = '';
@@ -1783,7 +1768,7 @@ async function refreshAll({ silent = false } = {}) {
     $('kpi-backend').textContent = eng.kpiSub;
     $('kpi-p50').textContent = s.p50_latency_ms > 0 ? formatLatencySec(s.p50_latency_ms) : '—';
     $('kpi-hour').textContent = s.guardrails.current_hour_requests;
-    $('kpi-hour-sub').textContent = `每小时上限 ${s.guardrails.max_requests_per_hour} 次`;
+    $('kpi-hour-sub').textContent = `上限 ${s.guardrails.max_requests_per_hour} 次`;
     $('kpi-stickers').textContent = `${s.stickers_enabled} / ${s.stickers_total}`;
 
     renderDispatchWorkbench(s, { syncFromServer: !state.dispatchDirty });
@@ -4764,6 +4749,9 @@ function bindEvents() {
   $('catalog-region').addEventListener('change', () => renderIntegrationCatalog(state.intCatalog));
   // 电脑横向导航与手机底部常用入口
   document.querySelectorAll('.nav-item').forEach((btn) => {
+    const title = COVER_COPY[btn.dataset.tab][0];
+    btn.setAttribute('aria-label', title);
+    btn.title = title;
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
   const dock = $('phone-dock');
@@ -4895,6 +4883,17 @@ function bindEvents() {
     const tab = e.target.closest('[data-models-sub]');
     if (!tab) return;
     switchModelsSubtab(tab.dataset.modelsSub);
+  });
+  $('models-subtabs')?.addEventListener('keydown', e => {
+    const tab = e.target.closest('[data-models-sub]');
+    if (!tab || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const tabs = [...e.currentTarget.querySelectorAll('[data-models-sub]')];
+    const step = e.key === 'ArrowRight' ? 1 : -1;
+    const next = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs.at(-1)
+      : tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
+    switchModelsSubtab(next.dataset.modelsSub);
+    next.focus();
   });
   $('btn-save-review')?.addEventListener('click', saveReviewConfig);
   $('btn-vec-rebuild')?.addEventListener('click', rebuildVectorIndex);

@@ -9,8 +9,8 @@
   const RAIL_STORAGE_KEY = 'dafeiyu-g-rail-collapsed';
   const VALID_MODES = ['auto', 'light', 'dark'];
   const THEME_META_COLOR = {
-    light: '#F0F4F9',
-    dark: '#131314',
+    light: '#f1f5fb',
+    dark: '#0e1724',
   };
   const MODE_LABELS = {
     auto: '跟随系统',

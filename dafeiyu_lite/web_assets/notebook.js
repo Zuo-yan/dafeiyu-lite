@@ -252,5 +252,14 @@ window.FishNotebook = (() => {
     });
   }
 
-  return {init, load: loadCurrent};
+  return {
+    init,
+    load(tab) {
+      if ((tab === 'tasks' || tab === 'notes') && tab !== activeTab) {
+        $('book-' + tab + '-tab').click();
+      } else {
+        return loadCurrent();
+      }
+    },
+  };
 })();

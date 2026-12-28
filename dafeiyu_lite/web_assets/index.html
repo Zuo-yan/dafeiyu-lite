@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<meta name="theme-color" content="#F0F4F9" />
+<meta name="theme-color" content="#f1f5fb" />
 <title>大肥鱼 Lite 控制台</title>
 <script src="/assets/md3.js?v=__ASSET_VERSION__"></script>
 <link rel="stylesheet" href="/assets/styles.css?v=__ASSET_VERSION__" />
@@ -88,9 +88,9 @@
             <span>大肥鱼<small>LITE</small></span>
           </a>
         </div>
-        <button id="btn-quick-nav" type="button" aria-label="搜索并跳转页面" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k">
+        <button id="btn-quick-nav" type="button" aria-label="搜索页面、设置或拓展" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-          <span class="g-search-placeholder">搜索页面、模型或拓展</span>
+          <span class="g-search-placeholder">搜索页面、设置或拓展</span>
           <kbd>Ctrl K</kbd>
         </button>
         <div class="mast-tools">
@@ -142,7 +142,6 @@
       <main class="content-wrap">
       <section class="cover" aria-labelledby="page-title">
         <div class="cover-copy">
-          <div class="folio"><b id="page-number">01</b><span id="page-code">OVERVIEW</span></div>
           <h1 id="page-title" tabindex="-1">运行总览</h1>
           <p id="page-deck"></p>
         </div>
@@ -184,7 +183,7 @@
                   </div>
                   <svg class="tank-front-inline-svg" viewBox="0 0 210 142" aria-hidden="true"><use href="#pet-tank-front"/></svg>
                 </div>
-                <span id="hero-stool-empty-tag" class="stool-empty-tag">肥鱼爬出鱼缸啦 · 点缸叫回</span>
+                <span id="hero-stool-empty-tag" class="stool-empty-tag">点这里叫回</span>
               </div>
             </div>
       </section>
@@ -202,32 +201,49 @@
                   <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4Zm0 5 8 4 8-4M4 17l8 4 8-4"/></svg>当前模型</div>
                   <div id="kpi-model" class="kpi-value tabular">—</div>
                   <div id="kpi-backend" class="kpi-sub">等待引擎状态</div>
+                  <svg class="ocean-mark" viewBox="0 0 190 128" aria-hidden="true" fill="none">
+                    <circle cx="117" cy="65" r="58" fill="#8ce8ff" opacity=".12"/>
+                    <circle cx="147" cy="37" r="14" fill="#ffdc91"/>
+                    <path d="M28 86Q67 64 102 90T197 81V128H5Z" fill="#51c4ee" opacity=".45"/>
+                    <g transform="rotate(-15 106 72)">
+                      <path d="M49 74C50 39 87 30 113 52c15 13 23 30 34 17-7-2-15-11-11-20q12-1 17 10 6-11 18-8-1 16-16 21C146 111 52 117 49 74Z" fill="#87e1ff"/>
+                      <path d="M49 75Q76 89 111 70q-2 21-32 28Q54 94 49 75Z" fill="#f0fcff"/>
+                      <path d="M88 73q7 20 26 13-2-8-15-12" fill="#48aee3"/>
+                      <circle cx="67" cy="63" r="3.5" fill="#113858"/>
+                      <ellipse cx="74" cy="70" rx="5" ry="2.7" fill="#ffb7a6"/>
+                      <path d="M78 34q0-12-8-14m13 14q2-12 11-11" stroke="#d4f8ff" stroke-width="4" stroke-linecap="round"/>
+                    </g>
+                    <path d="M0 120Q55 82 93 100T192 88V130H0Z" fill="#69d6fa" opacity=".5"/>
+                    <path d="M15 126Q59 106 97 114T194 100V130H12Z" fill="#abeefc" opacity=".55"/>
+                    <path d="m31 47 2 6 6 2-6 2-2 6-2-6-6-2 6-2ZM118 13l1.5 4.5L124 19l-4.5 1.5L118 25l-1.5-4.5L112 19l4.5-1.5Z" fill="#ffefa8"/>
+                    <circle cx="48" cy="36" r="3" stroke="#bbf5ff" stroke-width="2"/>
+                  </svg>
                 </div>
                 <div class="kpi-card tone-1">
-                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m5 10V5m5 14v-7m5 7H3"/></svg>本小时请求</div>
+                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m5 10V5m5 14v-7m5 7H3"/></svg>本小时</div>
                   <div id="kpi-hour" class="kpi-value tabular">—</div>
-                  <div id="kpi-hour-sub" class="kpi-sub">每小时请求上限</div>
+                  <div id="kpi-hour-sub" class="kpi-sub">每小时上限</div>
                 </div>
                 <div class="kpi-card tone-2">
-                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-8 4 15 3-9h5"/></svg>P50 延迟</div>
+                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-8 4 15 3-9h5"/></svg>推理耗时</div>
                   <div id="kpi-p50" class="kpi-value tabular">—</div>
-                  <div id="kpi-latency-sub" class="kpi-sub">最近推理的中位耗时</div>
+                  <div id="kpi-latency-sub" class="kpi-sub">中位数 P50</div>
                 </div>
                 <div class="kpi-card tone-3">
-                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v8l-8 8H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm8 17v-4a3 3 0 0 1 3-3h4M7 9h1m4 0h1"/></svg>专属表情</div>
+                  <div class="kpi-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v8l-8 8H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm8 17v-4a3 3 0 0 1 3-3h4M7 9h1m4 0h1"/></svg>可用表情</div>
                   <div id="kpi-stickers" class="kpi-value tabular">—</div>
-                  <div id="kpi-sticker-sub" class="kpi-sub">当前启用 / 库存总数</div>
+                  <div id="kpi-sticker-sub" class="kpi-sub">启用 / 总数</div>
                 </div>
               </div>
           </section>
-          <section class="postcard-spacetime" aria-label="双地时空同步">
+          <section class="postcard-spacetime" aria-label="两地时间">
             <div class="postcard-inner">
               <div class="postcard-head">
                 <div class="postcard-title-wrap">
                   <span class="postcard-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
                   </span>
-                  <h2>双地时空同步</h2>
+                  <h2>两地时间</h2>
                 </div>
                 <div class="postcard-head-right">
                   <svg class="postmark-svg" viewBox="0 0 76 36" fill="none" aria-hidden="true">
@@ -341,7 +357,7 @@
         </section>
 
         <!-- 第四行：最近推理记录 -->
-        <div class="card metrics-card">
+        <div id="inference-history" class="card metrics-card">
           <div class="card-header">
             <div class="row" style="gap:10px;">
               <h2 class="card-title">最近推理记录</h2>
@@ -365,33 +381,16 @@
 
       <!-- ==================== 2. 模型与接口 ==================== -->
       <section id="tab-models" class="tab-panel">
-        <div class="card models-hub-bar">
-          <div class="models-hub-top">
-            <div>
-              <h2 class="card-title">模型分配与外部接口</h2>
-              <div class="card-desc">管理主对话引擎、跨池容灾、决策质检、联网查询及 Gemini API 凭据</div>
-            </div>
-            <div class="models-summary-pills">
-              <span class="models-summary-chip">
-                <span class="msc-label">主模型</span>
-                <strong id="models-summary-primary" class="msc-val">—</strong>
-              </span>
-              <span class="models-summary-chip">
-                <span class="msc-label">决策与联网</span>
-                <strong id="models-summary-review" class="msc-val">—</strong>
-              </span>
-              <span class="models-summary-chip">
-                <span class="msc-label">API 凭据</span>
-                <strong id="models-summary-api" class="msc-val">检测中…</strong>
-              </span>
-            </div>
-          </div>
-
-          <div id="models-subtabs" class="segmented-tabs" role="tablist" aria-label="模型与接口子模块">
-            <button class="seg-tab active" role="tab" aria-selected="true" aria-controls="models-sub-dispatch" data-models-sub="dispatch" type="button">主模型与容灾路由</button>
-            <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-review" data-models-sub="review" type="button">决策与联网</button>
-            <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-credentials" data-models-sub="credentials" type="button">API 接入凭据</button>
-          </div>
+        <div id="models-subtabs" class="segmented-tabs" role="tablist" aria-label="模型与接口子模块">
+          <button class="seg-tab active" role="tab" aria-selected="true" aria-controls="models-sub-dispatch" data-models-sub="dispatch" type="button">
+            <span>模型调度</span><span id="models-summary-primary" class="msc-val">—</span>
+          </button>
+          <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-review" data-models-sub="review" type="button">
+            <span>决策与联网</span><span id="models-summary-review" class="msc-val">—</span>
+          </button>
+          <button class="seg-tab" role="tab" aria-selected="false" aria-controls="models-sub-credentials" data-models-sub="credentials" type="button">
+            <span>API 凭据</span><span id="models-summary-api" class="msc-val">检测中…</span>
+          </button>
         </div>
 
         <!-- 子面板 1：主模型与容灾路由（模式驱动工作台） -->
@@ -401,10 +400,10 @@
             <div class="dispatch-workbench-head">
               <div class="dispatch-head-title">
                 <div class="row" style="gap:8px; flex-wrap:wrap;">
-                  <h2 class="card-title">模型调度工作台</h2>
+                  <h2 class="card-title">调度模式</h2>
                   <span id="dyn-status-badge" class="badge">固定单模型</span>
                 </div>
-                <div class="card-desc">先选调度模式，再点槽位卡挑选模型；所有改动在底部一键保存生效</div>
+                <div class="card-desc">选择模式和模型后，在底部保存更改。</div>
               </div>
               <div class="dispatch-head-actions">
                 <div id="backend-pills" class="backend-pills compact" role="group" aria-label="运行协议"></div>
@@ -875,7 +874,7 @@
                     <input id="gr-api-failover-enabled" type="checkbox" checked />
                     <strong>双渠道热备（AI Studio ⇄ Vertex AI）</strong>
                   </div>
-                  <span class="ftc-desc">主渠道 429/故障时自动切换另一已配置渠道；全限流则 0ms 回退 FTS5</span>
+                  <span class="ftc-desc">主渠道限流或故障时切换到已配置的备用渠道。全部限流时使用 FTS5 全文检索。</span>
                 </label>
               </div>
             </div>
@@ -2655,7 +2654,7 @@
       </div>
       <svg class="tank-front-inline-svg" viewBox="0 0 210 142" aria-hidden="true"><use href="#pet-tank-front"/></svg>
     </div>
-    <span id="dock-stool-empty-tag" class="stool-empty-tag">肥鱼爬出鱼缸啦 · 点缸叫回</span>
+    <span id="dock-stool-empty-tag" class="stool-empty-tag">点这里叫回</span>
   </div>
 </div>
 
@@ -2806,11 +2805,11 @@
 <dialog id="quick-nav" aria-label="快速跳转">
   <div class="quick-shell">
     <div class="quick-head">
-      <input id="quick-query" role="combobox" aria-label="搜索控制台页面" aria-controls="quick-results" aria-expanded="true" aria-autocomplete="list" autocomplete="off" placeholder="想去哪里？试试「模型」或「Spotify」" />
+      <input id="quick-query" role="combobox" aria-label="搜索页面、设置或拓展" aria-controls="quick-results" aria-expanded="true" aria-autocomplete="list" autocomplete="off" placeholder="试试「记忆备份」「API」或「Spotify」" />
       <button type="button" class="btn btn-ghost btn-sm" id="quick-close" aria-label="关闭搜索">Esc</button>
     </div>
-    <div id="quick-results" role="listbox" aria-label="页面"></div>
-    <p id="quick-empty" role="status" hidden>没有匹配的页面，换个关键词试试</p>
+    <div id="quick-results" role="listbox" aria-label="页面和设置"></div>
+    <p id="quick-empty" role="status" hidden>没找到相关页面或设置，试试更短的关键词。</p>
     <footer>↑ ↓ 选择　 Enter 跳转　 Esc 关闭</footer>
   </div>
 </dialog>

@@ -69,6 +69,42 @@ async def check_metrics(page, root):
     await page.locator("#metric-close").click()
 
 
+async def check_navigation(page):
+    async def jump(query, selector):
+        await page.keyboard.press("Control+k")
+        await page.fill("#quick-query", query)
+        await page.keyboard.press("Enter")
+        await page.wait_for_selector(selector)
+        assert await page.locator("#quick-nav").is_hidden()
+
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await jump("API 凭据", "#models-sub-credentials.active")
+    await page.locator('[data-models-sub="credentials"]').focus()
+    await page.keyboard.press("ArrowLeft")
+    assert await page.locator("#models-sub-review").is_visible()
+    await page.keyboard.press("Home")
+    assert await page.locator("#models-sub-dispatch").is_visible()
+    assert await page.locator("#dispatch-save-bar").evaluate("el=>getComputedStyle(el).position === 'static'")
+    await page.wait_for_selector("#dock-stool", state="hidden")
+    await page.wait_for_selector("#pet-actor", state="hidden")
+    await jump("初识日期", "#life-bond[open] > summary:focus")
+    await jump("记忆备份", "#mem-bak-summary-badge:focus")
+    await jump("提醒", "#book-tasks-panel:not([hidden])")
+    await jump("GitHub", "#updater-title:focus")
+    await jump("Spotify", "#catalog-search:focus")
+    assert await page.input_value("#catalog-search") == "spotify"
+    assert await page.locator("#catalog-search").evaluate("el=>el.clientWidth>innerWidth/2")
+    await jump("总览", "#tab-overview.active")
+    for width in (320, 390, 768, 901, 1440):
+        await page.set_viewport_size({"width": width, "height": 880})
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), width
+    await page.keyboard.press("Control+k")
+    await page.fill("#quick-query", "missing-entry")
+    assert await page.locator("#quick-empty").is_visible()
+    await page.keyboard.press("Escape")
+    assert await page.locator("#quick-nav").is_hidden()
+
+
 async def exercise(browser, server, hub, output):
     root = str(server.make_url("/"))
     page = await browser.new_page(reduced_motion="reduce", color_scheme="dark", viewport={"width": 1440, "height": 930})
@@ -168,6 +204,7 @@ async def exercise(browser, server, hub, output):
     await page.wait_for_selector('#sticker-drawer.open', state="hidden")
     assert hub.store.get_sticker_by_alias("test").description == "测试画面描述"
     await check_metrics(page, root)
+    await check_navigation(page)
     assert not errors, errors
     await page.close()
 
