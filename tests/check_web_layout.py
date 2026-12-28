@@ -1,8 +1,9 @@
 """Offline browser regression check. Run with Python Playwright and Chromium installed."""
 from pathlib import Path
-import shutil
 
 from playwright.sync_api import sync_playwright
+
+from console_browser import chromium_path
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "dafeiyu_lite" / "web_assets"
@@ -77,7 +78,7 @@ def check_cognition(browser, touch):
 
 if __name__ == "__main__":
     with sync_playwright() as playwright:
-        chromium = playwright.chromium.launch(executable_path=shutil.which("chromium"))
+        chromium = playwright.chromium.launch(executable_path=chromium_path())
         for has_touch in (False, True):
             check_cognition(chromium, has_touch)
         chromium.close()

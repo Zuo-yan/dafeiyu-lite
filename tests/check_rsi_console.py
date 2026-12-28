@@ -1,6 +1,5 @@
 """Local-only browser check. Real app, temporary fixture, fake completion, no live actions."""
 import asyncio
-import shutil
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,8 @@ from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestServer
 from playwright.async_api import async_playwright
+
+from console_browser import chromium_path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -162,9 +163,7 @@ async def exercise(browser, base, svc):
 
 
 async def main():
-    paths = ["C:/Program Files/Google/Chrome/Application/chrome.exe",
-             "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"]
-    browser_path = shutil.which("chromium") or next((p for p in paths if Path(p).is_file()), None)
+    browser_path = chromium_path()
     with tempfile.TemporaryDirectory() as tmp:
         hub, app = setup(tmp)
         try:

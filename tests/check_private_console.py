@@ -2,13 +2,14 @@
 import asyncio
 import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 from unittest.mock import patch
 
 from aiohttp.test_utils import TestServer
 from playwright.async_api import async_playwright
+
+from console_browser import chromium_path, fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dafeiyu_lite.config import AppConfig
@@ -139,7 +140,17 @@ async def exercise(browser, server, hub, output=None):
 
 
 async def main(output=None, *, exercise=exercise):
-    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"QQ_OWNER_PRIVATE_OPENID": "fixture", "PATH": os.environ["PATH"], "HOME": tmp}, clear=True):
+    # 先让 Playwright 创建一次性浏览器配置，再单独隔离应用的环境变量。
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(executable_path=chromium_path())
+        try:
+            await exercise_fixture(browser, exercise, output)
+        finally:
+            await browser.close()
+
+
+async def exercise_fixture(browser, exercise, output):
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, fixture_env(tmp), clear=True):
         root = Path(tmp)
         (root / "persona_v2.example.md").write_bytes(
             (Path(__file__).resolve().parents[1] / "data/persona_v2.example.md").read_bytes()
@@ -149,6 +160,7 @@ async def main(output=None, *, exercise=exercise):
             runtime_dir=root, db_path=root / "fixture.db", settings_path=root / "settings.json",
             stickers_manifest_path=root / "empty.json", stickers_dir=root / "stickers",
             extensions_local_dir=root / "extensions", embedding_enabled=False, decision_enabled=False,
+            agy_bin=None, codex_bin=None, agy_sandbox_dir=root / "agy", codex_sandbox_dir=root / "codex",
         ), load_persisted=False)
         try:
             book = hub.notebook
@@ -160,10 +172,7 @@ async def main(output=None, *, exercise=exercise):
                     hub.store.append_turn("private:fixture", role="user", sender_id="fixture", content=text,
                                           diary_stamp=(f"2026-12-{day:02d}", hm))
             async with TestServer(WebUIServer(hub).app) as server:
-                async with async_playwright() as playwright:
-                    browser = await playwright.chromium.launch(executable_path=shutil.which("chromium"))
-                    await exercise(browser, server, hub, output)
-                    await browser.close()
+                await exercise(browser, server, hub, output)
         finally:
             await hub.close()
 

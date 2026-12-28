@@ -6960,7 +6960,7 @@ async function handleSelfUpdaterAction(action, btnEl) {
     const applyDeploy = action === 'deploy' || alignUpstream || aiMerge || pushToGithub;
     if (pushToGithub && !updaterSnapshot.settings?.token_configured) {
       showToast('推送到 GitHub 需要先在下方「同步设置」填写具备写入权限的 GitHub Token 并保存', 'warn');
-      const detailsEl = document.querySelector('.updater-options');
+      const detailsEl = $('updater-form')?.closest('details');
       if (detailsEl) detailsEl.open = true;
       return;
     }

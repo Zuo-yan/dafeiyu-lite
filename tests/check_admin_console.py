@@ -132,21 +132,32 @@ async def exercise(browser, server, hub, output):
         await page.wait_for_selector(".changelog-card.is-latest")
         await check_palette(page, mode, [".is-latest .changelog-card-title", ".is-latest .changelog-highlights li"])
     switch = page.locator("#updater-enabled")
+    update_toggle = page.locator("#tab-changelog .updater-card .toggle-slider")
     await page.wait_for_selector("#updater-enabled:enabled")
     assert await switch.is_checked()
-    await page.locator(".updater-card .toggle-slider").click()
+    await update_toggle.click()
     await page.wait_for_selector("#updater-enabled:enabled:not(:checked)")
     assert not hub.get_self_updater_status()["enabled"]
+    await page.goto(root + "#rsi")
+    await page.wait_for_selector("#rsi-enabled:enabled:checked")
+    async with page.expect_response("**/api/rsi/settings") as response:
+        await page.locator("#tab-rsi .toggle-slider").click()
+    assert (await response.value).status == 200
+    assert not hub.get_self_updater_status()["enabled"]
+    await page.goto(root + "#changelog")
     await page.reload()
     await page.wait_for_selector("#updater-enabled:enabled:not(:checked)")
     assert await page.locator('[data-updater-action="check"]').is_disabled()
-    await page.locator(".updater-card .toggle-slider").click()
+    await update_toggle.click()
     await page.wait_for_selector("#updater-enabled:enabled:checked")
-    await page.click(".updater-options summary")
+    await page.click("#tab-changelog .updater-options summary")
     await page.select_option("#updater-mode", "manual")
     await page.click("#updater-form button[type=submit]")
     await page.wait_for_selector("#updater-fields:enabled")
     assert hub.get_self_updater_status()["sync_mode"] == "manual"
+    await page.goto(root + "#rsi")
+    await page.wait_for_selector("#rsi-enabled:enabled:not(:checked)")
+    assert hub.get_self_updater_status()["enabled"]
     await page.goto(root + "#notebook")
     await page.wait_for_selector("#book-title")
     assert not await page.locator("#book-auto-learn-enabled, #book-diary-enabled").count()
