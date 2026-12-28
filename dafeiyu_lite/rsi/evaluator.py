@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import statistics
@@ -35,10 +36,12 @@ def _tail_text(text: str, max_lines: int = 24, max_chars: int = 2400) -> str:
 
 
 def _tests_passed(return_code: int, output: str) -> bool:
-    """空套件或全部跳过不能作为行为验证证据。"""
-    counts = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
-    skipped = re.findall(r"^OK \(.*?skipped=(\d+)", output, re.MULTILINE)
-    return return_code == 0 and bool(counts) and int(counts[-1]) > (int(skipped[-1]) if skipped else 0)
+    """每个模块至少要有一个真正通过的用例，不能只跳过或全部预期失败。"""
+    summary = re.search(r"^Ran (\d+) tests? in [^\n]+\s+OK(?: \(([^\n]*)\))?\s*\Z", output, re.MULTILINE)
+    if return_code or not summary:
+        return False
+    excluded = re.findall(r"(?:skipped|expected failures)=(\d+)", summary[2] or "")
+    return int(summary[1]) > sum(map(int, excluded))
 
 
 def _run_python_subprocess(
@@ -139,7 +142,7 @@ class CodeEvaluator:
                 timeout_sec=timeout_sec or self.test_timeout_sec,
             )
             combined = "\n".join(p for p in (err.strip(), out.strip()) if p)
-            return _tests_passed(rc, combined), _tail_text(combined), elapsed
+            return _tests_passed(rc, err), _tail_text(combined), elapsed
         finally:
             try:
                 script_path.unlink(missing_ok=True)
@@ -157,15 +160,22 @@ class CodeEvaluator:
         """运行任务绑定的回归单元测试集合。"""
         if not regression_tests:
             return False, "没有匹配的回归测试", 0.0
-        args = ["-m", "unittest", *list(regression_tests)]
-        rc, out, err, elapsed = _run_python_subprocess(
-            python_exe=self.python_executable,
-            args=args,
-            cwd=sandbox_root,
-            timeout_sec=self.test_timeout_sec,
-        )
-        combined = "\n".join(p for p in (err.strip(), out.strip()) if p)
-        return _tests_passed(rc, combined), _tail_text(combined), elapsed
+        started = time.perf_counter()
+        summaries = []
+        # 分模块验证，避免一个非空套件掩盖其他文件的空测试。全部模块共用同一超时预算。
+        for module in dict.fromkeys(regression_tests):
+            remaining = self.test_timeout_sec - (time.perf_counter() - started)
+            if remaining <= 0:
+                return False, "回归测试总时限已到", (time.perf_counter() - started) * 1000
+            rc, out, err, _ = _run_python_subprocess(
+                python_exe=self.python_executable, args=["-m", "unittest", module],
+                cwd=sandbox_root, timeout_sec=remaining,
+            )
+            if not _tests_passed(rc, err):
+                diagnostic = _tail_text(f"{err}\n{out}", max_chars=2000)
+                return False, f"{module} 未通过有效回归测试\n{diagnostic}", (time.perf_counter() - started) * 1000
+            summaries.append(f"{module}: {_tail_text(err, max_lines=3)}")
+        return True, _tail_text("\n".join(summaries)), (time.perf_counter() - started) * 1000
 
     def _run_benchmark_once(self, sandbox_root: Path, benchmark_code: str) -> tuple[bool, float, str]:
         """运行单次基准测试脚本，约定最后一行 stdout 输出 JSON `{\"elapsed_ms\": float}`。"""
@@ -187,8 +197,11 @@ class CodeEvaluator:
                 return False, 0.0, "基准脚本未输出 JSON 计时结果"
             try:
                 data = json.loads(last_lines[-1])
-                val = float(data["elapsed_ms"])
-                if val <= 0.0:
+                raw = data["elapsed_ms"]
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    return False, 0.0, "基准耗时必须为数值"
+                val = float(raw)
+                if not math.isfinite(val) or val <= 0.0:
                     return False, 0.0, f"无效耗时: {val}"
                 return True, val, ""
             except Exception as parse_err:

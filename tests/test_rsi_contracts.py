@@ -16,7 +16,7 @@ from dafeiyu_lite.rsi import (
     BUILTIN_META_POLICIES, CallablePatchProvider, CodeRsiEngine, ProblemTicket, ReplayPatchProvider,
     PatchEdit, RsiLedger, RsiWebService, VerifiedRollbackController, export_verified_candidate, run_rsi_patrol,
 )
-from dafeiyu_lite.rsi.evaluator import _run_python_subprocess
+from dafeiyu_lite.rsi.evaluator import _run_python_subprocess, _tests_passed
 
 TARGET = "dafeiyu_lite/fixture.py"
 RESPONSE = json.dumps({"edits": [{"path": TARGET, "search": "return 0", "replace": "return 1"}]})
@@ -43,6 +43,34 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True, stderr=subprocess.PIPE).strip()
+
+    def test_each_regression_module_must_run_a_passing_case(self):
+        good = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n"
+        (self.repo / "first.py").write_text(good)
+        for bad in ("import unittest\n", good.replace("pass", "self.skipTest('fixture')"),
+                    good.replace("def test_ok(self): pass", "@unittest.expectedFailure\n    def test_ok(self): self.fail()")):
+            (self.repo / "second.py").write_text(bad)
+            ok, detail, _ = self.engine.evaluator.run_regression_suite(self.repo, regression_tests=("first", "second"))
+            self.assertFalse(ok)
+            self.assertIn("second", detail)
+        self.assertTrue(_tests_passed(0, "Ran 3 tests in 0.1s\n\nOK (skipped=1, expected failures=1)\n"))
+        self.assertFalse(_tests_passed(0, "Ran 1 test in 0.1s\n\nFAILED (failures=1)\n"))
+
+    def test_multiple_regression_modules_share_one_timeout(self):
+        evaluator = self.engine.evaluator
+        with patch("dafeiyu_lite.rsi.evaluator.time.perf_counter", side_effect=[0, 0, 2, 3]), \
+                patch("dafeiyu_lite.rsi.evaluator._run_python_subprocess",
+                      return_value=(0, "", "Ran 1 test in 0.1s\n\nOK\n", 10)) as run:
+            self.assertTrue(evaluator.run_regression_suite(self.repo, regression_tests=("first", "second"))[0])
+        self.assertEqual([c.kwargs["timeout_sec"] for c in run.call_args_list],
+                         [evaluator.test_timeout_sec, evaluator.test_timeout_sec - 2])
+
+    def test_benchmark_requires_finite_positive_measurements(self):
+        for elapsed in (False, True, 0, -1, float("nan"), float("inf"), "1", 1.5):
+            with patch("dafeiyu_lite.rsi.evaluator._run_python_subprocess",
+                       return_value=(0, json.dumps({"elapsed_ms": elapsed}), "", 1)):
+                ok, _, _ = self.engine.evaluator._run_benchmark_once(self.repo, "pass")
+                self.assertEqual(ok, elapsed == 1.5)
 
     def init_repo(self):
         self.git("init", "-b", "main")
