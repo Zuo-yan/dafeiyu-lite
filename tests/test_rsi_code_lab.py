@@ -470,8 +470,16 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
     def test_codebase_diagnostics_scanner_finds_real_signals(self) -> None:
         findings = scan_codebase_diagnostics(PACKAGE_ROOT)
         self.assertGreaterEqual(len(findings), 3)
-        rules = {f.rule for f in findings}
-        self.assertIn("float_parse_missing_isfinite", rules)
+        # 用固定样例验证缺陷检测，修复真实项目后不应再依赖线上缺陷来让测试通过。
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "dafeiyu_lite"
+            fixture.mkdir()
+            (fixture / "sample.py").write_text(
+                "def parse_quota(raw): return float(raw)\n"
+                "def generate_message(timeout): return float(timeout)\n", encoding="utf-8"
+            )
+            hits = scan_codebase_diagnostics(Path(tmp))
+            self.assertEqual([(f.symbol, f.rule) for f in hits], [("parse_quota", "float_parse_missing_isfinite")])
         # 确认扫描器绝不会报告受保护的 RSI 目录自身
         self.assertTrue(all(not f.rel_path.startswith("dafeiyu_lite/rsi/") for f in findings))
 

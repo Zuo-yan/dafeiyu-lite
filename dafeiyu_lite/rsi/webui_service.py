@@ -200,6 +200,9 @@ class RsiWebService:
         return updated
 
     def resolve_effective_model(self, explicit: str = "") -> str:
+        backend = getattr(self.hub, "backend", None)
+        if getattr(backend, "backend_name", "") == "codex_app_server":
+            return f"codex({backend.effort})"
         chosen = (explicit or self.load_settings().get("model_id") or "").strip()
         if chosen:
             return chosen
@@ -433,11 +436,7 @@ class RsiWebService:
             sandbox_dir=self.out_dir / "agy_sandbox",
         )
 
-        async def _standalone_llm(prompt: str, purpose: str) -> tuple[str, str]:
-            prop = await provider.propose(prompt, ticket_id=purpose, round_index=1)
-            return prop.raw_text, prop.model_id or eff_model
-
-        return _standalone_llm, provider
+        return provider.complete, provider
 
     async def trigger_scan(self) -> dict[str, Any]:
         if self.is_running():

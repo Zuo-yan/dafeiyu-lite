@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
-import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,7 +14,6 @@ from .evaluator import CodeEvaluator
 from .guardrails import normalize_rel_path
 from .ledger import RsiLedger
 from .models import (
-    CONTRACT_VERSION,
     CandidateRecord,
     CandidateState,
     EnvironmentContract,
@@ -33,7 +31,7 @@ from .patcher import (
     render_unified_diff,
 )
 from .proposer import PatchProvider, build_proposal_prompt, build_repair_prompt
-from .sandbox import read_files_snapshot, resolve_git_head_sha
+from .sandbox import read_files_snapshot
 
 
 @dataclass(slots=True)
@@ -109,30 +107,24 @@ class CodeRsiEngine:
         """在隔离沙箱内对单张任务单执行完整「预检 -> 提案 -> 护栏 -> 门禁/盲测 -> 迭代自修 -> 记账」闭环。"""
         t0 = time.perf_counter()
         self.ledger.upsert_meta_policy(meta_policy)
-        base_sha = resolve_git_head_sha(self.source_root)
-        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-
-        contract = contract_override or EnvironmentContract(
-            task_id=ticket.ticket_id,
-            base_sha=base_sha,
-            python_version=py_ver,
+        expected = self.evaluator.contract_for(
+            self.source_root, ticket,
             model_id=str(getattr(provider, "model_id", "") or "unknown"),
-            meta_policy_id=meta_policy.policy_id,
-            allowed_files=tuple(normalize_rel_path(p) for p in ticket.target_files),
-            contract_version=CONTRACT_VERSION,
+            policy_id=meta_policy.policy_id, overlay_files=overlay_files,
         )
+        contract = contract_override or expected
 
         exp_id = self.ledger.start_experiment(
             ticket_id=ticket.ticket_id,
             category=ticket.category,
             title=ticket.title,
-            base_sha=contract.base_sha,
-            model_id=contract.model_id,
+            base_sha=expected.base_sha,
+            model_id=expected.model_id,
             meta_policy_id=meta_policy.policy_id,
         )
 
         # Gate 0: 环境契约前置校验（不合法契约零 Token 消耗直接判 inconclusive_contract，绝不晋级）
-        contract_err = contract.validate()
+        contract_err = contract.validate(expected)
         if contract_err:
             self.ledger.finish_experiment(
                 experiment_id=exp_id,
@@ -289,6 +281,8 @@ class CodeRsiEngine:
                 contract=contract,
                 edits=proposal.edits,
                 overlay_files=overlay_files,
+                model_id=proposal.model_id or contract.model_id,
+                policy_id=meta_policy.policy_id,
             )
             diff_text = render_unified_diff(before_files, after_files) if before_files else preview_diff
             patch_sha = compute_patch_sha256(diff_text) if diff_text else preview_sha
@@ -330,6 +324,7 @@ class CodeRsiEngine:
             rounds_used=len(candidates),
             summary={
                 "final_state": str(candidates[-1].state) if candidates else final_status,
+                "simulation": contract.simulation,
                 "accepted_diff_lines": accepted_rec.diff_lines if accepted_rec else 0,
                 "total_duration_ms": round(total_ms, 1),
             },
@@ -470,6 +465,8 @@ class VerifiedRollbackController:
         """事务校验激活额度 -> 备份 LKG -> 应用补丁 -> 上线后验证；失败则自动触发验证型回滚。"""
         if self.evolution_frozen:
             return False, f"自动晋级已冻结：{self.freeze_reason}", None
+        if not candidate.eval_report or candidate.eval_report.contract.simulation:
+            return False, "缺少真实基线验证或仅为模拟实验，不能晋级", None
 
         ok_act, act_info = self.ledger.try_record_activation(
             candidate_id=candidate.candidate_id,

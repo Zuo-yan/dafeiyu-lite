@@ -104,7 +104,7 @@ def scan_codebase_diagnostics(
                     and sub.func.id == "float"
                     and sub.args
                     and not has_isfinite
-                    and any(k in func_name.lower() for k in ("parse", "retry", "timeout", "score", "rate", "quota"))
+                    and {"parse", "retry", "timeout", "score", "rate", "quota"}.intersection(func_name.lower().split("_"))
                 ):
                     float_parse_lines.append(getattr(sub, "lineno", node.lineno))
 

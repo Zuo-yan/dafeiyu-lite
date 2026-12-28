@@ -22,6 +22,9 @@ from .models import GuardrailReport, GuardrailViolation
 # 绝对禁止 RSI 触碰的目录/文件前缀（包含 RSI 引擎自身，防止修改评估器/护栏）
 RSI_PROTECTED_PREFIXES: tuple[str, ...] = (
     "dafeiyu_lite/rsi/",
+    "dafeiyu_lite/web_assets/rsi.js",
+    "dafeiyu_lite/update_recovery.py",
+    "scripts/rsi_",
     "dafeiyu_lite/web_auth.py",
     "dafeiyu_lite/api_secrets.py",
     "runtime/",
@@ -89,19 +92,19 @@ def normalize_rel_path(raw_path: str) -> str:
 
 
 def is_rsi_protected_path(rel_path: str, *, allow_test_edits: bool = False) -> bool:
-    norm = normalize_rel_path(rel_path)
-    if not norm or norm.startswith("/"):
+    norm = normalize_rel_path(rel_path).casefold()
+    if not norm or norm.startswith("/") or ":" in norm or "\x00" in norm:
         return True
     parts = norm.split("/")
-    if any(p in ("", ".", "..", "__pycache__") for p in parts):
+    if any(p in ("", ".", "..", "__pycache__") or p.endswith((" ", ".")) for p in parts):
         return True
     if parts[0].startswith(".env"):
         return True
     if not allow_test_edits and (norm == "tests" or norm.startswith("tests/")):
         return True
     for pref in RSI_PROTECTED_PREFIXES:
-        clean_pref = pref.rstrip("/")
-        if norm == clean_pref or norm.startswith(pref):
+        clean_pref = pref.rstrip("/").casefold()
+        if norm == clean_pref or norm.startswith(pref.casefold()):
             return True
     return False
 

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Iterable
+
+from .guardrails import is_rsi_protected_path, normalize_rel_path
 
 
 _COPY_IGNORE = shutil.ignore_patterns(
@@ -20,7 +24,19 @@ _COPY_IGNORE = shutil.ignore_patterns(
     "venv",
     ".env",
     ".env.*",
+    "persona_v2.md",
+    "persona.md",
+    "*.sqlite3*",
+    "*.log",
+    "*.pem",
+    "*.key",
 )
+
+
+def source_digest(files: dict[str, str]) -> str:
+    """绑定评估时读取的实际内容，兼容无 Git 和有未提交变更的环境。"""
+    data = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def resolve_git_head_sha(repo_root: Path) -> str:
@@ -96,7 +112,9 @@ class SandboxWorkspace:
         if self.root is None or not self.overlay_files:
             return
         for rel, content in self.overlay_files.items():
-            clean_rel = str(rel).replace("\\", "/").lstrip("./")
+            clean_rel = normalize_rel_path(rel)
+            if is_rsi_protected_path(clean_rel):
+                raise ValueError("实验覆盖文件不在允许范围内")
             dst = (self.root / clean_rel).resolve()
             dst.relative_to(self.root)
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -124,14 +142,14 @@ def read_files_snapshot(root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
     root_resolved = Path(root).resolve()
     snap: dict[str, str] = {}
     for raw in rel_paths:
-        rel = str(raw).replace("\\", "/").strip().lstrip("./")
-        if not rel:
+        rel = normalize_rel_path(raw)
+        if is_rsi_protected_path(rel, allow_test_edits=True):
             continue
         p = (root_resolved / rel).resolve()
         try:
             p.relative_to(root_resolved)
         except ValueError:
             continue
-        if p.is_file():
+        if p == root_resolved / rel and p.is_file():
             snap[rel] = p.read_text(encoding="utf-8", errors="replace")
     return snap

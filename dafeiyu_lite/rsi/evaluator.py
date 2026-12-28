@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .guardrails import evaluate_guardrails
+from .guardrails import evaluate_guardrails, is_rsi_protected_path, normalize_rel_path
 from .models import (
     BenchmarkComparison,
     CandidateState,
@@ -22,7 +23,7 @@ from .models import (
     ProblemTicket,
 )
 from .patcher import PatchApplicationError, apply_edits_to_tree
-from .sandbox import SandboxWorkspace
+from .sandbox import SandboxWorkspace, read_files_snapshot, resolve_git_head_sha, source_digest
 
 
 def _tail_text(text: str, max_lines: int = 24, max_chars: int = 2400) -> str:
@@ -33,6 +34,13 @@ def _tail_text(text: str, max_lines: int = 24, max_chars: int = 2400) -> str:
     return tail
 
 
+def _tests_passed(return_code: int, output: str) -> bool:
+    """空套件或全部跳过不能作为行为验证证据。"""
+    counts = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
+    skipped = re.findall(r"^OK \(.*?skipped=(\d+)", output, re.MULTILINE)
+    return return_code == 0 and bool(counts) and int(counts[-1]) > (int(skipped[-1]) if skipped else 0)
+
+
 def _run_python_subprocess(
     *,
     python_exe: str,
@@ -40,10 +48,16 @@ def _run_python_subprocess(
     cwd: Path,
     timeout_sec: float = 90.0,
 ) -> tuple[int, str, str, float]:
-    env = dict(os.environ)
+    # 只向测试子进程传递运行解释器和临时目录所需的环境。
+    env = {key: os.environ[key] for key in
+           ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP", "TMPDIR", "TZ", "PATHEXT")
+           if key in os.environ}
+    env.update(HOME=str(cwd), USERPROFILE=str(cwd), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="file")
     env["PYTHONPATH"] = str(cwd)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
@@ -79,6 +93,31 @@ class CodeEvaluator:
         self.test_timeout_sec = float(test_timeout_sec)
         self.benchmark_trials = max(3, int(benchmark_trials))
 
+    def contract_for(
+        self, root: Path, ticket: ProblemTicket, *, model_id: str, policy_id: str,
+        overlay_files: Mapping[str, str] | None = None,
+    ) -> EnvironmentContract:
+        targets = tuple(normalize_rel_path(path) for path in ticket.target_files)
+        if any(is_rsi_protected_path(path, allow_test_edits=ticket.allow_test_edits) for path in targets):
+            raise ValueError("任务涉及受保护路径")
+        sources = read_files_snapshot(root, targets)
+        for path, content in (overlay_files or {}).items():
+            if path not in targets or is_rsi_protected_path(path):
+                raise ValueError("实验覆盖文件超出任务范围")
+            sources[path] = content
+        version = ".".join(map(str, sys.version_info[:3]))
+        if self.python_executable != sys.executable:
+            rc, out, _, _ = _run_python_subprocess(
+                python_exe=self.python_executable, cwd=root, timeout_sec=10,
+                args=["-I", "-S", "-c", "import platform; print(platform.python_version())"],
+            )
+            version = out.strip() if rc == 0 else "unknown"
+        return EnvironmentContract(
+            task_id=ticket.ticket_id, base_sha=resolve_git_head_sha(root), python_version=version,
+            model_id=model_id, meta_policy_id=policy_id, allowed_files=targets, source_digest=source_digest(sources),
+            simulation=bool(overlay_files),
+        )
+
     def run_inline_test(
         self,
         sandbox_root: Path,
@@ -100,7 +139,7 @@ class CodeEvaluator:
                 timeout_sec=timeout_sec or self.test_timeout_sec,
             )
             combined = "\n".join(p for p in (err.strip(), out.strip()) if p)
-            return rc == 0, _tail_text(combined), elapsed
+            return _tests_passed(rc, combined), _tail_text(combined), elapsed
         finally:
             try:
                 script_path.unlink(missing_ok=True)
@@ -117,7 +156,7 @@ class CodeEvaluator:
     ) -> tuple[bool, str, float]:
         """运行任务绑定的回归单元测试集合。"""
         if not regression_tests:
-            return True, "无额外回归测试指定（已跳过）", 0.0
+            return False, "没有匹配的回归测试", 0.0
         args = ["-m", "unittest", *list(regression_tests)]
         rc, out, err, elapsed = _run_python_subprocess(
             python_exe=self.python_executable,
@@ -126,7 +165,7 @@ class CodeEvaluator:
             timeout_sec=self.test_timeout_sec,
         )
         combined = "\n".join(p for p in (err.strip(), out.strip()) if p)
-        return rc == 0, _tail_text(combined), elapsed
+        return _tests_passed(rc, combined), _tail_text(combined), elapsed
 
     def _run_benchmark_once(self, sandbox_root: Path, benchmark_code: str) -> tuple[bool, float, str]:
         """运行单次基准测试脚本，约定最后一行 stdout 输出 JSON `{\"elapsed_ms\": float}`。"""
@@ -260,6 +299,8 @@ class CodeEvaluator:
             if ticket.require_baseline_fail:
                 if ok:
                     return False, "基线预检失败：目标 Bug 复现测试在基线代码上意外通过（未复现问题）"
+                if not re.search(r"FAILED \(failures=[1-9]", diag) or "errors=" in diag:
+                    return False, "基线测试没有产生有效断言失败，无法确认复现"
                 return True, f"基线确认复现 Bug：\n{diag}"
             if not ok:
                 return False, f"基线预检失败：优化任务的功能基准测试在基线代码上未通过：\n{diag}"
@@ -273,6 +314,8 @@ class CodeEvaluator:
         contract: EnvironmentContract,
         edits: Sequence,
         overlay_files: Mapping[str, str] | None = None,
+        model_id: str | None = None,
+        policy_id: str | None = None,
     ) -> tuple[EvalReport, dict[str, str], dict[str, str]]:
         """在隔离沙箱中对候选补丁执行完整分层门禁验证，返回 `(EvalReport, before_files, after_files)`。"""
         t0 = time.perf_counter()
@@ -280,7 +323,11 @@ class CodeEvaluator:
         empty_guard = GuardrailReport(passed=False)
 
         # Gate 0: 环境契约校验（不满足契约直接 inconclusive_contract，绝不晋级）
-        contract_err = contract.validate()
+        expected = self.contract_for(
+            source_root, ticket, model_id=contract.model_id if model_id is None else model_id,
+            policy_id=contract.meta_policy_id if policy_id is None else policy_id, overlay_files=overlay_files,
+        )
+        contract_err = contract.validate(expected)
         if contract_err:
             gates.append(GateResult(name="contract", passed=False, summary=contract_err))
             return (
@@ -302,6 +349,10 @@ class CodeEvaluator:
         with SandboxWorkspace(source_root, base_sha=contract.base_sha, overlay_files=dict(overlay_files or {})) as cand_root:
             # 应用精确补丁（在未执行任何候选代码前完成）
             try:
+                if source_digest(read_files_snapshot(cand_root, contract.allowed_files)) != contract.source_digest:
+                    raise PatchApplicationError("沙箱基线与评估契约不一致")
+                if any(normalize_rel_path(e.rel_path) not in contract.allowed_files for e in edits):
+                    raise PatchApplicationError("补丁包含任务范围外的文件")
                 before_files, after_files = apply_edits_to_tree(cand_root, list(edits))
             except PatchApplicationError as err:
                 gates.append(GateResult(name="patch_apply", passed=False, summary=str(err), public_diagnostic=str(err)))
@@ -534,7 +585,7 @@ class CodeEvaluator:
                     guardrails=guard,
                     gates=tuple(gates),
                     benchmark=bench_res,
-                    reason="全部门禁与盲测校验通过",
+                    reason="已通过本任务配置的全部检查",
                     public_feedback="",
                     total_duration_ms=(time.perf_counter() - t0) * 1000.0,
                 ),

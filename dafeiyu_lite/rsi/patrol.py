@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -25,7 +26,8 @@ from .evaluator import CodeEvaluator
 from .ledger import RsiLedger
 from .models import CandidateRecord, MetaPolicy, ProblemTicket
 from .proposer import BUILTIN_META_POLICIES, PatchProvider
-from .sandbox import SandboxWorkspace
+from .patcher import compute_patch_sha256, render_unified_diff
+from .sandbox import SandboxWorkspace, read_files_snapshot, resolve_git_head_sha, source_digest
 
 
 class PatrolLockError(RuntimeError):
@@ -129,6 +131,7 @@ class PatrolSummary:
     findings_by_severity: dict[str, int]
     tickets_attempted: int = 0
     accepted_candidates: list[dict[str, Any]] = field(default_factory=list)
+    simulations: list[dict[str, Any]] = field(default_factory=list)
     rejected_candidates: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     mode: str = "scan"
@@ -145,6 +148,7 @@ class PatrolSummary:
             "findings_total": self.findings_total,
             "findings_by_severity": dict(self.findings_by_severity),
             "tickets_attempted": self.tickets_attempted,
+            "simulations": list(self.simulations),
             "accepted_count": len(self.accepted_candidates),
             "rejected_count": len(self.rejected_candidates),
             "accepted_candidates": list(self.accepted_candidates),
@@ -188,6 +192,14 @@ def export_verified_candidate(
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """将通过全部 7 门禁的候选补丁落盘为可复审 `.diff` + `.json`（可选保存为本地候选分支）。"""
+    report = record.eval_report
+    if (not report or not report.accepted or report.contract.task_id != ticket.ticket_id
+            or compute_patch_sha256(record.diff_text) != record.patch_sha256):
+        raise ValueError("缺少匹配的候选验证记录")
+    if report.contract.simulation:
+        return {"candidate_id": record.candidate_id, "ticket_id": ticket.ticket_id,
+                "simulation": True, "state": "accepted", "local_branch": "", "diff_file": "",
+                "note": "仅验证人工注入的故障，不导出补丁或候选分支"}
     cand_dir = Path(out_dir) / "candidates"
     cand_dir.mkdir(parents=True, exist_ok=True)
 
@@ -229,6 +241,10 @@ def export_verified_candidate(
         ),
         "diff_file": str(diff_path),
         "local_branch": local_branch,
+        "branch_saved": bool(local_branch),
+        "branch_note": "已验证并保存本地分支" if local_branch else (
+            "未能验证候选分支，仅保留补丁" if save_local_branch else "未请求导出分支"
+        ),
         "created_at": time.time(),
     }
     meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -245,36 +261,53 @@ def _save_candidate_to_local_branch(
     """在临时 worktree 中把已通过验证的补丁提交到本地候选分支（绝不修改当前工作区，绝不 push）。"""
     safe_ticket = re.sub(r"[^a-zA-Z0-9_-]+", "-", ticket_id).strip("-")[:32] or "ticket"
     branch_name = f"rsi-candidate/{safe_ticket}-{record.patch_sha256[:8]}"
-    check = subprocess.run(
-        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
-        cwd=str(repo_root),
-        capture_output=True,
-        check=False,
-    )
-    if check.returncode == 0:
-        return branch_name
+    contract = record.eval_report.contract
+    if contract.simulation or resolve_git_head_sha(repo_root) != contract.base_sha:
+        return ""
 
-    with SandboxWorkspace(repo_root, prefer_git_worktree=True) as sb_root:
-        if not sb_root or not (sb_root / ".git").exists():
-            return ""
-        steps = [
-            ["git", "checkout", "-b", branch_name],
-            ["git", "apply", "--whitespace=nowarn", str(diff_path)],
-            ["git", "add", "--", *record.changed_files],
-            [
-                "git",
-                "-c", "user.name=dafeiyu-rsi-lab",
-                "-c", "user.email=rsi-lab@local",
-                "commit",
-                "-m",
-                f"rsi(candidate): {ticket_id} ({record.candidate_id})",
-            ],
-        ]
-        for cmd in steps:
-            proc = subprocess.run(cmd, cwd=str(sb_root), capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=45, check=True).stdout.strip()
+
+    # 在 detached HEAD 上应用、核对并提交后再发布分支，失败不能留下指向基线的空分支。
+    try:
+        with SandboxWorkspace(repo_root, base_sha=contract.base_sha, prefer_git_worktree=True) as sb_root:
+            if not (sb_root / ".git").exists():
                 return ""
-    return branch_name
+            before = read_files_snapshot(sb_root, contract.allowed_files)
+            if source_digest(before) != contract.source_digest:
+                return ""
+            crlf = set()
+            for rel in record.changed_files:
+                if rel not in before:
+                    return ""
+                path = sb_root / rel
+                if b"\r\n" in path.read_bytes():
+                    crlf.add(rel)
+                    path.write_text(before[rel], encoding="utf-8", newline="\n")
+            git(sb_root, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", str(diff_path.resolve()))
+            after = read_files_snapshot(sb_root, contract.allowed_files)
+            if compute_patch_sha256(render_unified_diff(before, after)) != record.patch_sha256:
+                return ""
+            for rel in crlf:
+                (sb_root / rel).write_text(after[rel], encoding="utf-8", newline="\r\n")
+            git(sb_root, "add", "--", *record.changed_files)
+            tree = git(sb_root, "write-tree")
+            if tree == git(sb_root, "rev-parse", "HEAD^{tree}"):
+                return ""
+            ref = f"refs/heads/{branch_name}"
+            if not git(sb_root, "branch", "--list", branch_name):
+                git(sb_root, "-c", "user.name=dafeiyu-rsi-lab", "-c", "user.email=rsi-lab@local",
+                    "commit", "-m", f"rsi(candidate): {ticket_id} ({record.candidate_id})")
+                if git(sb_root, "rev-parse", "HEAD^{tree}") != tree:
+                    return ""
+                git(sb_root, "branch", branch_name, "HEAD")
+            if (git(sb_root, "rev-parse", ref + "^") != contract.base_sha
+                    or git(sb_root, "rev-parse", ref + "^{tree}") != tree):
+                return ""
+            return branch_name
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
 
 
 async def run_rsi_patrol(
@@ -303,7 +336,7 @@ async def run_rsi_patrol(
     version = _read_version(repo_root)
 
     with PatrolLock(out_dir / "patrol.lock"):
-        findings: list[DiagnosticFinding] = scan_codebase_diagnostics(repo_root)
+        findings: list[DiagnosticFinding] = await asyncio.to_thread(scan_codebase_diagnostics, repo_root)
         by_sev: dict[str, int] = {}
         for f in findings:
             by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
@@ -368,7 +401,10 @@ async def run_rsi_patrol(
                             save_local_branch=save_local_branch,
                             repo_root=repo_root,
                         )
-                        summary.accepted_candidates.append(exported)
+                        if exported.get("simulation"):
+                            summary.simulations.append(exported)
+                        else:
+                            summary.accepted_candidates.append(exported)
                     else:
                         last_cand = res.candidates[-1] if res.candidates else None
                         reason = (

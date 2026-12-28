@@ -147,19 +147,23 @@ class AgyAcpPatchProvider:
                 pass
             self._temp_dir = None
 
-    async def propose(self, prompt: str, *, ticket_id: str, round_index: int) -> PatchProposal:
+    async def complete(self, prompt: str, purpose: str) -> tuple[str, str]:
+        """返回原始文本，具体工作流分别解析提案列表或实验补丁。"""
         backend = self._ensure_backend()
-        t0 = time.perf_counter()
-        raw_text, used_model, lat_ms, _usage = await backend.complete_text(
-            scope_key=f"rsi_code_lab:{ticket_id}:r{round_index}",
+        raw_text, used_model, _lat, _usage = await backend.complete_text(
+            scope_key=f"rsi_code_lab:{purpose}",
             prompt_text=prompt,
             model_override=self.model_id,
             timeout_sec=self.timeout_sec,
             reset_scope=True,
         )
-        elapsed_ms = float(lat_ms) if lat_ms and lat_ms > 0 else (time.perf_counter() - t0) * 1000.0
+        return str(raw_text), str(used_model or self.model_id)
+
+    async def propose(self, prompt: str, *, ticket_id: str, round_index: int) -> PatchProposal:
+        t0 = time.perf_counter()
+        raw_text, used_model = await self.complete(prompt, f"{ticket_id}:r{round_index}")
         return parse_patch_proposal(
             raw_text,
-            model_id=str(used_model or self.model_id),
-            latency_ms=elapsed_ms,
+            model_id=used_model,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
         )

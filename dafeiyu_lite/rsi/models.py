@@ -73,8 +73,10 @@ class EnvironmentContract:
     meta_policy_id: str
     allowed_files: tuple[str, ...]
     contract_version: int = CONTRACT_VERSION
+    source_digest: str = ""
+    simulation: bool = False
 
-    def validate(self) -> str:
+    def validate(self, expected: EnvironmentContract | None = None) -> str:
         """返回空串表示合法；非空串为具体契约违背原因。"""
         if self.contract_version != CONTRACT_VERSION:
             return f"contract_version_mismatch:{self.contract_version}!={CONTRACT_VERSION}"
@@ -84,6 +86,11 @@ class EnvironmentContract:
                 return f"contract_missing_or_unknown:{field_name}"
         if not self.allowed_files:
             return "contract_empty_allowed_files"
+        if expected is not None:
+            for field_name in ("task_id", "base_sha", "python_version", "model_id",
+                               "meta_policy_id", "allowed_files", "source_digest", "simulation"):
+                if getattr(self, field_name) != getattr(expected, field_name):
+                    return f"contract_mismatch:{field_name}"
         return ""
 
     def to_dict(self) -> dict[str, Any]:
