@@ -570,17 +570,34 @@ class RuntimeHub:
         res = await self.self_updater.reset_staging_and_check(settings)
         return {**res, "status": self.get_self_updater_status()}
 
-    def trigger_self_update(self, *, apply_deploy: bool, expected_sha: str) -> dict:
+    def trigger_self_update(
+        self,
+        *,
+        apply_deploy: bool,
+        expected_sha: str,
+        prefer_upstream_on_conflict: bool = False,
+        conflict_strategy: str = "abort",
+        push_to_github: bool = False,
+    ) -> dict:
         settings = self._updater_settings()
         if not settings.enabled:
             return {"ok": False, "error": "请先开启 GitHub 仓库同步"}
         snap = self.self_updater.get_snapshot(settings)
         if snap["restart_pending"]:
             return {"ok": False, "error": "上次部署尚未完成重启，请检查服务状态后再同步"}
-        if not expected_sha or expected_sha != snap["last_remote_sha"] or not snap["behind_count"]:
+        has_work = bool(snap["behind_count"] or (push_to_github and snap.get("ahead_count")))
+        if not expected_sha or expected_sha != snap["last_remote_sha"] or not has_work:
             return {"ok": False, "error": "更新目标已变化，请重新检查远端提交"}
+        if push_to_github and not settings.github_token and not self.self_updater.allow_local_repos:
+            return {"ok": False, "error": "推送到 GitHub 需要先在「同步设置」填写具备写入权限的 GitHub Token"}
         res = self.self_updater.start_background_update(
-            settings, apply_deploy=apply_deploy, trigger="webui", expected_sha=expected_sha,
+            settings,
+            apply_deploy=apply_deploy,
+            trigger="webui",
+            expected_sha=expected_sha,
+            prefer_upstream_on_conflict=bool(prefer_upstream_on_conflict),
+            conflict_strategy=conflict_strategy,
+            push_to_github=bool(push_to_github),
         )
         return {**res, "status": self.get_self_updater_status()}
 

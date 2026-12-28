@@ -6455,12 +6455,16 @@ function renderSelfUpdaterPanel(snap) {
   const st = String(snap.status || 'idle');
   const running = Boolean(snap.running || st === 'restarting');
   const behind = Number(snap.behind_count || 0);
+  const ahead = Number(snap.ahead_count || 0);
+  const localFiles = Array.isArray(snap.local_changed_files) ? snap.local_changed_files : [];
   const statusMap = {
     idle: ['待检查', ''],
     checking: ['检查中…', 'gemini'],
     up_to_date: ['已是最新', 'ok'],
-    update_available: [`有 ${behind} 条新提交`, 'warn'],
+    local_ahead: [`本地领先 ${localFiles.length || ahead} 项`, 'warn'],
+    update_available: [ahead > 0 ? `双向待合并（↑${localFiles.length || ahead} / ↓${behind}）` : `有 ${behind} 条新提交`, 'warn'],
     running: ['自动合并中…', 'gemini'],
+    pushing: ['推送至 GitHub 中…', 'gemini'],
     ready_to_deploy: ['已预合并待部署', 'gemini'],
     restarting: ['看门狗重启自检中…', 'gemini'],
     deployed: ['已同步上线', 'ok'],
@@ -6473,6 +6477,7 @@ function renderSelfUpdaterPanel(snap) {
   const [stLabel, stCls] = snap.enabled ? (statusMap[st] || [st, '']) : ['已关闭', ''];
   const disabled = running || !snap.enabled || !snap.git_available;
   const canDeploy = !disabled && !snap.restart_pending && behind > 0 && !!snap.last_remote_sha;
+  const canPush = !disabled && !snap.restart_pending && ahead > 0 && !!snap.last_remote_sha;
   const reason = snap.restart_pending && !running ? '请先完成服务重启并确认运行状态，再继续部署。'
     : snap.enabled && snap.sync_mode === 'auto' ? snap.auto_deploy_blocker : '';
   const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'lijial74-sudo/-';
@@ -6528,9 +6533,12 @@ function renderSelfUpdaterPanel(snap) {
           ${tbSteps.map((s) => `<li>${esc(s)}</li>`).join('')}
         </ol>
       ` : ''}
-      ${tb.can_reset_staging ? `
+      ${(tb.can_reset_staging || ((tb.can_ai_merge || tb.can_align_upstream) && canDeploy)) ? `
         <div class="updater-troubleshoot-actions">
-          <button type="button" class="btn btn-secondary btn-sm" data-updater-action="reset-staging" ${disabled ? 'disabled' : ''}>重置更新缓存并重检</button>
+          ${tb.can_reset_staging ? `<button type="button" class="btn btn-secondary btn-sm" data-updater-action="reset-staging" ${disabled ? 'disabled' : ''}>重置更新缓存并重检</button>` : ''}
+          ${(tb.can_ai_merge && canDeploy) ? `<button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy-ai-merge" ${disabled ? 'disabled' : ''}>AI 融合本地与远端并部署</button>` : ''}
+          ${(tb.can_ai_merge && canDeploy && snap.settings?.token_configured) ? `<button type="button" class="btn btn-secondary btn-sm" data-updater-action="deploy-ai-merge-push" ${disabled ? 'disabled' : ''}>AI 融合并推回 GitHub</button>` : ''}
+          ${(tb.can_align_upstream && canDeploy) ? `<button type="button" class="btn btn-danger btn-sm" data-updater-action="deploy-align-upstream" ${disabled ? 'disabled' : ''}>以远端为准覆盖冲突并部署</button>` : ''}
         </div>
       ` : ''}
     </div>
@@ -6538,6 +6546,15 @@ function renderSelfUpdaterPanel(snap) {
 
   const recoveryTipHtml = reason && reason.includes('独立运行的重启与回滚服务') ? `
     <div class="updater-hint">启用方法：在服务器执行 <code>sudo bash deploy/install.sh</code> 即可安装并启用 <code>dafeiyu-lite-update.path</code>；当前仍可手动点击「验证并部署」并在同步后手动重启服务。</div>
+  ` : '';
+
+  const localAheadHtml = localFiles.length ? `
+    <div class="updater-subblock">
+      <div class="updater-subhead">本地未推送改动（${localFiles.length} 个受管文件）</div>
+      <div class="updater-troubleshoot-files">
+        ${localFiles.slice(0, 10).map((f) => `<code class="updater-file-chip">${esc(f)}</code>`).join('')}
+      </div>
+    </div>
   ` : '';
 
   const backups = Array.isArray(snap.backups) ? snap.backups : [];
@@ -6605,7 +6622,9 @@ function renderSelfUpdaterPanel(snap) {
       <button type="button" class="btn btn-secondary btn-sm" data-updater-action="check" ${disabled ? 'disabled' : ''}>检查更新</button>
       <button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy" ${canDeploy ? '' : 'disabled'}>${esc(deployBtnLabel)}</button>
       <button type="button" class="btn btn-ghost btn-sm" data-updater-action="stage" ${canDeploy ? '' : 'disabled'}>仅验证</button>
+      ${ahead > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-updater-action="merge-and-push" ${canPush ? '' : 'disabled'}>${behind > 0 ? '合并并推送到 GitHub' : '验证并推送到 GitHub'}</button>` : ''}
     </div>
+    ${localAheadHtml}
     ${pendingHtml}
     ${backupsHtml}
     ${histHtml}
@@ -6662,8 +6681,45 @@ async function handleSelfUpdaterAction(action, btnEl) {
       return;
     }
     const target = updaterSnapshot.last_remote_sha;
-    const applyDeploy = action === 'deploy';
-    if (applyDeploy) {
+    const alignUpstream = action === 'deploy-align-upstream';
+    const aiMerge = action === 'deploy-ai-merge' || action === 'deploy-ai-merge-push';
+    const pushToGithub = action === 'merge-and-push' || action === 'deploy-ai-merge-push';
+    const applyDeploy = action === 'deploy' || alignUpstream || aiMerge || pushToGithub;
+    if (pushToGithub && !updaterSnapshot.settings?.token_configured) {
+      showToast('推送到 GitHub 需要先在下方「同步设置」填写具备写入权限的 GitHub Token 并保存', 'warn');
+      const detailsEl = document.querySelector('.updater-options');
+      if (detailsEl) detailsEl.open = true;
+      return;
+    }
+    if (alignUpstream) {
+      const tbFiles = Array.isArray(updaterSnapshot.last_troubleshoot?.files) ? updaterSnapshot.last_troubleshoot.files : [];
+      const filesHint = tbFiles.length ? `冲突文件（${tbFiles.slice(0, 6).join('、')}）将采用远端版本，` : '冲突文件将采用远端版本，';
+      const ok = await askConfirm({
+        title: `以远端提交 ${target.slice(0, 8)} 为准覆盖冲突并部署？`,
+        desc: `${filesHint}部署前会先打全量可回滚备份并跑完所有门禁测试；记忆数据库、人设、表情包、.env 与登录鉴权绝不会被覆盖。`,
+        okText: '确认对齐并部署',
+        danger: true,
+      });
+      if (!ok) return;
+    } else if (aiMerge) {
+      const ok = await askConfirm({
+        title: pushToGithub ? 'AI 融合本地与远端、部署并推回 GitHub？' : 'AI 融合本地与远端更新并验证部署？',
+        desc: '系统将调用模型在隔离暂存区同时保留本地定制与上游新功能，跑完语法、CSP 与单元测试门禁后再打备份部署' +
+          (pushToGithub ? '，并在通过隐私与密钥扫描后将合并提交推回 GitHub。' : '（不会触碰记忆、人设、表情包、.env 与登录鉴权）。'),
+        okText: pushToGithub ? '融合并推送' : '确认 AI 融合',
+      });
+      if (!ok) return;
+    } else if (pushToGithub) {
+      const behindCnt = Number(updaterSnapshot.behind_count || 0);
+      const localCnt = Array.isArray(updaterSnapshot.local_changed_files) ? updaterSnapshot.local_changed_files.length : 0;
+      const ok = await askConfirm({
+        title: behindCnt > 0 ? '合并本地与远端更新，并推送至 GitHub？' : '校验本地改动并推送至 GitHub？',
+        desc: `本次将校验本地 ${localCnt} 个受管文件改动` +
+          (behindCnt > 0 ? `并与上游 ${behindCnt} 条提交三路合并，通过全部门禁测试与密钥边界检查后部署本地并推送至仓库。` : '，通过全部门禁测试与密钥边界检查后推送至仓库（绝不包含记忆、人设、表情包、.env 与登录鉴权）。'),
+        okText: '确认同步并推送',
+      });
+      if (!ok) return;
+    } else if (applyDeploy) {
       const ok = await askConfirm({
         title: `确认部署提交 ${target.slice(0, 8)}？`,
         desc: '会重新验证目标提交，备份后替换当前代码。' +
@@ -6673,13 +6729,27 @@ async function handleSelfUpdaterAction(action, btnEl) {
       });
       if (!ok) return;
     }
+    const payload = { apply_deploy: applyDeploy, expected_sha: target };
+    if (alignUpstream) {
+      payload.conflict_strategy = 'prefer_upstream';
+      payload.prefer_upstream_on_conflict = true;
+    } else if (aiMerge) {
+      payload.conflict_strategy = 'ai_merge';
+    }
+    if (pushToGithub) payload.push_to_github = true;
     const res = await api('/api/self-updater/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apply_deploy: applyDeploy, expected_sha: target }),
+      body: JSON.stringify(payload),
     });
     if (res.status) renderSelfUpdaterPanel(res.status);
-    showToast(applyDeploy ? '已开始验证和部署' : '已开始验证，运行目录保持不变', 'info');
+    showToast(
+      pushToGithub ? '已开始校验、合并并准备推送至 GitHub' :
+        (aiMerge ? '已开始 AI 融合本地与远端改动' :
+          (alignUpstream ? '已开始按远端对齐冲突并验证部署' :
+            (applyDeploy ? '已开始验证和部署' : '已开始验证，运行目录保持不变'))),
+      'info'
+    );
     stopSelfUpdaterPoll();
     selfUpdaterPollTimer = setTimeout(loadSelfUpdaterPanel, 1500);
   } catch (e) {

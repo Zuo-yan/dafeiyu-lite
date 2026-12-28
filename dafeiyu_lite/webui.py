@@ -1410,7 +1410,22 @@ class WebUIServer:
         if (not isinstance(body, dict) or type(body.get("apply_deploy")) is not bool
                 or not isinstance(body.get("expected_sha"), str) or not body["expected_sha"]):
             return web.json_response({"ok": False, "error": "请明确确认操作及目标提交"}, status=400)
-        res = self.hub.trigger_self_update(apply_deploy=body["apply_deploy"], expected_sha=body["expected_sha"])
+        prefer_upstream = body.get("prefer_upstream_on_conflict", False)
+        if type(prefer_upstream) is not bool:
+            return web.json_response({"ok": False, "error": "冲突处理参数无效"}, status=400)
+        push_to_github = body.get("push_to_github", False)
+        if type(push_to_github) is not bool:
+            return web.json_response({"ok": False, "error": "推送参数无效"}, status=400)
+        conflict_strategy = body.get("conflict_strategy", "abort")
+        if not isinstance(conflict_strategy, str) or conflict_strategy not in ("abort", "ai_merge", "prefer_upstream"):
+            return web.json_response({"ok": False, "error": "冲突处理策略无效"}, status=400)
+        res = self.hub.trigger_self_update(
+            apply_deploy=body["apply_deploy"],
+            expected_sha=body["expected_sha"],
+            prefer_upstream_on_conflict=prefer_upstream,
+            conflict_strategy=conflict_strategy,
+            push_to_github=push_to_github,
+        )
         return web.json_response(res, status=200 if res.get("ok") else 409)
 
     async def _handle_self_updater_rollback(self, request: web.Request) -> web.Response:

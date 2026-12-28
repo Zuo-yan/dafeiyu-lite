@@ -415,6 +415,217 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             self.assertEqual(res["to_version"], "1.2.0")
             self.assertIn("hello v1.2", (live / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
 
+    def test_crlf_live_files_do_not_cause_false_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            # 模拟 Windows 打包上传产生的 CRLF 运行目录文件（内容与上游完全一致，仅换行符不同）
+            (live / "VERSION").write_bytes(b"1.0.0\r\n")
+            (live / "dafeiyu_lite" / "feature_mod.py").write_bytes(b"def greet():\r\n    return 'hello v1'\r\n")
+
+            _write_lf(author / "VERSION", "1.1.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'hello v1.1 lf'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: v1.1.0 lf"], author)
+            _git(["push", "origin", "main"], author)
+
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False, run_unit_tests=True)
+            chk = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk["ok"], chk)
+            self.assertEqual(chk["behind_count"], 1)
+
+            res = asyncio.run(updater.run_update(settings, apply_deploy=True, trigger="webui"))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["merge_mode"], "clean_merge")
+            self.assertEqual(res["to_version"], "1.1.0")
+            self.assertEqual((live / "VERSION").read_bytes(), b"1.1.0\n")
+            self.assertNotIn(b"\r\n", (live / "dafeiyu_lite" / "feature_mod.py").read_bytes())
+
+    def test_same_version_followup_commit_reanchors_precisely(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False, run_unit_tests=True)
+
+            # 同版本 v1.1.0 先发提交 A（改 VERSION），再追加提交 B（不改 VERSION，改 feature_mod），随后发 v1.2.0
+            _write_lf(author / "VERSION", "1.1.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'v1.1 commit A'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: v1.1.0 commit A"], author)
+
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'v1.1 commit B'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "perf: v1.1.0 followup commit B"], author)
+
+            _write_lf(author / "VERSION", "1.2.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.2.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'v1.2 commit C'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: v1.2.0 commit C"], author)
+            _git(["push", "origin", "main"], author)
+
+            # 模拟外部已部署到同版本追加提交 B（v1.1.0），应精确锚定到 B 而非 A，且干净升到 v1.2.0
+            _write_lf(live / "VERSION", "1.1.0\n")
+            _write_lf(live / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(live / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'v1.1 commit B'\n")
+
+            chk = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk["ok"], chk)
+            self.assertEqual(chk["behind_count"], 1)
+
+            res = asyncio.run(updater.run_update(settings, apply_deploy=True, trigger="webui"))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["merge_mode"], "clean_merge")
+            self.assertEqual(res["to_version"], "1.2.0")
+            self.assertIn("v1.2 commit C", (live / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
+
+    def test_confirmed_upstream_align_resolves_conflict_safely_and_protects_assets(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            _write_lf(live / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'local conflicting edit'\n")
+
+            _write_lf(author / "VERSION", "1.1.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'upstream authoritative'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: upstream v1.1.0"], author)
+            _git(["push", "origin", "main"], author)
+
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False, run_unit_tests=True)
+
+            # 默认 webui 同步必先拦截并给出可对齐指引，绝不静默覆盖
+            blocked = asyncio.run(updater.run_update(settings, apply_deploy=True, trigger="webui"))
+            self.assertFalse(blocked["ok"])
+            snap = updater.get_snapshot(settings)
+            self.assertTrue(snap["last_troubleshoot"].get("can_align_upstream"))
+            self.assertIn("local conflicting edit", (live / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
+
+            # 经用户二次确认后以远端为准对齐冲突：打备份、过门禁、且不碰受保护资产
+            aligned = asyncio.run(
+                updater.run_update(settings, apply_deploy=True, trigger="webui", prefer_upstream_on_conflict=True)
+            )
+            self.assertTrue(aligned["ok"], aligned)
+            self.assertEqual(aligned["merge_mode"], "upstream_align_merge")
+            self.assertEqual(aligned["to_version"], "1.1.0")
+            self.assertIn("upstream authoritative", (live / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
+            self.assertEqual((live / "data" / "persona_v2.md").read_text(encoding="utf-8"), "LIVE_CUSTOM_PERSONA")
+            self.assertEqual((live / "dafeiyu_lite" / "web_auth.py").read_text(encoding="utf-8").strip(), "AUTH_REV = 'live_custom_auth'")
+            self.assertEqual((live / "runtime" / "dafeiyu_lite.sqlite3").read_text(encoding="utf-8"), "SECRET_DB_CONTENT")
+            self.assertTrue(updater.list_backups())
+
+    def test_bidirectional_local_and_upstream_merge_and_push_to_github(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            # 1) 本地做了尚未推到 GitHub 的新增模块改动
+            _write_lf(live / "dafeiyu_lite" / "local_helper.py", "def helper():\n    return 'from_local'\n")
+            # 2) 同时 GitHub 远端也推了新功能并递增版本
+            _write_lf(author / "VERSION", "1.1.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "upstream_helper.py", "def upstream():\n    return 'from_github'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: upstream_helper (v1.1.0)"], author)
+            _git(["push", "origin", "main"], author)
+
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False, run_unit_tests=True)
+
+            chk = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk["ok"], chk)
+            self.assertEqual(chk["behind_count"], 1)
+            self.assertGreaterEqual(chk["ahead_count"], 1)
+            self.assertIn("dafeiyu_lite/local_helper.py", chk["local_changed_files"])
+
+            # 合并本地与 GitHub 更新，部署到本地并把合并结果推回远端仓库
+            res = asyncio.run(
+                updater.run_update(settings, apply_deploy=True, trigger="webui", push_to_github=True)
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["deployed"])
+            self.assertTrue(res["pushed"])
+            self.assertIn("dafeiyu_lite/local_helper.py", res["pushed_files"])
+            self.assertTrue((live / "dafeiyu_lite" / "upstream_helper.py").is_file())
+            self.assertTrue((live / "dafeiyu_lite" / "local_helper.py").is_file())
+
+            # 拉取远端仓库验证：远端同时包含本地与上游双方代码，且不含任何私密受保护文件
+            _git(["pull", "origin", "main"], author)
+            self.assertTrue((author / "dafeiyu_lite" / "local_helper.py").is_file())
+            self.assertTrue((author / "dafeiyu_lite" / "upstream_helper.py").is_file())
+            self.assertFalse((author / ".env").exists())
+            self.assertFalse((author / "data" / "persona_v2.md").exists())
+
+            # 推回后再次检查应完全同步（ahead=0, behind=0）
+            chk_after = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk_after["ok"])
+            self.assertEqual(chk_after["behind_count"], 0)
+            self.assertEqual(chk_after["ahead_count"], 0)
+
+    def test_local_only_update_and_secret_push_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False, run_unit_tests=True)
+
+            # 情况 A：本地误写了疑似 GitHub PAT，推送门禁必须拦截
+            _write_lf(live / "dafeiyu_lite" / "oops_secret.py", "TOKEN = 'ghp_1234567890abcdefghij1234567890'\n")
+            blocked = asyncio.run(updater.run_update(settings, apply_deploy=True, trigger="webui", push_to_github=True))
+            self.assertFalse(blocked["ok"])
+            self.assertIn("敏感凭据", blocked["error"])
+
+            # 情况 B：移除敏感内容并提交干净本地版本更新（高于远端版本），仅推回 GitHub 无需无意义重启
+            (live / "dafeiyu_lite" / "oops_secret.py").unlink()
+            _write_lf(live / "VERSION", "1.0.1\n")
+            _write_lf(live / "dafeiyu_lite" / "__init__.py", '__version__ = "1.0.1"\n')
+            _write_lf(live / "dafeiyu_lite" / "clean_local.py", "VALUE = 'ok'\n")
+            pushed = asyncio.run(updater.run_update(settings, apply_deploy=True, trigger="webui", push_to_github=True))
+            self.assertTrue(pushed["ok"], pushed)
+            self.assertTrue(pushed["pushed"])
+            self.assertEqual(pushed["merge_mode"], "local_push_only")
+            _git(["pull", "origin", "main"], author)
+            self.assertEqual((author / "VERSION").read_text(encoding="utf-8").strip(), "1.0.1")
+            self.assertTrue((author / "dafeiyu_lite" / "clean_local.py").is_file())
+
+    def test_webui_confirmed_ai_merge_and_push_to_github(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            _write_lf(live / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'local_v'\n")
+
+            _write_lf(author / "VERSION", "1.1.0\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "1.1.0"\n')
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'remote_v'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "feat: remote_v (v1.1.0)"], author)
+            _git(["push", "origin", "main"], author)
+
+            async def fake_llm(prompt: str, purpose: str) -> tuple[str, str]:
+                if purpose == "merge_conflict":
+                    return "```python\ndef greet():\n    return 'local_and_remote_fused'\n```\n", "gemini-4-neon"
+                return "AI 已融合本地与远端改动。", "gemini-helium"
+
+            updater = SelfUpdater(
+                app_root=live, runtime_dir=live / "runtime", allow_local_repos=True, llm_complete=fake_llm,
+            )
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False, run_unit_tests=True)
+
+            res = asyncio.run(
+                updater.run_update(
+                    settings,
+                    apply_deploy=True,
+                    trigger="webui",
+                    conflict_strategy="ai_merge",
+                    push_to_github=True,
+                )
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["merge_mode"], "ai_conflict_merge")
+            self.assertTrue(res["deployed"])
+            self.assertTrue(res["pushed"])
+            self.assertIn("local_and_remote_fused", (live / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
+            _git(["pull", "origin", "main"], author)
+            self.assertIn("local_and_remote_fused", (author / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
+
     def test_integrity_errors_cannot_be_reported_as_passed(self):
         with tempfile.TemporaryDirectory() as td:
             _, author, live = _init_sample_upstream_and_live(Path(td))
@@ -567,6 +778,18 @@ class BuiltinUpdaterTests(unittest.IsolatedAsyncioTestCase):
                          {"restart_command":"unused"}, {"repo_url":"https://other.invalid/o/r"}):
                 self.assertEqual((await client.post(route+"settings", json=body)).status, 400)
             self.assertEqual((await client.post(route+"run", json={"apply_deploy":"false","expected_sha":"a"})).status, 400)
+            self.assertEqual(
+                (await client.post(route+"run", json={"apply_deploy":True,"expected_sha":"a","prefer_upstream_on_conflict":"yes"})).status,
+                400,
+            )
+            self.assertEqual(
+                (await client.post(route+"run", json={"apply_deploy":True,"expected_sha":"a","push_to_github":"yes"})).status,
+                400,
+            )
+            self.assertEqual(
+                (await client.post(route+"run", json={"apply_deploy":True,"expected_sha":"a","conflict_strategy":"invalid"})).status,
+                400,
+            )
             self.assertFalse((await (await client.post(route+"check")).json())["ok"])
             resp = await client.post(route+"settings", json={"enabled":True, "sync_mode":"manual"})
             self.assertTrue((await resp.json())["status"]["enabled"])

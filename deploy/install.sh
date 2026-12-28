@@ -123,6 +123,10 @@ if [[ ! "$REPO_ROOT" -ef "$INSTALL_DIR" && -d "$REPO_ROOT/data/stickers" ]]; the
     mkdir -p "$INSTALL_DIR/data/stickers"
     cp -an "$REPO_ROOT/data/stickers/." "$INSTALL_DIR/data/stickers/"
 fi
+# 外部同步代码后清理旧暂存仓，确保内置更新器下次自动按新版本重锚基线（保留备份与历史记录）。
+if [[ ! "$REPO_ROOT" -ef "$INSTALL_DIR" && -d "$INSTALL_DIR/runtime/updater/repo" ]]; then
+    rm -rf "$INSTALL_DIR/runtime/updater/repo"
+fi
 chown -R "$DAFEIYU_USER:$DAFEIYU_USER" "$INSTALL_DIR"
 
 echo "[2/6] 初始化 Python 虚拟环境与依赖..."

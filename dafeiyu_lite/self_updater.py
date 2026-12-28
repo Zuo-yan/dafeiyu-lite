@@ -13,6 +13,7 @@ import ast
 import asyncio
 import base64
 import filecmp
+import hashlib
 import json
 import logging
 import os
@@ -53,6 +54,13 @@ CONFLICT_MARKERS = ("<<<<<<<", "=======", ">>>>>>>")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,100}$")
 _VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
+_SECRET_PUSH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GitHub PAT", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("Google/Gemini API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+    ("OpenAI/Anthropic Key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,}\b")),
+    ("Private Key Block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+)
+VALID_CONFLICT_STRATEGIES: frozenset[str] = frozenset({"abort", "ai_merge", "prefer_upstream"})
 
 
 class SelfUpdateError(RuntimeError):
@@ -82,10 +90,25 @@ def build_update_troubleshoot(
             ),
             "files": files,
             "steps": [
-                "如果此前用手动方式（tar/scp/git pull）升过级，请先点下方「重置更新缓存并重检」重新对齐基线（不会碰数据库、人设或配置）。",
-                "如果确实手动改过上方列出的文件，请在服务器核对差异后决定保留本地改动或覆盖为上游版本，再重新检查并部署。",
+                "若此前通过手动方式升级过，先点「重置更新缓存并重检」重新对齐基线（绝不修改运行代码与数据）。",
+                "若确实在本地做了想保留的更新，点「AI 融合本地与远端并同步」保留双方改动并通过全部门禁测试（配置写入 Token 后也可一并推回 GitHub）。",
+                "若确认无需保留上方文件的本地手改，可点「以远端为准覆盖冲突并部署」（同步前自动打可回滚备份，绝不触碰数据库、人设、表情包与登录鉴权）。",
             ],
             "can_reset_staging": True,
+            "can_ai_merge": True,
+            "can_align_upstream": True,
+        }
+    if "推送到 GitHub" in msg or "git push" in msg or "写入权限" in msg:
+        return {
+            "code": "push_failed",
+            "title": "本地改动推送到 GitHub 失败",
+            "cause": msg[:220] or "GitHub 凭据未配置、缺少写入权限或远端分支已有新提交。",
+            "files": files,
+            "steps": [
+                "展开下方「同步设置」，确认已填写具备目标仓库写入权限（Contents: Read and write / repo）的 GitHub PAT 并保存。",
+                "若提示远端分支有更新（non-fast-forward），先点「检查更新」拉取最新远端提交，再点「合并并推送到 GitHub」。",
+            ],
+            "can_reset_staging": False,
         }
     if "门禁校验未通过" in msg:
         failed_checks = [
@@ -295,6 +318,8 @@ def merge_changelog_json_texts(ours_text: str, theirs_text: str) -> str:
     out = dict(ours)
     out.update(theirs)
     out["releases"] = releases
+    if releases and releases[0].get("version"):
+        out["current_version"] = str(releases[0]["version"]).strip()
     return json.dumps(out, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -322,6 +347,19 @@ def _rmtree_force(path: Path) -> None:
         shutil.rmtree(path, onexc=_clear_readonly)
     else:
         shutil.rmtree(path, onerror=_clear_readonly)
+
+
+def _is_probably_text_bytes(raw: bytes, rel_path: str) -> bool:
+    """判断文件是否为可安全做 CRLF->LF 规范化的文本文件。"""
+    if Path(rel_path).suffix.lower() in BINARY_EXTS:
+        return False
+    return b"\x00" not in raw[:8192]
+
+
+def _git_blob_sha1(raw: bytes, rel_path: str, *, normalize_crlf: bool = False) -> str:
+    data = raw.replace(b"\r\n", b"\n") if normalize_crlf and _is_probably_text_bytes(raw, rel_path) else raw
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest()
 
 
 def _read_version_file(root: Path) -> str:
@@ -500,8 +538,12 @@ class SelfUpdater:
             "last_applied_sha": "",
             "last_remote_sha": "",
             "behind_count": 0,
+            "ahead_count": 0,
+            "local_changed_files": [],
             "pending_commits": [],
             "ready_to_deploy": False,
+            "last_pushed_at": 0.0,
+            "last_pushed_sha": "",
             "last_merge_mode": "",
             "last_ai_resolved_files": [],
             "last_ai_model": "",
@@ -567,6 +609,7 @@ class SelfUpdater:
     def reset_source(self) -> None:
         """仓库或分支切换后立即清掉旧提交和确认状态，保留历史及备份。"""
         self._state.update(last_remote_sha="", last_applied_sha="", last_checked_at=0, behind_count=0,
+                           ahead_count=0, local_changed_files=[],
                            ready_to_deploy=False, skipped_sha="", remote_version="", pending_commits=[],
                            last_error="", last_troubleshoot={}, last_verify_report={}, last_run_summary="",
                            needs_reclone=True)
@@ -583,6 +626,8 @@ class SelfUpdater:
                 last_remote_sha="",
                 last_applied_sha="",
                 behind_count=0,
+                ahead_count=0,
+                local_changed_files=[],
                 ready_to_deploy=False,
                 remote_version="",
                 pending_commits=[],
@@ -712,9 +757,14 @@ class SelfUpdater:
         return rc, out, err
 
     def _copy_live_files(self, allow_web_auth_update: bool) -> dict[str, str]:
-        """将当前生产目录受管文件快照进 staging 的 local-live 分支，返回实际复制进暂存区的内容指纹。"""
+        """将当前生产目录受管文件快照进 staging 的 local-live 分支，返回真实运行目录文件的内容指纹。
+
+        注意：若生产目录文本文件因跨平台传输带有 CRLF 而暂存仓为 LF，写入暂存仓时自动规范为 LF，
+        防止仅因换行符差异制造假冲突；同时返回线上原始文件指纹供部署前防篡改核验。
+        """
         live_files = _iter_managed_files(self.app_root, allow_web_auth_update=allow_web_auth_update)
         staging_files = _iter_managed_files(self.repo_dir, allow_web_auth_update=allow_web_auth_update)
+        live_snapshot = {rel: file_hash(live_path) for rel, live_path in live_files.items()}
 
         # 删除 live 中不存在但 staging 中存在的受管文件（仅针对本机确实删除过的文件）
         for rel, st_path in staging_files.items():
@@ -731,9 +781,33 @@ class SelfUpdater:
                 except OSError:
                     pass
             dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                live_bytes = live_path.read_bytes()
+            except OSError:
+                shutil.copy2(live_path, dst)
+                continue
+            if b"\r\n" in live_bytes and _is_probably_text_bytes(live_bytes, rel):
+                dst_uses_lf = True
+                dst_bytes: bytes | None = None
+                if dst.is_file():
+                    try:
+                        dst_bytes = dst.read_bytes()
+                        dst_uses_lf = b"\r\n" not in dst_bytes
+                    except OSError:
+                        dst_bytes = None
+                if dst_uses_lf:
+                    normalized = live_bytes.replace(b"\r\n", b"\n")
+                    if dst_bytes is not None and normalized == dst_bytes:
+                        continue
+                    dst.write_bytes(normalized)
+                    try:
+                        shutil.copystat(live_path, dst)
+                    except OSError:
+                        pass
+                    continue
             shutil.copy2(live_path, dst)
 
-        return {rel: file_hash(self.repo_dir / rel) for rel in live_files}
+        return live_snapshot
 
     async def _sync_live_into_staging_branch(self, *, allow_web_auth_update: bool) -> dict[str, str]:
         snapshot = await asyncio.to_thread(self._copy_live_files, allow_web_auth_update)
@@ -747,10 +821,64 @@ class SelfUpdater:
         )
         return snapshot
 
+    async def _pick_closest_commit(self, candidates_old_to_new: list[str]) -> str:
+        """在同一版本号对应多条提交时，按受管文件 Git Blob 指纹（忽略纯 CRLF 差异）挑出最贴近线上目录的提交。"""
+        if len(candidates_old_to_new) <= 1:
+            return candidates_old_to_new[0]
+        oldest = candidates_old_to_new[0]
+        newest = candidates_old_to_new[-1]
+        rc_d, diff_out, _ = await self._run_git(
+            ["diff", "--name-only", oldest, newest], cwd=self.repo_dir, check=False,
+        )
+        if rc_d != 0 or not diff_out.strip():
+            return oldest
+        changed_paths = [
+            rel.strip() for rel in diff_out.splitlines()
+            if rel.strip() and not is_protected_rel_path(rel.strip(), allow_web_auth_update=False)
+        ]
+        if not changed_paths:
+            return oldest
+
+        def _compute_live_blobs() -> dict[str, str | None]:
+            res: dict[str, str | None] = {}
+            for rel in changed_paths:
+                p = self.app_root / rel
+                if p.is_file() and not p.is_symlink():
+                    try:
+                        res[rel] = _git_blob_sha1(p.read_bytes(), rel, normalize_crlf=True)
+                    except OSError:
+                        res[rel] = None
+                else:
+                    res[rel] = None
+            return res
+
+        live_blobs = await asyncio.to_thread(_compute_live_blobs)
+        best_sha = oldest
+        best_mismatch = len(changed_paths) + 1
+        # 从旧到新遍历：仅当某条新提交严格减少差异数时才推进，防止误跳过上游补丁
+        for cand in candidates_old_to_new[-20:]:
+            rc_t, tree_out, _ = await self._run_git(
+                ["ls-tree", "-r", cand, "--", *changed_paths], cwd=self.repo_dir, check=False,
+            )
+            if rc_t != 0:
+                continue
+            cand_blobs: dict[str, str] = {}
+            for line in tree_out.splitlines():
+                if "\t" not in line:
+                    continue
+                meta, path_part = line.split("\t", 1)
+                parts = meta.split()
+                if len(parts) >= 3:
+                    cand_blobs[path_part.strip()] = parts[2].strip()
+            mismatch = sum(1 for rel in changed_paths if cand_blobs.get(rel) != live_blobs.get(rel))
+            if mismatch < best_mismatch:
+                best_mismatch = mismatch
+                best_sha = cand
+        return best_sha
+
     async def _find_best_ancestor_commit(self, branch: str, local_ver: str) -> str:
-        """在上游提交历史中寻找最匹配当前线上 VERSION 的共同祖先提交，避免无谓冲突。"""
-        # 同一版本可能有多次补丁提交，不能把最近一条同版本提交当作已部署的基线。
-        # 有真实工作树时优先使用它的提交，否则先找到引入该版 VERSION 的提交。
+        """在上游提交历史中寻找最匹配当前线上 VERSION 与文件指纹的共同祖先提交，避免无谓冲突。"""
+        # 有真实工作树时优先使用它的提交；否则先定位该 VERSION 的区间，并在同版本多提交中按指纹精确匹配。
         if (self.app_root / ".git").exists():
             rc, head, _ = await self._run_git(["rev-parse", "HEAD"], cwd=self.app_root, check=False)
             if not rc:
@@ -762,13 +890,34 @@ class SelfUpdater:
                     if version.strip() == local_ver:
                         return sha
         _, revs, _ = await self._run_git(
-            ["rev-list", "--first-parent", "-n", "60", f"origin/{branch}", "--", "VERSION"], cwd=self.repo_dir,
+            ["rev-list", "--first-parent", "-n", "80", f"origin/{branch}", "--", "VERSION"], cwd=self.repo_dir,
         )
+        next_version_sha = ""
+        base_ver_sha = ""
         for sha in revs.splitlines():
+            sha = sha.strip()
+            if not sha:
+                continue
             rc, version, _ = await self._run_git(["show", f"{sha}:VERSION"], cwd=self.repo_dir, check=False)
             if not rc and version.strip() == local_ver:
-                return sha
-        raise SelfUpdateError("未找到与本地版本匹配的上游基线，请核对仓库、分支与版本，未修改运行目录")
+                base_ver_sha = sha
+                break
+            next_version_sha = sha
+        if not base_ver_sha:
+            raise SelfUpdateError("未找到与本地版本匹配的上游基线，请核对仓库、分支与版本，未修改运行目录")
+
+        upper_ref = f"{next_version_sha}^" if next_version_sha else f"origin/{branch}"
+        rc_span, span_out, _ = await self._run_git(
+            ["rev-list", "--first-parent", "--reverse", f"{base_ver_sha}..{upper_ref}"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        candidates = [base_ver_sha]
+        if rc_span == 0 and span_out.strip():
+            candidates.extend(line.strip() for line in span_out.splitlines() if line.strip())
+        if len(candidates) <= 1:
+            return base_ver_sha
+        return await self._pick_closest_commit(candidates)
 
     async def _ensure_staging_repo(self, settings: UpdateSettings) -> tuple[str, str, str]:
         """初始化或刷新隔离暂存 Git 仓库，返回 `(git_url, slug, branch)`。"""
@@ -825,26 +974,35 @@ class SelfUpdater:
             # 确保 origin/<branch> 指向 FETCH_HEAD
             await self._run_git(["update-ref", f"refs/remotes/origin/{branch}", "FETCH_HEAD"], cwd=self.repo_dir)
 
-            # 若运行目录已通过外部方式升级到新版本，自动重定位 local-live 基线，避免假冲突
+            # 若运行目录已通过外部方式升级到新版本或同版本新补丁，自动重定位 local-live 基线，避免假冲突
             live_ver = _read_version_file(self.app_root)
             rc_mb, mb_out, _ = await self._run_git(
                 ["merge-base", "local-live", f"origin/{branch}"], cwd=self.repo_dir, check=False,
             )
             mb_sha = mb_out.strip() if rc_mb == 0 else ""
-            need_reanchor = rc_mb != 0
-            if not need_reanchor and mb_sha and live_ver:
+            mb_ver = ""
+            if mb_sha:
                 rc_mv, mv_out, _ = await self._run_git(
                     ["show", f"{mb_sha}:VERSION"], cwd=self.repo_dir, check=False,
                 )
                 mb_ver = mv_out.strip() if rc_mv == 0 else ""
-                if mb_ver and mb_ver != live_ver:
-                    need_reanchor = True
-            if need_reanchor and live_ver:
+            if live_ver:
                 try:
                     rebased_sha = await self._find_best_ancestor_commit(branch, live_ver)
                 except SelfUpdateError:
                     rebased_sha = ""
+                should_reanchor = False
                 if rebased_sha and rebased_sha != mb_sha:
+                    if rc_mb != 0 or (mb_ver and mb_ver != live_ver):
+                        should_reanchor = True
+                    elif mb_sha:
+                        rc_anc, _, _ = await self._run_git(
+                            ["merge-base", "--is-ancestor", mb_sha, rebased_sha],
+                            cwd=self.repo_dir, check=False,
+                        )
+                        if rc_anc == 0:
+                            should_reanchor = True
+                if should_reanchor:
                     await self._run_git(["checkout", "-B", "local-live", rebased_sha], cwd=self.repo_dir)
                     self._state["last_applied_sha"] = rebased_sha
                     self._state["local_version"] = live_ver
@@ -909,6 +1067,22 @@ class SelfUpdater:
                     ["rev-list", "--count", f"local-live..origin/{branch}"], cwd=self.repo_dir
                 )
                 behind_count = int((cnt_out or "0").strip() or "0")
+                _, ahead_out, _ = await self._run_git(
+                    ["rev-list", "--count", f"origin/{branch}..local-live"], cwd=self.repo_dir
+                )
+                ahead_count = int((ahead_out or "0").strip() or "0")
+                local_changed_files: list[str] = []
+                if ahead_count > 0:
+                    rc_lc, lc_out, _ = await self._run_git(
+                        ["diff", "--name-only", f"origin/{branch}..local-live"], cwd=self.repo_dir, check=False,
+                    )
+                    if rc_lc == 0 and lc_out.strip():
+                        local_changed_files = [
+                            line.strip() for line in lc_out.splitlines()
+                            if line.strip() and not is_protected_rel_path(line.strip(), allow_web_auth_update=False)
+                        ][:20]
+                        if not local_changed_files:
+                            ahead_count = 0
 
                 self._state["last_checked_at"] = time.time()
                 if remote_sha != self._state.get("last_remote_sha"):
@@ -918,17 +1092,33 @@ class SelfUpdater:
                 self._state["remote_version"] = remote_ver
                 self._state["local_version"] = _read_version_file(self.app_root)
                 self._state["behind_count"] = behind_count
+                self._state["ahead_count"] = ahead_count
+                self._state["local_changed_files"] = local_changed_files
                 self._state["pending_commits"] = pending
                 self._state["last_error"] = ""
                 self._state["last_troubleshoot"] = {}
                 if behind_count and self._state.get("ready_to_deploy"):
                     self._state.update(status="ready_to_deploy", stage="ready_to_deploy",
                                        stage_message="已验证此提交，等待确认部署")
+                elif behind_count > 0 and ahead_count > 0:
+                    self._state["status"] = "update_available"
+                    self._state["stage"] = "update_available"
+                    ver_part = f"（远端 v{remote_ver}）" if remote_ver else ""
+                    self._state["stage_message"] = (
+                        f"本地有 {len(local_changed_files)} 个未推送改动，同时上游有 {behind_count} 条新提交{ver_part}"
+                    )
                 elif behind_count > 0:
                     self._state["status"] = "update_available"
                     self._state["stage"] = "update_available"
                     ver_part = f"（v{remote_ver}）" if remote_ver else ""
                     self._state["stage_message"] = f"检测到 {behind_count} 条上游新提交{ver_part}"
+                elif ahead_count > 0:
+                    self._state["status"] = "local_ahead"
+                    self._state["stage"] = "local_ahead"
+                    self._state["stage_message"] = (
+                        f"本地有 {len(local_changed_files)} 个受管文件改动尚未推送到 GitHub"
+                    )
+                    self._state["ready_to_deploy"] = False
                 else:
                     self._state["status"] = "up_to_date"
                     self._state["stage"] = "up_to_date"
@@ -939,6 +1129,8 @@ class SelfUpdater:
                     "ok": True,
                     "has_update": behind_count > 0,
                     "behind_count": behind_count,
+                    "ahead_count": ahead_count,
+                    "local_changed_files": local_changed_files,
                     "local_version": self._state["local_version"],
                     "remote_version": remote_ver,
                     "remote_sha": remote_sha[:10],
@@ -1396,6 +1588,32 @@ class SelfUpdater:
             return False, str(err)
 
 
+    async def _check_push_safety(self, branch: str) -> list[str]:
+        """推送到 GitHub 前的双重隐私与边界门禁：只允许受管代码且严禁包含凭据密钥。"""
+        _, files_out, _ = await self._run_git(
+            ["diff", "--name-only", f"origin/{branch}..HEAD"], cwd=self.repo_dir,
+        )
+        changed = [line.strip() for line in files_out.splitlines() if line.strip()]
+        blocked = [rel for rel in changed if is_protected_rel_path(rel, allow_web_auth_update=False)]
+        if blocked:
+            raise SelfUpdateError(
+                f"检测到受保护文件（{'、'.join(blocked[:5])}），已拦截推送到 GitHub",
+                troubleshoot=build_update_troubleshoot("推送到 GitHub 失败：包含受保护路径", conflict_files=blocked),
+            )
+        rc_d, diff_txt, _ = await self._run_git(
+            ["diff", "--unified=0", f"origin/{branch}..HEAD"], cwd=self.repo_dir, check=False,
+        )
+        if rc_d == 0 and diff_txt:
+            added_lines = [line[1:] for line in diff_txt.splitlines() if line.startswith("+") and not line.startswith("+++")]
+            added_blob = "\n".join(added_lines)
+            for label, pat in _SECRET_PUSH_PATTERNS:
+                if pat.search(added_blob):
+                    raise SelfUpdateError(
+                        f"待推送变更中检测到疑似敏感凭据（{label}），已拦截推送到 GitHub",
+                        troubleshoot=build_update_troubleshoot("推送到 GitHub 失败：检测到敏感凭据"),
+                    )
+        return changed
+
     async def run_update(
         self,
         settings: UpdateSettings,
@@ -1403,13 +1621,36 @@ class SelfUpdater:
         apply_deploy: bool = True,
         trigger: str = "manual",
         expected_sha: str = "",
+        prefer_upstream_on_conflict: bool = False,
+        conflict_strategy: str = "abort",
+        push_to_github: bool = False,
     ) -> dict[str, Any]:
-        """执行完整更新流水线：检查 -> 三路合并 -> 模型解冲突 -> 门禁校验与自修 -> 备份部署与看门狗重启。"""
+        """执行完整更新流水线：检查 -> 三路合并 -> 模型解冲突/对齐 -> 门禁校验与自修 -> 备份部署 -> 可选推送回 GitHub -> 看门狗重启。"""
         if self._lock.locked():
             return {"ok": False, "error": "已有更新任务正在执行，请稍候查看进度"}
 
+        strategy = str(conflict_strategy or "abort").strip().lower()
+        if prefer_upstream_on_conflict and strategy == "abort":
+            strategy = "prefer_upstream"
+        if strategy not in VALID_CONFLICT_STRATEGIES:
+            return {"ok": False, "error": "无效的冲突处理策略"}
+
         scheduled = trigger == "auto_schedule"
-        can_ask_model = not scheduled and self.llm_complete is not None and trigger != "webui"
+        allow_push = bool(push_to_github and not scheduled)
+        allow_upstream_align = bool(strategy == "prefer_upstream" and trigger == "webui")
+        can_ask_model = bool(
+            not scheduled
+            and self.llm_complete is not None
+            and (trigger != "webui" or strategy == "ai_merge")
+        )
+        if allow_push and not settings.github_token and not self.allow_local_repos:
+            err_msg = "推送到 GitHub 需要先在「同步设置」填写具备写入权限的 GitHub Token"
+            tb = build_update_troubleshoot(err_msg)
+            self._state["last_error"] = err_msg
+            self._state["last_troubleshoot"] = tb
+            self._save_state()
+            return {"ok": False, "error": err_msg, "troubleshoot": tb}
+
         t0 = time.perf_counter()
         async with self._lock:
             self._state.update(running=True, last_error="", last_troubleshoot={}, ready_to_deploy=False, last_verify_report={})
@@ -1432,26 +1673,46 @@ class SelfUpdater:
                 if expected_sha and remote_sha != expected_sha:
                     self._state.update(last_remote_sha="", pending_commits=[], behind_count=0)
                     raise SelfUpdateError("远端提交已变化，请重新检查并确认后再同步")
-                local_ver = _read_version_file(self.app_root)
-                if not _VERSION_RE.fullmatch(remote_ver) or is_newer_version(local_ver, remote_ver):
-                    raise SelfUpdateError("远端版本缺失、无效或低于当前版本，已阻止自动降级")
-                if scheduled and apply_deploy and self._auto_deploy_blocker(settings):
-                    raise SelfUpdateError(self._auto_deploy_blocker(settings))
-                _iter_managed_files(self.repo_dir)
 
                 pending = await self._list_pending_commits(branch, limit=15)
                 _, cnt_out, _ = await self._run_git(
                     ["rev-list", "--count", f"local-live..origin/{branch}"], cwd=self.repo_dir
                 )
                 behind_count = int((cnt_out or "0").strip() or "0")
+                _, ahead_out, _ = await self._run_git(
+                    ["rev-list", "--count", f"origin/{branch}..local-live"], cwd=self.repo_dir
+                )
+                ahead_count = int((ahead_out or "0").strip() or "0")
+                local_changed_files: list[str] = []
+                if ahead_count > 0:
+                    rc_lc, lc_out, _ = await self._run_git(
+                        ["diff", "--name-only", f"origin/{branch}..local-live"], cwd=self.repo_dir, check=False,
+                    )
+                    if rc_lc == 0 and lc_out.strip():
+                        local_changed_files = [
+                            line.strip() for line in lc_out.splitlines()
+                            if line.strip() and not is_protected_rel_path(line.strip(), allow_web_auth_update=False)
+                        ][:20]
+                        if not local_changed_files:
+                            ahead_count = 0
+
+                local_ver = _read_version_file(self.app_root)
+                local_newer_for_push = bool(allow_push and ahead_count > 0 and _VERSION_RE.fullmatch(local_ver))
+                if not _VERSION_RE.fullmatch(remote_ver) or (is_newer_version(local_ver, remote_ver) and not local_newer_for_push):
+                    raise SelfUpdateError("远端版本缺失、无效或低于当前版本，已阻止自动降级")
+                if scheduled and apply_deploy and self._auto_deploy_blocker(settings):
+                    raise SelfUpdateError(self._auto_deploy_blocker(settings))
+                _iter_managed_files(self.repo_dir)
 
                 self._state["last_checked_at"] = time.time()
                 self._state["last_remote_sha"] = remote_sha
                 self._state["remote_version"] = remote_ver
                 self._state["behind_count"] = behind_count
+                self._state["ahead_count"] = ahead_count
+                self._state["local_changed_files"] = local_changed_files
                 self._state["pending_commits"] = pending
 
-                if behind_count == 0:
+                if behind_count == 0 and (not allow_push or ahead_count == 0):
                     self._state["running"] = False
                     self._state["ready_to_deploy"] = False
                     self._set_stage("up_to_date", "当前代码已是仓库最新版本，无需合并", status="up_to_date")
@@ -1459,6 +1720,7 @@ class SelfUpdater:
                         "ok": True,
                         "updated": False,
                         "deployed": False,
+                        "pushed": False,
                         "message": "当前已是最新版本，无需更新",
                         "local_version": _read_version_file(self.app_root),
                     }
@@ -1468,50 +1730,77 @@ class SelfUpdater:
                                                    cwd=self.repo_dir, check=False)
                     if rc:
                         raise SelfUpdateError("依赖清单有变化，请确认依赖安装后再手动部署")
-                # 阶段 2：在隔离分支 merge-candidate 执行三路合并 + 模型冲突融合（保持 local-live 纯净）
+                # 阶段 2：在隔离分支 merge-candidate 执行三路合并 + 冲突处理（保持 local-live 纯净）
                 await self._run_git(["checkout", "-B", "merge-candidate", "local-live"], cwd=self.repo_dir)
-                self._set_stage("merging", f"正在合并上游 {behind_count} 条提交到隔离暂存区…")
-                rc_m, out_m, err_m = await self._run_git(
-                    ["merge", "--no-ff", "--no-commit", f"origin/{branch}"],
-                    cwd=self.repo_dir,
-                    check=False,
-                )
                 ai_resolved: list[str] = []
                 used_model = ""
-                if rc_m == 0:
-                    merge_mode = "clean_merge"
+                if behind_count == 0:
+                    merge_mode = "local_push_only"
+                    self._set_stage("merging", f"准备校验本地 {len(local_changed_files)} 个未推送改动并同步至 GitHub…")
                 else:
-                    if not (self.repo_dir / ".git" / "MERGE_HEAD").is_file():
-                        raise SelfUpdateError("Git 合并失败，未修改运行目录：" + (err_m or out_m).strip()[:180])
-                    if not can_ask_model:
-                        _, u_out, _ = await self._run_git(
-                            ["diff", "--name-only", "--diff-filter=U"], cwd=self.repo_dir, check=False,
-                        )
-                        conflicts = [line.strip() for line in u_out.splitlines() if line.strip()]
-                        tb = build_update_troubleshoot("本地修改与上游冲突", conflict_files=conflicts)
-                        if conflicts:
-                            files_label = "、".join(conflicts[:6]) + (" 等" if len(conflicts) > 6 else "")
-                            raise SelfUpdateError(
-                                f"本地修改与上游冲突（{files_label}），请人工审查后重新同步，未修改运行目录",
-                                troubleshoot=tb,
-                            )
-                        raise SelfUpdateError(
-                            "本地修改与上游冲突，请人工审查后重新同步，未修改运行目录",
-                            troubleshoot=tb,
-                        )
-                    merge_mode = "ai_conflict_merge"
-                    ai_resolved, used_model = await self._resolve_conflicts(
-                        commits=pending,
-                        allow_web_auth_update=settings.allow_web_auth_update,
-                    )
-
-                # 检查是否有待提交变更并完成暂存区合并提交
-                _, st_after, _ = await self._run_git(["status", "--porcelain"], cwd=self.repo_dir)
-                if st_after.strip() or (self.repo_dir / ".git" / "MERGE_HEAD").is_file():
-                    await self._run_git(
-                        ["commit", "--no-edit", "-m", f"chore(updater): merge origin/{branch} ({remote_sha[:8]})"],
+                    self._set_stage("merging", f"正在合并上游 {behind_count} 条提交到隔离暂存区…")
+                    rc_m, out_m, err_m = await self._run_git(
+                        ["merge", "--no-ff", "--no-commit", f"origin/{branch}"],
                         cwd=self.repo_dir,
+                        check=False,
                     )
+                    if rc_m == 0:
+                        merge_mode = "clean_merge"
+                    else:
+                        if not (self.repo_dir / ".git" / "MERGE_HEAD").is_file():
+                            raise SelfUpdateError("Git 合并失败，未修改运行目录：" + (err_m or out_m).strip()[:180])
+                        if not can_ask_model:
+                            _, u_out, _ = await self._run_git(
+                                ["diff", "--name-only", "--diff-filter=U"], cwd=self.repo_dir, check=False,
+                            )
+                            conflicts = [line.strip() for line in u_out.splitlines() if line.strip()]
+                            if allow_upstream_align and conflicts:
+                                merge_mode = "upstream_align_merge"
+                                self._set_stage("merging", f"正在按已确认操作以远端为准对齐 {len(conflicts)} 个冲突文件…")
+                                for rel in conflicts:
+                                    norm_rel = rel.replace("\\", "/")
+                                    if is_protected_rel_path(norm_rel, allow_web_auth_update=False):
+                                        await self._run_git(["checkout", "--ours", "--", rel], cwd=self.repo_dir, check=False)
+                                        await self._run_git(["add", "--", rel], cwd=self.repo_dir, check=False)
+                                        continue
+                                    rc_t, _, _ = await self._run_git(["cat-file", "-e", f":3:{rel}"], cwd=self.repo_dir, check=False)
+                                    if rc_t == 0:
+                                        await self._run_git(["checkout", "--theirs", "--", rel], cwd=self.repo_dir)
+                                        await self._run_git(["add", "--", rel], cwd=self.repo_dir)
+                                    else:
+                                        await self._run_git(["rm", "-f", "--", rel], cwd=self.repo_dir)
+                            else:
+                                tb = build_update_troubleshoot("本地修改与上游冲突", conflict_files=conflicts)
+                                if conflicts:
+                                    files_label = "、".join(conflicts[:6]) + (" 等" if len(conflicts) > 6 else "")
+                                    raise SelfUpdateError(
+                                        f"本地修改与上游冲突（{files_label}），请人工审查后重新同步，未修改运行目录",
+                                        troubleshoot=tb,
+                                    )
+                                raise SelfUpdateError(
+                                    "本地修改与上游冲突，请人工审查后重新同步，未修改运行目录",
+                                    troubleshoot=tb,
+                                )
+                        else:
+                            merge_mode = "ai_conflict_merge"
+                            ai_resolved, used_model = await self._resolve_conflicts(
+                                commits=pending,
+                                allow_web_auth_update=settings.allow_web_auth_update,
+                            )
+
+                    # 检查是否有待提交变更并完成暂存区合并提交
+                    _, st_after, _ = await self._run_git(["status", "--porcelain"], cwd=self.repo_dir)
+                    if st_after.strip() or (self.repo_dir / ".git" / "MERGE_HEAD").is_file():
+                        merged_ver_hint = _read_version_file(self.repo_dir)
+                        commit_msg = (
+                            f"chore(sync): 合并本地更新与远端提交 ({remote_sha[:8]}, v{merged_ver_hint})"
+                            if ahead_count > 0
+                            else f"chore(updater): merge origin/{branch} ({remote_sha[:8]})"
+                        )
+                        await self._run_git(
+                            ["commit", "--no-edit", "-m", commit_msg],
+                            cwd=self.repo_dir,
+                        )
 
                 await self._run_git(["merge-base", "--is-ancestor", remote_sha, "HEAD"], cwd=self.repo_dir)
 
@@ -1519,8 +1808,10 @@ class SelfUpdater:
                     return {rel: file_hash(src) for rel, src in _iter_managed_files(self.repo_dir).items()}
 
                 candidate = await asyncio.to_thread(candidate_snapshot)
-                if _read_version_file(self.repo_dir) != remote_ver:
-                    raise SelfUpdateError("合并后版本与目标提交不一致")
+                staged_ver = _read_version_file(self.repo_dir)
+                expected_ver = merge_version_texts(local_ver, remote_ver).strip() if local_newer_for_push else remote_ver
+                if staged_ver != expected_ver:
+                    raise SelfUpdateError(f"合并后版本（v{staged_ver}）与预期目标（v{expected_ver}）不一致")
                 # 阶段 3：上线前四重校验门禁（不通过时自动触发模型精准自修最多 2 轮）
                 self._set_stage("verifying", "正在运行语法、前端 DOM/CSP 与自动化单元测试门禁…")
                 verify = await self._verify_staging(run_unit_tests=settings.run_unit_tests)
@@ -1638,79 +1929,162 @@ class SelfUpdater:
                         "verify": verify,
                     }
 
-                # 阶段 4：备份 + 原子同步到生产目录 + 推进 local-live + 看门狗重启
+                # 阶段 4：推送安全检查 + 备份与原子同步 + 推送回 GitHub + 看门狗重启
                 from_ver = _read_version_file(self.app_root)
-                self._set_stage("deploying", f"校验全部通过，正在备份 v{from_ver} 并热替换新版本 v{new_ver}…")
-                ready = await self._restart_ready(settings)
-                if scheduled and not ready:
+                push_changed_files: list[str] = []
+                if allow_push:
+                    self._set_stage("verifying", "正在执行推送前隐私与受管文件边界校验…")
+                    push_changed_files = await self._check_push_safety(branch)
+
+                need_live_sync = (behind_count > 0) or (candidate != live_snapshot)
+                ready = await self._restart_ready(settings) if need_live_sync else False
+                if need_live_sync and scheduled and not ready:
                     raise SelfUpdateError("独立恢复服务未就绪，已保留当前版本，可在控制台手动确认")
-                if ready:
-                    _sync_file_atomic(Path(update_recovery.__file__), self.watchdog_path)
-                _, deleted, _ = await self._run_git(
-                    ["diff", "--no-renames", "--diff-filter=D", "--name-only", "-z", pre_merge_sha, "HEAD"],
-                    cwd=self.repo_dir,
-                )
-                backup_path = await asyncio.to_thread(self._create_live_backup, max_backups=settings.max_backups)
-                sync_stats = await asyncio.to_thread(
-                    self._sync_staging_to_live, backup=backup_path, removed_paths=deleted.split("\0"),
-                    expected_live=live_snapshot, expected_candidate=candidate,
-                )
-                deployed = True
+
+                backup_path: Path | None = None
+                sync_stats = {"written": 0, "removed": 0}
+                if need_live_sync:
+                    self._set_stage("deploying", f"校验全部通过，正在备份 v{from_ver} 并热替换新版本 v{new_ver}…")
+                    if ready:
+                        _sync_file_atomic(Path(update_recovery.__file__), self.watchdog_path)
+                    _, deleted, _ = await self._run_git(
+                        ["diff", "--no-renames", "--diff-filter=D", "--name-only", "-z", pre_merge_sha, "HEAD"],
+                        cwd=self.repo_dir,
+                    )
+                    backup_path = await asyncio.to_thread(self._create_live_backup, max_backups=settings.max_backups)
+                    sync_stats = await asyncio.to_thread(
+                        self._sync_staging_to_live, backup=backup_path, removed_paths=deleted.split("\0"),
+                        expected_live=live_snapshot, expected_candidate=candidate,
+                    )
+                    deployed = True
+
                 await self._run_git(["checkout", "-B", "local-live", "merge-candidate"], cwd=self.repo_dir)
-                self._state["last_applied_sha"] = remote_sha
+                _, merged_head_sha, _ = await self._run_git(["rev-parse", "HEAD"], cwd=self.repo_dir)
+                merged_head_sha = merged_head_sha.strip()
+
+                pushed = False
+                push_error = ""
+                if allow_push and push_changed_files:
+                    self._set_stage("pushing", f"正在将合并后的 {len(push_changed_files)} 个改动文件推送到 GitHub ({branch})…")
+                    rc_p, out_p, err_p = await self._run_git(
+                        ["push", "origin", f"HEAD:refs/heads/{branch}"],
+                        cwd=self.repo_dir,
+                        token=settings.github_token,
+                        timeout_sec=120.0,
+                        check=False,
+                    )
+                    if rc_p == 0:
+                        pushed = True
+                        await self._run_git(["update-ref", f"refs/remotes/origin/{branch}", merged_head_sha], cwd=self.repo_dir, check=False)
+                        self._state["last_remote_sha"] = merged_head_sha
+                        self._state["last_applied_sha"] = merged_head_sha
+                        self._state["remote_version"] = new_ver
+                        self._state["ahead_count"] = 0
+                        self._state["local_changed_files"] = []
+                        self._state["last_pushed_at"] = time.time()
+                        self._state["last_pushed_sha"] = merged_head_sha
+                    else:
+                        push_error = _redact_token((err_p or out_p or f"exit={rc_p}").strip()[:280], settings.github_token)
+                        if not deployed:
+                            raise SelfUpdateError(
+                                f"推送到 GitHub 失败：{push_error}",
+                                troubleshoot=build_update_troubleshoot(f"git push 失败：{push_error}", conflict_files=push_changed_files),
+                            )
+                        self._state["last_applied_sha"] = remote_sha
+                        self._state["last_error"] = f"本地已同步，但推送到 GitHub 失败：{push_error}"
+                        self._state["last_troubleshoot"] = build_update_troubleshoot(
+                            f"git push 失败：{push_error}", conflict_files=push_changed_files,
+                        )
+                else:
+                    self._state["last_applied_sha"] = remote_sha
+                    if behind_count > 0:
+                        _, post_ahead, _ = await self._run_git(
+                            ["rev-list", "--count", f"origin/{branch}..local-live"], cwd=self.repo_dir, check=False,
+                        )
+                        self._state["ahead_count"] = int((post_ahead or "0").strip() or "0")
+
                 self._state["local_version"] = new_ver
                 self._state["behind_count"] = 0
                 self._state["pending_commits"] = []
                 self._state["ready_to_deploy"] = False
-                self._state["last_deployed_at"] = time.time()
+                if deployed:
+                    self._state["last_deployed_at"] = time.time()
 
                 restarting = False
                 wd_mode = ""
-                if ready:
-                    self._set_stage("restarting", f"已同步 {sync_stats['written']} 个文件，正在通过看门狗重启并做健康自检…", status="restarting")
-                    ok_wd, wd_info = self._spawn_restart_watchdog(
-                        backup_path=backup_path,
-                        restart_command=settings.restart_command,
+                live_changed_any = bool(sync_stats["written"] or sync_stats["removed"])
+                if deployed and live_changed_any:
+                    if ready and backup_path is not None:
+                        push_note = "并已推送至 GitHub，" if pushed else ""
+                        self._set_stage(
+                            "restarting",
+                            f"已同步 {sync_stats['written']} 个文件，{push_note}正在通过看门狗重启并做健康自检…",
+                            status="restarting",
+                        )
+                        ok_wd, wd_info = self._spawn_restart_watchdog(
+                            backup_path=backup_path,
+                            restart_command=settings.restart_command,
+                        )
+                        restarting = ok_wd
+                        wd_mode = wd_info
+                        if not ok_wd:
+                            self._state["last_error"] = f"代码已同步，但拉起重启看门狗失败：{wd_info}"
+                            self._state["status"] = "deployed_need_restart"
+                    else:
+                        push_note = "并已同步推送至 GitHub，" if pushed else ""
+                        self._set_stage(
+                            "deployed_need_restart",
+                            f"已同步 v{new_ver}，{push_note}请手动重启服务以生效",
+                            status="deployed_need_restart",
+                        )
+                elif pushed:
+                    self._set_stage(
+                        "up_to_date",
+                        f"本地 {len(push_changed_files)} 个改动已通过全部门禁校验并成功推送至 GitHub（{merged_head_sha[:8]}）",
+                        status="up_to_date",
                     )
-                    restarting = ok_wd
-                    wd_mode = wd_info
-                    if not ok_wd:
-                        self._state["last_error"] = f"代码已同步，但拉起重启看门狗失败：{wd_info}"
-                        self._state["status"] = "deployed_need_restart"
                 else:
-                    self._set_stage("deployed_need_restart", f"已同步 v{new_ver}，请手动重启服务以生效", status="deployed_need_restart")
+                    self._set_stage("deployed", f"已同步 v{new_ver}（无需重启）", status="deployed")
 
                 self._append_history({
                     "ts": time.time(),
                     "trigger": trigger,
-                    "action": "deploy",
-                    "ok": True,
+                    "action": "merge_and_push" if allow_push else "deploy",
+                    "ok": not bool(push_error),
                     "from_version": from_ver,
                     "to_version": new_ver,
-                    "remote_sha": remote_sha[:10],
+                    "remote_sha": (merged_head_sha if pushed else remote_sha)[:10],
                     "merge_mode": merge_mode,
                     "ai_resolved_files": ai_resolved,
                     "written_files": sync_stats["written"],
                     "removed_files": sync_stats["removed"],
-                    "backup": backup_path.name,
+                    "backup": backup_path.name if backup_path is not None else "",
                     "restarting": restarting,
-                    "summary": summary_text,
+                    "pushed": pushed,
+                    "pushed_files": len(push_changed_files) if pushed else 0,
+                    "error": push_error[:300] if push_error else "",
+                    "summary": summary_text or (f"已将本地 {len(push_changed_files)} 个改动推送至 GitHub" if pushed else ""),
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                 })
                 self._state["running"] = False
                 self._save_state()
                 return {
-                    "ok": True,
-                    "updated": True,
-                    "deployed": True,
+                    "ok": not bool(push_error),
+                    "updated": bool(deployed or pushed),
+                    "deployed": deployed,
+                    "pushed": pushed,
+                    "pushed_sha": merged_head_sha[:10] if pushed else "",
+                    "pushed_files": push_changed_files if pushed else [],
+                    "push_error": push_error,
+                    "error": self._state.get("last_error", "") if push_error else "",
                     "from_version": from_ver,
                     "to_version": new_ver,
-                    "remote_sha": remote_sha[:10],
+                    "remote_sha": (merged_head_sha if pushed else remote_sha)[:10],
                     "merge_mode": merge_mode,
                     "ai_resolved_files": ai_resolved,
                     "written_files": sync_stats["written"],
                     "removed_files": sync_stats["removed"],
-                    "backup": backup_path.name,
+                    "backup": backup_path.name if backup_path is not None else "",
                     "restarting": restarting,
                     "watchdog_mode": wd_mode,
                     "summary": summary_text,
@@ -1763,15 +2137,26 @@ class SelfUpdater:
         apply_deploy: bool = True,
         trigger: str = "webui",
         expected_sha: str = "",
+        prefer_upstream_on_conflict: bool = False,
+        conflict_strategy: str = "abort",
+        push_to_github: bool = False,
     ) -> dict[str, Any]:
         """异步拉起更新任务（供 WebUI 按钮即时返回，前端轮询状态展示实时阶段）。"""
         if self.get_snapshot(settings)["running"]:
             return {"ok": False, "already_running": True, "error": "已有更新任务正在执行，请稍候"}
         loop = asyncio.get_running_loop()
         self._bg_task = loop.create_task(
-            self.run_update(settings, apply_deploy=apply_deploy, trigger=trigger, expected_sha=expected_sha)
+            self.run_update(
+                settings,
+                apply_deploy=apply_deploy,
+                trigger=trigger,
+                expected_sha=expected_sha,
+                prefer_upstream_on_conflict=prefer_upstream_on_conflict,
+                conflict_strategy=conflict_strategy,
+                push_to_github=push_to_github,
+            )
         )
-        return {"ok": True, "started": True, "apply_deploy": apply_deploy}
+        return {"ok": True, "started": True, "apply_deploy": apply_deploy, "push_to_github": bool(push_to_github)}
 
     async def rollback(
         self,
