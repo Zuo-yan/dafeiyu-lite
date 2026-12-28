@@ -563,6 +563,13 @@ class RuntimeHub:
         res = await self.self_updater.check_updates(settings)
         return {**res, "status": self.get_self_updater_status()}
 
+    async def reset_self_updater_staging(self) -> dict:
+        settings = self._updater_settings()
+        if not settings.enabled:
+            return {"ok": False, "error": "请先开启 GitHub 仓库同步"}
+        res = await self.self_updater.reset_staging_and_check(settings)
+        return {**res, "status": self.get_self_updater_status()}
+
     def trigger_self_update(self, *, apply_deploy: bool, expected_sha: str) -> dict:
         settings = self._updater_settings()
         if not settings.enabled:

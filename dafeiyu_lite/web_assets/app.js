@@ -6510,6 +6510,36 @@ function renderSelfUpdaterPanel(snap) {
     <div class="updater-ai-note">最近由模型${snap.last_ai_model ? `（${esc(snap.last_ai_model)}）` : ''}智能融合 ${aiFiles.length} 个冲突文件：${esc(aiFiles.join('、'))}</div>
   ` : '';
 
+  const tb = snap.last_troubleshoot && typeof snap.last_troubleshoot === 'object' && snap.last_troubleshoot.title
+    ? snap.last_troubleshoot : null;
+  const tbFiles = tb && Array.isArray(tb.files) ? tb.files : [];
+  const tbSteps = tb && Array.isArray(tb.steps) ? tb.steps : [];
+  const troubleshootHtml = tb ? `
+    <div class="updater-troubleshoot-card">
+      <div class="updater-troubleshoot-title">问题定位：${esc(tb.title)}</div>
+      ${tb.cause ? `<div class="updater-troubleshoot-cause">${esc(tb.cause)}</div>` : ''}
+      ${tbFiles.length ? `
+        <div class="updater-troubleshoot-files">
+          ${tbFiles.map((f) => `<code class="updater-file-chip">${esc(f)}</code>`).join('')}
+        </div>
+      ` : ''}
+      ${tbSteps.length ? `
+        <ol class="updater-troubleshoot-steps">
+          ${tbSteps.map((s) => `<li>${esc(s)}</li>`).join('')}
+        </ol>
+      ` : ''}
+      ${tb.can_reset_staging ? `
+        <div class="updater-troubleshoot-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-updater-action="reset-staging" ${disabled ? 'disabled' : ''}>重置更新缓存并重检</button>
+        </div>
+      ` : ''}
+    </div>
+  ` : '';
+
+  const recoveryTipHtml = reason && reason.includes('独立运行的重启与回滚服务') ? `
+    <div class="updater-hint">启用方法：在服务器执行 <code>sudo bash deploy/install.sh</code> 即可安装并启用 <code>dafeiyu-lite-update.path</code>；当前仍可手动点击「验证并部署」并在同步后手动重启服务。</div>
+  ` : '';
+
   const backups = Array.isArray(snap.backups) ? snap.backups : [];
   const backupsHtml = backups.length ? `
     <div class="updater-subblock">
@@ -6564,11 +6594,13 @@ function renderSelfUpdaterPanel(snap) {
       <span>${esc(stageText)}</span>
     </div>
     ${reason ? `<div class="updater-hint">${esc(reason)}</div>` : ''}
+    ${recoveryTipHtml}
     ${snap.skipped_sha && snap.skipped_sha === snap.last_remote_sha ? '<div class="updater-hint">已回滚此提交，不会再次自动部署。</div>' : ''}
     ${snap.last_run_summary ? `<div class="updater-summary-line">最近更新摘要：${esc(snap.last_run_summary)}</div>` : ''}
     ${aiNoteHtml}
     ${verifyHtml}
-    ${snap.last_error && !stageText.includes(snap.last_error) ? `<div class="updater-error-box">${esc(snap.last_error)}</div>` : ''}
+    ${troubleshootHtml}
+    ${snap.last_error && !stageText.includes(snap.last_error) && !troubleshootHtml ? `<div class="updater-error-box">${esc(snap.last_error)}</div>` : ''}
     <div class="updater-actions-row">
       <button type="button" class="btn btn-secondary btn-sm" data-updater-action="check" ${disabled ? 'disabled' : ''}>检查更新</button>
       <button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy" ${canDeploy ? '' : 'disabled'}>${esc(deployBtnLabel)}</button>
@@ -6601,6 +6633,23 @@ async function loadSelfUpdaterPanel(retry = 0) {
 async function handleSelfUpdaterAction(action, btnEl) {
   if (btnEl) btnEl.disabled = true;
   try {
+    if (action === 'reset-staging') {
+      const ok = await askConfirm({
+        title: '重置更新暂存缓存并重新检查？',
+        desc: '仅清理 runtime/updater/repo 暂存目录并按当前版本重新锚定基线，绝不修改运行代码、数据库、人设、表情包或备份快照。',
+        okText: '重置并重检',
+      });
+      if (!ok) return;
+      showToast('正在重置更新缓存并重新连接 GitHub…', 'info');
+      const res = await api('/api/self-updater/reset-staging', { method: 'POST' });
+      if (res.status) renderSelfUpdaterPanel(res.status);
+      if (res.has_update) {
+        showToast(`基线已重置，检测到 ${res.behind_count} 条新提交（远端 v${res.remote_version || '?'}）`, 'ok');
+      } else {
+        showToast('更新缓存已重置，当前代码已是最新版本', 'ok');
+      }
+      return;
+    }
     if (action === 'check') {
       showToast('正在连接 GitHub 检查仓库提交…', 'info');
       const res = await api('/api/self-updater/check', { method: 'POST' });

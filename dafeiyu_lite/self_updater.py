@@ -56,7 +56,135 @@ _VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
 
 
 class SelfUpdateError(RuntimeError):
-    """面向控制台与聊天可读展示的自更新异常。"""
+    """面向控制台与聊天可读展示的自更新异常（可附带结构化排查与解决指引）。"""
+
+    def __init__(self, message: str, *, troubleshoot: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.troubleshoot = troubleshoot
+
+
+def build_update_troubleshoot(
+    err_msg: str,
+    *,
+    conflict_files: list[str] | None = None,
+    verify_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """根据拒绝/失败原因生成面向用户的结构化问题定位与解决步骤（零敏感信息）。"""
+    msg = str(err_msg or "").strip()
+    files = [str(f).strip() for f in (conflict_files or []) if str(f).strip()][:10]
+
+    if files or "冲突" in msg:
+        return {
+            "code": "conflict",
+            "title": f"本地代码与上游提交存在冲突（{len(files)} 个文件）" if files else "本地代码与上游提交存在冲突",
+            "cause": (
+                "运行目录中存在与本次上游提交重叠的修改，或此前通过外部方式手动升级后，本地更新暂存基线仍停留在旧版本。"
+            ),
+            "files": files,
+            "steps": [
+                "如果此前用手动方式（tar/scp/git pull）升过级，请先点下方「重置更新缓存并重检」重新对齐基线（不会碰数据库、人设或配置）。",
+                "如果确实手动改过上方列出的文件，请在服务器核对差异后决定保留本地改动或覆盖为上游版本，再重新检查并部署。",
+            ],
+            "can_reset_staging": True,
+        }
+    if "门禁校验未通过" in msg:
+        failed_checks = [
+            f"{c.get('name', '')}: {str(c.get('detail', ''))[:120]}"
+            for c in ((verify_report or {}).get("checks") or [])
+            if isinstance(c, dict) and not c.get("ok")
+        ][:6]
+        return {
+            "code": "verify_failed",
+            "title": "上线前自动校验门禁未通过，已拦截部署",
+            "cause": "待部署代码在语法编译、前端 DOM/CSP 或单元测试门禁中未通过，运行目录未被修改。",
+            "files": failed_checks,
+            "steps": [
+                "将鼠标悬停在上方失败的红色校验徽章上，或查看下方报错详情定位具体失败项。",
+                "若为上游刚发布的缺陷，等待上游提交修复后再点「检查更新」；若为本机环境缺少依赖，补齐后重新点击「仅验证」。",
+            ],
+            "can_reset_staging": False,
+        }
+    if "上游历史与已部署提交不连续" in msg or "未找到与本地版本匹配的上游基线" in msg:
+        return {
+            "code": "history_diverged",
+            "title": "本地更新基线与远端分支历史未对齐",
+            "cause": "远端仓库可能发生过重整/换源，或本地 VERSION 与远端最近提交历史不匹配。",
+            "files": [],
+            "steps": [
+                "点击下方「重置更新缓存并重检」清空旧暂存仓并按当前 VERSION 重新锚定基线。",
+                "若重置后仍提示未找到基线，请核对「高级设置」里的仓库地址与分支是否正确，或在服务器手动同步一次最新代码。",
+            ],
+            "can_reset_staging": True,
+        }
+    if "依赖清单有变化" in msg:
+        return {
+            "code": "deps_changed",
+            "title": "Python 依赖清单（requirements.txt）有更新",
+            "cause": "为避免自动部署缺少新依赖导致启动失败，定时自动部署已暂停，改为人工确认。",
+            "files": ["requirements.txt"],
+            "steps": [
+                "在服务器执行：/opt/dafeiyu-lite/.venv/bin/pip install -r /opt/dafeiyu-lite/requirements.txt",
+                "确认依赖安装完成后，回到本页手动点击「验证并部署」。",
+            ],
+            "can_reset_staging": False,
+        }
+    if "校验期间运行目录已有新改动" in msg:
+        return {
+            "code": "live_changed",
+            "title": "校验期间运行目录文件发生变化",
+            "cause": "为防止覆盖你刚刚外部上传或修改的新文件，本次部署已自动取消。",
+            "files": [],
+            "steps": [
+                "等待外部文件同步完成后，点击「检查更新」重新基于最新目录做一次校验并部署。",
+            ],
+            "can_reset_staging": False,
+        }
+    if "远端提交已变化" in msg:
+        return {
+            "code": "remote_changed",
+            "title": "远端仓库刚刚推送了新提交",
+            "cause": "目标提交与上次检查时不一致，为防止部署未经查看的新提交，系统已中止本次操作。",
+            "files": [],
+            "steps": [
+                "点击「检查更新」刷新最新提交列表，确认无误后再点「验证并部署」。",
+            ],
+            "can_reset_staging": False,
+        }
+    if "低于当前版本" in msg or "阻止自动降级" in msg:
+        return {
+            "code": "downgrade_blocked",
+            "title": "远端版本号低于当前运行版本，已阻止降级",
+            "cause": "绑定仓库或分支中的 VERSION 低于当前线上版本（如需回退请使用下方本地备份快照）。",
+            "files": ["VERSION"],
+            "steps": [
+                "检查「高级设置」中的仓库地址与分支是否填错。",
+                "若确实需要回到旧版本，请直接使用下方「可回滚代码快照」一键回滚。",
+            ],
+            "can_reset_staging": False,
+        }
+    if "独立恢复服务未就绪" in msg:
+        return {
+            "code": "recovery_unavailable",
+            "title": "独立重启与回滚服务未就绪",
+            "cause": "服务器尚未安装或未启用 dafeiyu-lite-update.path 系统单元，定时自动部署已保护性中止。",
+            "files": ["deploy/install.sh"],
+            "steps": [
+                "在服务器执行 sudo bash /opt/dafeiyu-lite/deploy/install.sh 安装并启用独立重启与回滚服务（不会覆盖配置与数据）。",
+                "或者直接点击本页「验证并部署」手动同步代码，完成后再手动重启服务。",
+            ],
+            "can_reset_staging": False,
+        }
+    return {
+        "code": "generic",
+        "title": "本次同步未完成，运行目录未做改动",
+        "cause": msg[:220] or "执行过程中发生异常。",
+        "files": files,
+        "steps": [
+            "检查服务器网络能否正常访问 GitHub 及 git/node 环境是否可用。",
+            "如系暂存缓存异常，可点击下方「重置更新缓存并重检」后重试。",
+        ],
+        "can_reset_staging": True,
+    }
 
 
 def normalize_repo_url(raw_repo: str, *, allow_local: bool = False) -> tuple[str, str]:
@@ -380,6 +508,7 @@ class SelfUpdater:
             "last_run_summary": "",
             "last_verify_report": {},
             "last_error": "",
+            "last_troubleshoot": {},
             "history": [],
             "updated_at": time.time(),
         }
@@ -439,8 +568,31 @@ class SelfUpdater:
         """仓库或分支切换后立即清掉旧提交和确认状态，保留历史及备份。"""
         self._state.update(last_remote_sha="", last_applied_sha="", last_checked_at=0, behind_count=0,
                            ready_to_deploy=False, skipped_sha="", remote_version="", pending_commits=[],
-                           last_error="", last_verify_report={}, last_run_summary="", needs_reclone=True)
+                           last_error="", last_troubleshoot={}, last_verify_report={}, last_run_summary="",
+                           needs_reclone=True)
         self._set_stage("idle", "更新来源已变更，请重新检查", status="idle")
+
+    async def reset_staging_and_check(self, settings: UpdateSettings) -> dict[str, Any]:
+        """安全重置暂存更新缓存（绝不修改运行目录、数据库、配置或备份）并立即重新检查。"""
+        if self._busy() or self.get_snapshot(settings)["running"]:
+            return {"ok": False, "error": "已有同步任务正在执行，请稍后再试"}
+        async with self._lock:
+            if self.repo_dir.exists() and not self.repo_dir.is_symlink():
+                await asyncio.to_thread(_rmtree_force, self.repo_dir)
+            self._state.update(
+                last_remote_sha="",
+                last_applied_sha="",
+                behind_count=0,
+                ready_to_deploy=False,
+                remote_version="",
+                pending_commits=[],
+                last_error="",
+                last_troubleshoot={},
+                last_verify_report={},
+                needs_reclone=True,
+            )
+            self._save_state()
+        return await self.check_updates(settings)
 
     def _auto_deploy_blocker(self, settings: UpdateSettings) -> str:
         if not settings.run_unit_tests:
@@ -768,6 +920,7 @@ class SelfUpdater:
                 self._state["behind_count"] = behind_count
                 self._state["pending_commits"] = pending
                 self._state["last_error"] = ""
+                self._state["last_troubleshoot"] = {}
                 if behind_count and self._state.get("ready_to_deploy"):
                     self._state.update(status="ready_to_deploy", stage="ready_to_deploy",
                                        stage_message="已验证此提交，等待确认部署")
@@ -796,13 +949,15 @@ class SelfUpdater:
                 }
             except Exception as err:
                 err_msg = _redact_token(str(err), settings.github_token)
+                tb = getattr(err, "troubleshoot", None) or build_update_troubleshoot(err_msg)
                 self._state["last_checked_at"] = time.time()
                 self._state["last_error"] = err_msg
+                self._state["last_troubleshoot"] = tb
                 self._state.update(status="error", stage="error", ready_to_deploy=False,
                                    last_remote_sha="", behind_count=0, pending_commits=[])
                 self._state["stage_message"] = f"检查更新失败：{err_msg[:180]}"
                 self._save_state()
-                return {"ok": False, "error": err_msg, "has_update": False}
+                return {"ok": False, "error": err_msg, "troubleshoot": tb, "has_update": False}
 
     def _build_conflict_merge_prompt(
         self,
@@ -1257,7 +1412,7 @@ class SelfUpdater:
         can_ask_model = not scheduled and self.llm_complete is not None and trigger != "webui"
         t0 = time.perf_counter()
         async with self._lock:
-            self._state.update(running=True, last_error="", ready_to_deploy=False, last_verify_report={})
+            self._state.update(running=True, last_error="", last_troubleshoot={}, ready_to_deploy=False, last_verify_report={})
             self._set_stage("checking", "正在连接 GitHub 仓库拉取最新代码…", status="running")
 
             pre_merge_sha = ""
@@ -1333,12 +1488,17 @@ class SelfUpdater:
                             ["diff", "--name-only", "--diff-filter=U"], cwd=self.repo_dir, check=False,
                         )
                         conflicts = [line.strip() for line in u_out.splitlines() if line.strip()]
+                        tb = build_update_troubleshoot("本地修改与上游冲突", conflict_files=conflicts)
                         if conflicts:
                             files_label = "、".join(conflicts[:6]) + (" 等" if len(conflicts) > 6 else "")
                             raise SelfUpdateError(
-                                f"本地修改与上游冲突（{files_label}），请人工审查后重新同步，未修改运行目录"
+                                f"本地修改与上游冲突（{files_label}），请人工审查后重新同步，未修改运行目录",
+                                troubleshoot=tb,
                             )
-                        raise SelfUpdateError("本地修改与上游冲突，请人工审查后重新同步，未修改运行目录")
+                        raise SelfUpdateError(
+                            "本地修改与上游冲突，请人工审查后重新同步，未修改运行目录",
+                            troubleshoot=tb,
+                        )
                     merge_mode = "ai_conflict_merge"
                     ai_resolved, used_model = await self._resolve_conflicts(
                         commits=pending,
@@ -1412,7 +1572,11 @@ class SelfUpdater:
 
                 self._state["last_verify_report"] = verify
                 if not verify["ok"]:
-                    raise SelfUpdateError(f"上线前门禁校验未通过，已拦截本次部署：\n{verify['error_summary'][:1000]}")
+                    err_txt = f"上线前门禁校验未通过，已拦截本次部署：\n{verify['error_summary'][:1000]}"
+                    raise SelfUpdateError(
+                        err_txt,
+                        troubleshoot=build_update_troubleshoot(err_txt, verify_report=verify),
+                    )
 
                 # 生成人性化变更摘要
                 if can_ask_model:
@@ -1568,6 +1732,10 @@ class SelfUpdater:
                         await self._run_git(["reset", "--hard", pre_merge_sha], cwd=self.repo_dir, check=False)
                 self._state["running"] = False
                 self._state["last_error"] = err_msg
+                tb = getattr(err, "troubleshoot", None) or build_update_troubleshoot(
+                    err_msg, verify_report=self._state.get("last_verify_report"),
+                )
+                self._state["last_troubleshoot"] = tb
                 self._set_stage("failed", f"自动更新已中止：{err_msg[:220]}", status="error")
                 self._append_history({
                     "ts": time.time(),
@@ -1649,6 +1817,7 @@ class SelfUpdater:
                 )
             self._state["local_version"] = ver_after
             self._state["last_error"] = ""
+            self._state["last_troubleshoot"] = {}
             self._set_stage(
                 "restarting" if restarting else "rolled_back",
                 f"已还原备份 {clean_name}（v{ver_after}，共恢复 {restored} 个文件）" + ("，正在重启服务…" if restarting else "，请手动重启"),

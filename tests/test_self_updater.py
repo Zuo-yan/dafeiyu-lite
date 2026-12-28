@@ -360,8 +360,19 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             self.assertFalse(failed["ok"])
             self.assertIn("冲突", failed["error"])
             self.assertIn("dafeiyu_lite/feature_mod.py", failed["error"])
+            snap_err = updater.get_snapshot(settings)
+            tb = snap_err["last_troubleshoot"]
+            self.assertEqual(tb.get("code"), "conflict")
+            self.assertIn("dafeiyu_lite/feature_mod.py", tb.get("files", []))
+            self.assertTrue(tb.get("steps"))
+            self.assertTrue(tb.get("can_reset_staging"))
             self.assertIn("12", (live/"dafeiyu_lite/feature_mod.py").read_text())
             llm.assert_not_awaited()
+            # 重置暂存缓存并重检：不碰运行目录自定义内容，且清除旧错误诊断
+            reset_res = asyncio.run(updater.reset_staging_and_check(settings))
+            self.assertTrue(reset_res["ok"], reset_res)
+            self.assertEqual(updater.get_snapshot(settings)["last_troubleshoot"], {})
+            self.assertIn("12", (live/"dafeiyu_lite/feature_mod.py").read_text())
 
     def test_external_upgrade_reanchors_staging_baseline_without_conflict(self):
         with tempfile.TemporaryDirectory() as td:

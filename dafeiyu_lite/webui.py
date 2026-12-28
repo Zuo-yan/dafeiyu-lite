@@ -197,6 +197,7 @@ class WebUIServer:
         app.router.add_get("/api/self-updater/status", self._handle_self_updater_status)
         app.router.add_post("/api/self-updater/settings", self._handle_self_updater_settings)
         app.router.add_post("/api/self-updater/check", self._handle_self_updater_check)
+        app.router.add_post("/api/self-updater/reset-staging", self._handle_self_updater_reset_staging)
         app.router.add_post("/api/self-updater/run", self._handle_self_updater_run)
         app.router.add_post("/api/self-updater/rollback", self._handle_self_updater_rollback)
         app.router.add_get("/api/gemini-credentials", self._handle_get_gemini_credentials)
@@ -1395,6 +1396,10 @@ class WebUIServer:
 
     async def _handle_self_updater_check(self, _request: web.Request) -> web.Response:
         res = await self.hub.check_self_updates()
+        return web.json_response(res, status=200 if res.get("ok") else 400)
+
+    async def _handle_self_updater_reset_staging(self, _request: web.Request) -> web.Response:
+        res = await self.hub.reset_self_updater_staging()
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
     async def _handle_self_updater_run(self, request: web.Request) -> web.Response:
