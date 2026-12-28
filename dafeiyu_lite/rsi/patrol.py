@@ -35,80 +35,35 @@ class PatrolLockError(RuntimeError):
 
 
 class PatrolLock:
-    """基于 PID 文件的跨平台单实例巡检锁（自动清理已退出僵尸 PID）。"""
+    """进程退出时由操作系统自动解锁，避免检查 PID 再删除锁文件造成竞争。"""
 
     def __init__(self, lock_path: Path) -> None:
         self.lock_path = Path(lock_path)
-        self._acquired = False
-
-    @staticmethod
-    def _pid_alive(pid: int) -> bool:
-        if pid <= 0:
-            return False
-        if pid == os.getpid():
-            return True
-        if os.name == "nt":
-            # Windows 上 os.kill(pid, 0) 等价于向控制台进程组广播 CTRL_C_EVENT，必须改用 Win32 OpenProcess 检查
-            try:
-                import ctypes
-
-                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-                STILL_ACTIVE = 259
-                kernel32 = ctypes.windll.kernel32
-                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-                if not handle:
-                    return False
-                try:
-                    code = ctypes.c_ulong(0)
-                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                        return int(code.value) == STILL_ACTIVE
-                    return True
-                finally:
-                    kernel32.CloseHandle(handle)
-            except Exception:
-                return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+        self._fd: int | None = None
 
     def acquire(self) -> None:
+        if self._fd is not None:
+            raise PatrolLockError("当前任务已持有巡检锁")
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
-            try:
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                try:
-                    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-                finally:
-                    os.close(fd)
-                self._acquired = True
-                return
-            except FileExistsError:
-                try:
-                    raw = self.lock_path.read_text(encoding="utf-8").strip()
-                    old_pid = int(raw.splitlines()[0]) if raw else 0
-                except Exception:
-                    old_pid = 0
-                if old_pid and self._pid_alive(old_pid):
-                    raise PatrolLockError(f"巡检锁被活跃进程 PID={old_pid} 持有: {self.lock_path}")
-                try:
-                    self.lock_path.unlink()
-                except FileNotFoundError:
-                    pass
-        raise PatrolLockError(f"无法获取巡检锁: {self.lock_path}")
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            os.close(fd)
+            raise PatrolLockError("另一个自我改进任务正在执行，请稍后重试") from error
+        self._fd = fd
 
     def release(self) -> None:
-        if self._acquired:
-            try:
-                self.lock_path.unlink()
-            except FileNotFoundError:
-                pass
-            self._acquired = False
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
 
     def __enter__(self) -> "PatrolLock":
         self.acquire()

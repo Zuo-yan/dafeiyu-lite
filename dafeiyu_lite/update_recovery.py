@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -170,10 +171,103 @@ def poll_health(port: int, expected: str, previous_boot: str, timeout: float = 6
     return False
 
 
+def rsi_restart_status(root: Path) -> dict:
+    path = root / "runtime" / "rsi_lab" / "restart.json"
+    if not path.exists():
+        return {}
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if state["state"] in ("restarting", "recovering") and time.time() - float(state["updated_at"]) > 300:
+            state.update(state="recovery_failed", message="重启健康检查超时，请人工检查服务与备份")
+        return state
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"state": "recovery_failed", "message": "无法读取重启健康检查状态"}
+
+
+def _rsi_files(root: Path, request: dict) -> list[tuple[Path, Path, str, str]]:
+    """独立恢复程序不能导入刚被替换的业务模块。只接受本轮绑定的快照和有限文件清单。"""
+    pid, name = request["proposal_id"], request["backup"]
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pid)
+            or not re.fullmatch(rf"{re.escape(pid)}(?:-[a-f0-9]{{12}})?", name)):
+        raise ValueError("无效提案备份")
+    folder = root / "runtime" / "rsi_lab" / "deploy_backups" / name
+    manifest = folder / "manifest.json"
+    if manifest.resolve() != manifest or file_hash(manifest) != request["manifest_hash"]:
+        raise ValueError("提案备份清单已变化")
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    if data["proposal_id"] != pid or not 1 <= len(data["files"]) <= 2:
+        raise ValueError("提案备份不完整")
+    files = []
+    for item in data["files"]:
+        rel = item["rel_path"]
+        if (not re.fullmatch(r"dafeiyu_lite/(?:[a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+\.py", rel)
+                or rel.lower().startswith(("dafeiyu_lite/rsi/", "dafeiyu_lite/web_auth.py",
+                                           "dafeiyu_lite/api_secrets.py", "dafeiyu_lite/update_recovery.py"))):
+            raise ValueError("恢复路径未获许可")
+        src, dst = checked_path(folder, rel), checked_path(root, rel)
+        if file_hash(src) != item["sha256"] or any(dst == old[1] for old in files):
+            raise ValueError("备份损坏或重复")
+        files.append((src, dst, item["sha256"], item.get("applied_sha256", "")))
+    return files
+
+
+def _run_rsi_watchdog(root: Path, request: dict) -> int:
+    """只验证本轮应用或回滚。恢复后仍不健康时停止，不执行第二次回退。"""
+    lab = root / "runtime" / "rsi_lab"
+    state = rsi_restart_status(root)
+    if not state.get("operation") or state["operation"] != request.get("operation"):
+        return 1
+
+    def finish(status: str, message: str) -> None:
+        state.update(state=status, message=message, updated_at=time.time())
+        write_json(lab / "restart.json", state)
+
+    try:
+        recovering = request["action"] != "deploy"
+        healthy = poll_health(request["port"], request["expected"], request["boot"])
+        files = _rsi_files(root, request)
+        if any(file_hash(dst) != (old if recovering else new) for _, dst, old, new in files):
+            raise ValueError("重启期间源码发生变化")
+        if healthy:
+            if request["action"] == "recover":
+                finish("restored", "新代码启动失败，已还原提案前的文件并通过重启健康检查")
+            else:
+                finish("verified", "重启后服务健康，文件与本次操作一致")
+            return 0
+        if recovering:
+            raise RuntimeError("恢复后服务健康检查失败")
+        # 首次部署未通过。全部文件及备份均已校验，写入前再核对每个目标。
+        with tempfile.TemporaryDirectory(dir=lab) as tmp:
+            saved = []
+            try:
+                for i, (src, dst, old, new) in enumerate(files):
+                    copy = Path(tmp) / str(i)
+                    shutil.copy2(dst, copy)
+                    if file_hash(copy) != new or file_hash(dst) != new or file_hash(src) != old:
+                        raise ValueError("恢复时检测到并发修改")
+                    _sync_file_atomic(src, dst)
+                    saved.append((copy, dst, old))
+                if any(file_hash(dst) != old for _, dst, old, _ in files):
+                    raise ValueError("恢复后校验失败")
+            except Exception:
+                for copy, dst, old in reversed(saved):
+                    if dst.is_file() and file_hash(dst) == old:
+                        _sync_file_atomic(copy, dst)
+                raise
+        finish("recovering", "启动未通过，已恢复原文件，正等待恢复后健康检查")
+        write_json(root / "runtime" / "updater" / "restart.request", dict(request, action="recover"))
+        return 0
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        finish("recovery_failed", "无法确认提案恢复或服务健康，已停止自动操作，请核对源码与备份")
+        return 1
+
+
 def run_watchdog(root: Path) -> int:
     """由固定的 systemd 单元调用。该进程与机器人同用户，不执行配置中的命令。"""
     folder = root / "runtime" / "updater"
     request = json.loads((folder / "active.json").read_text(encoding="utf-8"))
+    if request.get("kind") == "rsi":
+        return _run_rsi_watchdog(root, request)
     state_path = folder / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     recovering = request.get("recovering", False)

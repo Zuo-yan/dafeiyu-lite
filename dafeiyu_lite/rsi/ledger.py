@@ -13,7 +13,8 @@ import json
 import secrets
 import sqlite3
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,10 @@ CREATE TABLE IF NOT EXISTS rollbacks (
     updated_at REAL NOT NULL
 );
 """
+
+
+class ActivationRejected(ValueError):
+    """候选状态或滚动配额不允许上线。"""
 
 
 class RsiLedger:
@@ -233,40 +238,38 @@ class RsiLedger:
             ).fetchone()
             return row is not None
 
+    @staticmethod
+    def _insert_candidate(conn: sqlite3.Connection, record: CandidateRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO candidates (
+                candidate_id, experiment_id, ticket_id, author_meta_policy_id, model_id,
+                round_index, patch_sha256, state, hypothesis, rationale, diff_text,
+                changed_files_json, diff_lines, eval_report_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.candidate_id,
+                record.experiment_id,
+                record.ticket_id,
+                record.author_meta_policy_id,
+                record.model_id,
+                record.round_index,
+                record.patch_sha256,
+                str(record.state),
+                record.hypothesis,
+                record.rationale,
+                record.diff_text,
+                json.dumps(list(record.changed_files), ensure_ascii=False),
+                int(record.diff_lines),
+                json.dumps(record.eval_report.to_dict() if record.eval_report else {}, ensure_ascii=False),
+                record.created_at or time.time(),
+            ),
+        )
+
     def record_candidate(self, record: CandidateRecord) -> None:
         with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO candidates (
-                        candidate_id, experiment_id, ticket_id, author_meta_policy_id, model_id,
-                        round_index, patch_sha256, state, hypothesis, rationale, diff_text,
-                        changed_files_json, diff_lines, eval_report_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record.candidate_id,
-                        record.experiment_id,
-                        record.ticket_id,
-                        record.author_meta_policy_id,
-                        record.model_id,
-                        record.round_index,
-                        record.patch_sha256,
-                        str(record.state),
-                        record.hypothesis,
-                        record.rationale,
-                        record.diff_text,
-                        json.dumps(list(record.changed_files), ensure_ascii=False),
-                        int(record.diff_lines),
-                        json.dumps(record.eval_report.to_dict() if record.eval_report else {}, ensure_ascii=False),
-                        record.created_at or time.time(),
-                    ),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
+            self._insert_candidate(conn, record)
 
     def quarantine_candidate(self, candidate_id: str) -> None:
         with closing(self._connect()) as conn:
@@ -290,7 +293,12 @@ class RsiLedger:
             ).fetchone()
             return int(row["cnt"]) if row else 0
 
-    def try_record_activation(
+    def has_activation(self, candidate_id: str) -> bool:
+        with closing(self._connect()) as conn:
+            return conn.execute("SELECT 1 FROM activations WHERE candidate_id=?", (candidate_id,)).fetchone() is not None
+
+    @contextmanager
+    def activation(
         self,
         *,
         candidate_id: str,
@@ -300,44 +308,66 @@ class RsiLedger:
         to_sha: str,
         patch_sha256: str,
         now: float | None = None,
-    ) -> tuple[bool, str]:
-        """在单个 `BEGIN IMMEDIATE` 事务内统一校验 24 小时激活配额并落盘，避免并发穿透。"""
-        ts = time.time() if now is None else float(now)
-        cutoff = ts - 86400.0
-        act_id = f"act_{secrets.token_hex(6)}"
-        with closing(self._connect()) as conn:
+        evaluated: CandidateRecord | None = None,
+    ) -> Iterator[str]:
+        """共用一次写事务。有限审批只在测试结束后进入，文件复核失败时撤销本次入账。"""
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            try:
-                cnt_row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM activations WHERE activated_at >= ?",
-                    (cutoff,),
-                ).fetchone()
-                cnt = int(cnt_row["cnt"]) if cnt_row else 0
-                if cnt >= self.max_activations_per_24h:
-                    conn.execute("ROLLBACK")
-                    return False, f"24h 激活限额已满 ({cnt}/{self.max_activations_per_24h})"
+            ts = time.time() if now is None else float(now)
+            count = conn.execute(
+                "SELECT COUNT(*) FROM activations WHERE activated_at >= ?", (ts - 86400.0,)
+            ).fetchone()[0]
+            if count >= self.max_activations_per_24h:
+                raise ActivationRejected(f"24h 激活限额已满 ({count}/{self.max_activations_per_24h})")
+            if not patch_sha256 or conn.execute(
+                "SELECT 1 FROM activations WHERE candidate_id=? OR patch_sha256=? LIMIT 1",
+                (candidate_id, patch_sha256),
+            ).fetchone():
+                raise ActivationRejected("候选或补丁已激活，请勿重复应用")
 
-                cand_row = conn.execute(
-                    "SELECT state FROM candidates WHERE candidate_id=?",
-                    (candidate_id,),
-                ).fetchone()
-                if not cand_row or cand_row["state"] != str(CandidateState.ACCEPTED):
-                    conn.execute("ROLLBACK")
-                    return False, f"候选 {candidate_id} 非 accepted 状态，禁止激活"
-
+            if evaluated is not None:
+                report = evaluated.eval_report
+                if (evaluated.candidate_id != candidate_id or not report or not report.accepted
+                        or not report.guardrails.passed or not all(g.passed for g in report.gates)
+                        or not any(g.name == "regression_suite" for g in report.gates)):
+                    raise ActivationRejected("有限提案缺少已通过的回归评估")
                 conn.execute(
-                    """
-                    INSERT INTO activations
-                        (activation_id, candidate_id, ticket_id, source, from_sha, to_sha, patch_sha256, activated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (act_id, candidate_id, ticket_id, source, from_sha, to_sha, patch_sha256, ts),
+                    """INSERT INTO experiments
+                       (experiment_id, ticket_id, category, title, base_sha, model_id, meta_policy_id, status,
+                        accepted_candidate_id, rounds_used, created_at, updated_at)
+                       VALUES (?, ?, 'limited', ?, ?, ?, ?, 'accepted', ?, 1, ?, ?)""",
+                    (evaluated.experiment_id, ticket_id, evaluated.hypothesis, from_sha, evaluated.model_id,
+                     evaluated.author_meta_policy_id, candidate_id, ts, ts),
                 )
-                conn.execute("COMMIT")
+                self._insert_candidate(conn, evaluated)
+
+            row = conn.execute(
+                "SELECT state, ticket_id, patch_sha256 FROM candidates WHERE candidate_id=?", (candidate_id,)
+            ).fetchone()
+            if not row or row["state"] != CandidateState.ACCEPTED:
+                raise ActivationRejected("候选尚未通过评估，禁止激活")
+            if (row["ticket_id"], row["patch_sha256"]) != (ticket_id, patch_sha256):
+                raise ActivationRejected("候选与已验证补丁不一致")
+            act_id = f"act_{secrets.token_hex(6)}"
+            conn.execute(
+                """INSERT INTO activations
+                   (activation_id, candidate_id, ticket_id, source, from_sha, to_sha, patch_sha256, activated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (act_id, candidate_id, ticket_id, source, from_sha, to_sha, patch_sha256, ts),
+            )
+            yield act_id
+
+    def try_record_activation(
+        self, *, candidate_id: str, ticket_id: str, source: str, from_sha: str, to_sha: str,
+        patch_sha256: str, now: float | None = None,
+    ) -> tuple[bool, str]:
+        """高级实验在晋级前消耗一次激活预算，回滚不退回已消耗的预算。"""
+        try:
+            with self.activation(candidate_id=candidate_id, ticket_id=ticket_id, source=source,
+                                 from_sha=from_sha, to_sha=to_sha, patch_sha256=patch_sha256, now=now) as act_id:
                 return True, act_id
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
+        except ActivationRejected as err:
+            return False, str(err)
 
     def begin_rollback(
         self,

@@ -1,0 +1,283 @@
+"""有限审批全流程，使用临时数据库、真实回归子进程和可回滚的测试代码。"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from dafeiyu_lite.rsi import (
+    CodeEvaluator, PatrolLock, PatrolLockError, RsiLedger, RsiWebService, generate_limited_proposals,
+)
+from dafeiyu_lite.rsi import revisions
+from dafeiyu_lite.rsi.deployment import infer_regression_tests
+from dafeiyu_lite.self_updater import SelfUpdater
+
+CALC = "dafeiyu_lite/calc.py"
+SECOND = "dafeiyu_lite/second.py"
+SMOKE = """import unittest
+from dafeiyu_lite.calc import value
+class Demo(unittest.TestCase):
+    def test_range(self): self.assertTrue(0 <= value() <= 10)
+"""
+
+
+class ApprovalTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = tmp / "app"
+        self.out = tmp / "runtime" / "rsi_lab"
+        self.target = self.repo / CALC
+        self.target.parent.mkdir(parents=True)
+        self.target.parent.joinpath("__init__.py").touch()
+        self.target.write_bytes(b"def value():\r\n    return 0\r\n")
+        self.test_file = self.repo / "tests" / "test_calc.py"
+        self.test_file.parent.mkdir()
+        self.test_file.write_text(SMOKE, encoding="utf-8")
+        self.hub = SimpleNamespace(self_updater=SelfUpdater(app_root=self.repo, runtime_dir=tmp / "runtime"))
+        self.service = self.open_service()
+        self.ledger = RsiLedger(self.service.db_path)
+        self.store = self.service.proposal_store
+
+    def open_service(self):
+        return RsiWebService(self.hub, repo_root=self.repo, out_dir=self.out)
+
+    async def propose(self, old=0, new=1, *, also_second=False):
+        edits = [{"path": CALC, "search": f"return {old}", "replace": f"return {new}"}]
+        if also_second:
+            (self.repo / SECOND).write_bytes(b"def second():\n    return 0\n")
+            (self.test_file.parent / "test_second.py").write_text(SMOKE, encoding="utf-8")
+            edits.append(dict(edits[0], path=SECOND))
+
+        async def fake_model(prompt, purpose):
+            return json.dumps({"proposals": [{"edits": edits, "plain_title": "调整返回值"}]}), "fixture"
+
+        props = await generate_limited_proposals(repo_root=self.repo, store=self.store, llm_call=fake_model)
+        self.assertEqual(len(props), 1)
+        return props[0].proposal_id
+
+    async def approve(self, pid):
+        return await self.service.approve_and_deploy_proposal(pid, allow_restart=False)
+
+    async def rollback(self, pid):
+        return await self.service.rollback_deployed_proposal(pid, allow_restart=False)
+
+    async def test_rolling_cap_and_out_of_order_rollback(self):
+        original = self.target.read_bytes()
+        ids = []
+        for index in range(5):
+            pid = await self.propose(index, index + 1)
+            result = await self.approve(pid)
+            ids.append(pid)
+            self.assertEqual(result["ok"], index < 4, result["error"])
+        self.assertIn("限额", result["error"])
+        self.assertEqual(result["proposal"]["status"], "test_failed")
+        self.assertEqual(result["status"]["ledger"]["activations_24h"], 4)
+        self.assertEqual(len(self.ledger.list_experiments()), 4)
+        self.assertIn("return 4", self.target.read_text())
+        with self.assertRaisesRegex(ValueError, "后续修改"):
+            await self.rollback(ids[0])
+        self.assertIn("return 4", self.target.read_text())
+        self.service.save_settings({"enabled": False})
+        for pid in reversed(ids[:4]):
+            self.assertTrue((await self.rollback(pid))["ok"])
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(self.ledger.count_activations_last_24h(), 4)
+        with self.assertRaises(ValueError):
+            await self.rollback(ids[0])
+
+    async def test_rollback_validates_all_backups_before_any_write(self):
+        pid = await self.propose(also_second=True)
+        self.assertTrue((await self.approve(pid))["ok"])
+        prop = self.store.get(pid)
+        folder = self.out / prop.backup_rel_dir
+        missing = folder / SECOND
+        expected = missing.read_bytes()
+        missing.unlink()
+        for tamper in (False, True):
+            if tamper:
+                missing.write_bytes(b"def second(): return 12\n")
+            with self.assertRaises(ValueError):
+                await self.rollback(pid)
+            for path in (self.target, self.repo / SECOND):
+                self.assertIn("return 1", path.read_text())
+            self.assertEqual(self.store.get(pid).status, "deployed")
+        missing.write_bytes(expected)
+        manifest = folder / "manifest.json"
+        data = json.loads(manifest.read_text())
+        data["files"].pop()
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "清单不完整"):
+            await self.rollback(pid)
+        self.assertIn("return 1", self.target.read_text())
+
+    async def test_existing_v0530_proposal_and_backup(self):
+        pid = await self.propose()
+        prop = self.store.get(pid)
+        prop.base_hashes = {}
+        self.store.upsert(prop)
+        self.assertTrue((await self.approve(pid))["ok"])
+        prop = self.store.get(pid)
+        folder = self.out / prop.backup_rel_dir
+        data = json.loads((folder / "manifest.json").read_text())
+        data.pop("patch_sha256")
+        data["files"][0].pop("applied_sha256")
+        (folder / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        old = folder.with_name(pid)
+        folder.rename(old)
+        prop.backup_rel_dir = f"deploy_backups/{pid}"
+        self.store.upsert(prop)
+        self.assertTrue((await self.rollback(pid))["ok"])
+        self.assertIn("return 0", self.target.read_text())
+
+    async def test_missing_empty_and_failed_tests_block_then_allow_retry(self):
+        pid = await self.propose()
+        self.test_file.unlink()
+        for contents in (None, "import unittest\n", SMOKE.replace("<= 10", "<= 0")):
+            if contents is not None:
+                self.test_file.write_text(contents, encoding="utf-8")
+            res = await self.approve(pid)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["error"])
+            self.assertEqual(self.store.get(pid).status, "test_failed")
+            self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+            self.assertIn("return 0", self.target.read_text())
+        self.test_file.write_text(SMOKE, encoding="utf-8")
+        self.assertTrue((await self.approve(pid))["ok"])
+
+    async def test_failed_verification_exception_and_restart_recovery(self):
+        pid = await self.propose()
+        with patch.object(CodeEvaluator, "run_regression_suite", side_effect=TimeoutError):
+            self.assertFalse((await self.approve(pid))["ok"])
+        prop = self.store.get(pid)
+        self.assertEqual(prop.status, "test_failed")
+        prop.status = "testing"
+        self.store.upsert(prop)
+        self.assertEqual(self.open_service().proposal_store.get(pid).status, "test_failed")
+        self.assertTrue((await self.approve(pid))["ok"])
+
+    async def test_declined_disabled_and_deployed_cannot_be_reapproved(self):
+        pid = await self.propose()
+        self.service.save_settings({"enabled": False})
+        with self.assertRaises(ValueError):
+            await self.approve(pid)
+        self.service.save_settings({"enabled": True})
+        self.service.dismiss_proposal(pid)
+        with self.assertRaises(ValueError):
+            await self.approve(pid)
+        new_pid = await self.propose(new=2)
+        self.assertTrue((await self.approve(new_pid))["ok"])
+        with self.assertRaises(ValueError):
+            await self.approve(new_pid)
+        with self.assertRaises(ValueError):
+            self.service.dismiss_proposal(new_pid)
+        self.assertEqual(self.ledger.count_activations_last_24h(), 1)
+
+    async def test_edit_during_test_and_cross_request_serialization(self):
+        pid = await self.propose()
+        entered, finish = threading.Event(), threading.Event()
+        original = CodeEvaluator.run_regression_suite
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            if not finish.wait(8):
+                raise TimeoutError
+            return original(*args, **kwargs)
+
+        with patch.object(CodeEvaluator, "run_regression_suite", delayed):
+            task = asyncio.create_task(self.approve(pid))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 6))
+                self.assertTrue(self.service.get_status()["running"])
+                self.assertTrue(self.hub.self_updater.get_snapshot()["running"])
+                with self.assertRaises(PatrolLockError):
+                    await self.approve(pid)
+                with self.assertRaises(PatrolLockError):
+                    self.service.dismiss_proposal(pid)
+                with self.assertRaises(PatrolLockError):
+                    await self.rollback(pid)
+                with self.assertRaises(PatrolLockError):
+                    self.service.save_settings({"enabled": False})
+                with self.assertRaises(PatrolLockError):
+                    with PatrolLock(self.out / "patrol.lock"):
+                        self.fail("锁被双重获取")
+                self.target.write_bytes(b"# concurrent edit\n" + self.target.read_bytes())
+            finally:
+                finish.set()
+            res = await task
+        self.assertFalse(res["ok"])
+        self.assertIn("concurrent edit", self.target.read_text())
+        self.assertIn("return 0", self.target.read_text())
+        self.assertFalse(self.service.is_running())
+        self.assertFalse((await self.approve(pid))["ok"])
+        self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+
+    async def test_commit_failure_reverts_write_and_counters(self):
+        pid = await self.propose()
+        original = RsiLedger.activation
+
+        @contextmanager
+        def fail_commit(*args, **kwargs):
+            with original(*args, **kwargs) as key:
+                yield key
+                raise sqlite3.OperationalError("fixture")
+
+        with patch.object(RsiLedger, "activation", fail_commit):
+            self.assertFalse((await self.approve(pid))["ok"])
+        self.assertIn("return 0", self.target.read_text())
+        self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+        self.assertEqual(self.ledger.list_experiments(), [])
+        self.assertTrue((await self.approve(pid))["ok"])
+
+    async def test_partial_write_failure_is_compensated_in_both_directions(self):
+        pid = await self.propose(also_second=True)
+        original = revisions._replace
+
+        def fail_second(path, expected, data):
+            if path.name == "second.py":
+                raise OSError("fixture")
+            original(path, expected, data)
+
+        with patch.object(revisions, "_replace", fail_second):
+            self.assertFalse((await self.approve(pid))["ok"])
+        self.assertIn("return 0", self.target.read_text())
+        self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+        self.assertTrue((await self.approve(pid))["ok"])
+        with patch.object(revisions, "_replace", fail_second), self.assertRaises(ValueError):
+            await self.rollback(pid)
+        self.assertIn("return 1", self.target.read_text())
+        self.assertEqual(self.store.get(pid).status, "deployed")
+        self.assertTrue((await self.rollback(pid))["ok"])
+
+    def test_real_test_coverage_mapping(self):
+        root = Path(__file__).resolve().parents[1]
+        for backend in ("agy_acp", "codex_app_server"):
+            tests = infer_regression_tests([f"dafeiyu_lite/backends/{backend}.py"], root)
+            self.assertIn("tests.test_quota_parsing", tests)
+        self.assertFalse(infer_regression_tests([CALC, "dafeiyu_lite/untested.py"], self.repo))
+
+    async def test_first_cycle_persists_across_boot_and_obeys_pause(self):
+        start = 1_700_000_000
+        with patch("dafeiyu_lite.rsi.webui_service.time", SimpleNamespace(time=lambda: start)):
+            self.service.start_scheduler()
+            await self.service.close()
+        service = self.open_service()
+        self.assertEqual(service.get_status()["limited_cycle"]["next_cycle_at"], start + 86400)
+        with patch.object(service, "start_limited_proposal_cycle") as trigger:
+            clock = SimpleNamespace(time=lambda: start + 86399)
+            with patch("dafeiyu_lite.rsi.webui_service.time", clock):
+                service._run_due_cycle()
+                trigger.assert_not_called()
+                clock.time = lambda: start + 86400
+                service._run_due_cycle()
+                trigger.assert_called_once_with(source="daily_24h")
+                service.save_settings({"enabled": False})
+                self.assertEqual(service.get_status()["limited_cycle"]["next_cycle_at"], 0)
+                service.save_settings({"enabled": True, "interval_hours": 48})
+                self.assertEqual(service.get_status()["limited_cycle"]["next_cycle_at"], start + 3 * 86400)

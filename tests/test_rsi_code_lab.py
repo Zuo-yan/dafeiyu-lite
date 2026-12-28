@@ -944,6 +944,13 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8"), orig_src)
 
             # 用户同意 -> 沙箱测试 -> 自动备份上线
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_sample_calc.py").write_text(
+                "import unittest\nfrom dafeiyu_lite.sample_calc import clamp_delay\n"
+                "class Clamp(unittest.TestCase):\n"
+                "    def test_nonfinite(self): self.assertIsNone(clamp_delay('nan'))\n",
+                encoding="utf-8",
+            )
             deployed, restarting = test_and_deploy_proposal(
                 repo_root=repo,
                 store=store,
@@ -953,12 +960,15 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(restarting)
             self.assertEqual(deployed.status, "deployed")
+            self.assertEqual(ledger.count_activations_last_24h(), 1)
+            self.assertTrue(any(c["name"] == "回归测试" and c["ok"] for c in deployed.test_checks))
             self.assertIn("math.isfinite", (repo / "dafeiyu_lite" / "sample_calc.py").read_text(encoding="utf-8"))
 
             # 一键撤回并回滚 -> 完整还原原源码
             rolled, _ = rollback_proposal(
                 repo_root=repo,
                 store=store,
+                ledger=ledger,
                 proposal_id=prop.proposal_id,
                 allow_restart=False,
             )

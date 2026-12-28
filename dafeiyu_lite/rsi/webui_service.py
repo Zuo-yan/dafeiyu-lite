@@ -16,17 +16,20 @@ import logging
 import re
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from .. import __version__
 from ..config import PACKAGE_ROOT
+from ..update_recovery import rsi_restart_status
 from .agy_provider import AgyAcpPatchProvider, resolve_best_rsi_model
+from .deployment import APPROVABLE, recover_interrupted
 from .feedback import RsiFeedbackStore, infer_hint_files, safe_feedback_text
 from .guardrails import RSI_PROTECTED_PREFIXES
 from .ledger import RsiLedger
 from .models import ProblemTicket
-from .patrol import PatrolLockError, _git_meta, run_rsi_patrol
+from .patrol import PatrolLock, PatrolLockError, _git_meta, run_rsi_patrol
 from .proposals import (
     RsiProposalStore,
     generate_limited_proposals,
@@ -187,16 +190,30 @@ class RsiWebService:
         self._scheduler_task: asyncio.Task[None] | None = None
         self._active_meta: dict[str, Any] = {}
         self._last_error: str = ""
+        self._change_task: asyncio.Task | None = None
+        self._restart_checked = ""
+        if self.proposal_store.proposals_path.is_file():
+            try:
+                recover_interrupted(self.proposal_store, self.repo_root, RsiLedger(self.db_path))
+            except PatrolLockError:
+                self._last_error = "其他自我改进任务正在运行"
+            except (OSError, ValueError):
+                self._last_error = "上次提案状态无法读取，请核对本地数据"
 
     def load_settings(self) -> dict[str, Any]:
         return load_rsi_settings_file(self.settings_path)
 
     def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.is_running():
+            raise PatrolLockError("正在执行自我改进任务，请结束后再保存设置")
         if isinstance(payload, dict) and str(payload.get("mode") or "").strip().lower() == "full":
             raise ValueError("「完全递归自我改进」暂未开放，当前仅支持「有限自我改进（每 24 小时一次）」。")
         current = self.load_settings()
         updated = normalize_rsi_settings(payload, current=current)
-        _write_json_atomic(self.settings_path, updated)
+        with PatrolLock(self.out_dir / "patrol.lock"):
+            if updated["enabled"]:
+                self.proposal_store.ensure_schedule(time.time(), reset=not current["enabled"])
+            _write_json_atomic(self.settings_path, updated)
         return updated
 
     def resolve_effective_model(self, explicit: str = "") -> str:
@@ -210,25 +227,67 @@ class RsiWebService:
         return resolve_best_rsi_model(catalog=catalog, repo_root=self.repo_root)
 
     def is_running(self) -> bool:
-        return self._active_task is not None and not self._active_task.done()
+        return (any(task is not None and not task.done() for task in (self._active_task, self._change_task))
+                or self._restart_status().get("state") in {"restarting", "recovering"})
+
+    def _restart_status(self) -> dict[str, Any]:
+        if self.out_dir != self.repo_root / "runtime" / "rsi_lab":
+            return {}
+        return rsi_restart_status(self.repo_root)
+
+    def _reconcile_restart(self) -> dict[str, Any]:
+        status = self._restart_status()
+        operation = status.get("operation")
+        if (not operation or operation == self._restart_checked
+                or status.get("state") not in {"restored", "verified", "recovery_failed"}):
+            return status
+        try:
+            with PatrolLock(self.out_dir / "patrol.lock"):
+                prop = self.proposal_store.get(status["proposal_id"])
+                if prop and prop.updated_at <= status["updated_at"]:
+                    if status["state"] == "restored" and prop.status == "deployed":
+                        ledger = RsiLedger(self.db_path)
+                        op, _ = ledger.begin_rollback(
+                            idempotency_key="watchdog_" + operation, from_ref=prop.proposal_id,
+                            to_ref=prop.backup_rel_dir, reason="新服务未通过重启健康检查",
+                        )
+                        ledger.quarantine_candidate(prop.proposal_id)
+                        ledger.update_rollback_state(op.rollback_id, state="verified", verification_detail=status["message"])
+                        prop.status = "rolled_back"
+                        prop.rolled_back_at = status["updated_at"]
+                    prop.test_summary = status["message"]
+                    prop.updated_at = time.time()
+                    self.proposal_store.upsert(prop)
+                self._restart_checked = operation
+        except PatrolLockError:
+            pass  # 由下次读取或定时检查重试
+        return status
+
+    def _run_due_cycle(self) -> None:
+        settings = self.load_settings()
+        if self._reconcile_restart().get("state") == "recovery_failed":
+            return
+        if not settings["enabled"] or settings["mode"] != "limited" or self.is_running():
+            return
+        now = time.time()
+        self.proposal_store.ensure_schedule(now)
+        due = self.proposal_store.due_at(self.proposal_store.load_cycle_state(), settings["interval_hours"])
+        if due and now >= due:
+            self.start_limited_proposal_cycle(source="daily_24h")
 
     def start_scheduler(self) -> None:
         """启动轻量 24 小时周期调度器（每 15 分钟检查一次是否满 24h，绝不阻塞主对话）。"""
         if self._scheduler_task is not None and not self._scheduler_task.done():
             return
+        if self.load_settings()["enabled"]:
+            self.proposal_store.ensure_schedule(time.time())
 
         async def _loop() -> None:
             # 启动后先等 3 分钟让主服务与模型目录完成预热，再进入周期检查
             await asyncio.sleep(180)
             while True:
                 try:
-                    settings = self.load_settings()
-                    if settings.get("enabled") and settings.get("mode") == "limited" and not self.is_running():
-                        interval_sec = max(24, int(settings.get("interval_hours") or 24)) * 3600.0
-                        cycle = self.proposal_store.load_cycle_state()
-                        last_at = float(cycle.get("last_cycle_at") or 0.0)
-                        if last_at > 0 and (time.time() - last_at) >= interval_sec:
-                            self.start_limited_proposal_cycle(source="daily_24h")
+                    self._run_due_cycle()
                 except asyncio.CancelledError:
                     raise
                 except Exception as err:
@@ -248,6 +307,9 @@ class RsiWebService:
                     await task
                 except (asyncio.CancelledError, Exception):
                     pass
+        if self._change_task is not None:
+            await asyncio.gather(self._change_task, return_exceptions=True)
+        self._change_task = None
         self._scheduler_task = None
         self._active_task = None
 
@@ -323,6 +385,7 @@ class RsiWebService:
             }
 
     def get_status(self) -> dict[str, Any]:
+        health = self._reconcile_restart()
         settings = self.load_settings()
         git_branch, git_head = _git_meta(self.repo_root)
         last_patrol = self._read_json_safe(self.out_dir / "last_patrol.json")
@@ -331,13 +394,11 @@ class RsiWebService:
         candidates = self._list_candidates()
         ledger = self._ledger_summary()
         proposals = [p.to_dict(include_diff=True) for p in self.proposal_store.list_proposals()]
-        feedback_items = [x.to_dict() for x in self.feedback_store.list_items()[:30]]
+        feedback_items = [x.to_dict() for x in self.feedback_store.list_items()]
         cycle = self.proposal_store.load_cycle_state()
-        last_cycle_at = float(cycle.get("last_cycle_at") or 0.0)
-        interval_sec = max(24, int(settings.get("interval_hours") or 24)) * 3600.0
-        next_cycle_at = (last_cycle_at + interval_sec) if last_cycle_at > 0 else 0.0
+        next_cycle_at = self.proposal_store.due_at(cycle, settings["interval_hours"]) if settings["enabled"] else 0.0
 
-        tickets, _overlays = load_available_tickets(self.repo_root, suite="all")
+        tickets, overlays = load_available_tickets(self.repo_root, suite="all")
         ticket_items = [
             {
                 "ticket_id": t.ticket_id,
@@ -346,6 +407,7 @@ class RsiWebService:
                 "target_files": list(t.target_files),
                 "min_speedup_ratio": t.min_speedup_ratio,
                 "has_benchmark": bool(t.benchmark_code.strip()),
+                "simulation": t.ticket_id in overlays,
             }
             for t in tickets
         ]
@@ -367,6 +429,7 @@ class RsiWebService:
             "git_branch": git_branch,
             "git_head": git_head,
             "running": self.is_running(),
+            "restart": health,
             "active_task": dict(self._active_meta) if self.is_running() else None,
             "last_error": self._last_error,
             "settings": settings,
@@ -378,8 +441,8 @@ class RsiWebService:
                     "id": "limited",
                     "name": "有限自我改进",
                     "available": True,
-                    "badge": "当前启用 · 每 24 小时",
-                    "desc": "每 24 小时自动体检并由最强模型提出人话改进方案，需你逐条同意后在隔离沙箱测试并备份上线，随时可回滚。",
+                    "badge": f"每 {settings['interval_hours']} 小时" if settings["enabled"] else "已暂停",
+                    "desc": "定期生成改进方案。逐条同意后先验证回归测试，再备份并应用。回滚前会检查后续改动。",
                 },
                 {
                     "id": "full",
@@ -395,11 +458,11 @@ class RsiWebService:
                 **cycle,
                 "interval_hours": int(settings.get("interval_hours") or 24),
                 "next_cycle_at": next_cycle_at,
-                "pending_count": sum(1 for p in proposals if p["status"] == "pending_review"),
+                "pending_count": sum(1 for p in proposals if p["status"] in APPROVABLE),
                 "deployed_count": sum(1 for p in proposals if p["status"] == "deployed"),
                 "pending_feedback_count": sum(1 for x in feedback_items if x["status"] == "pending"),
             },
-            "feedback": feedback_items,
+            "feedback": feedback_items[:30],
             "proposals": proposals,
             "last_patrol": last_patrol,
             "findings": {
@@ -476,15 +539,18 @@ class RsiWebService:
         async def _worker() -> None:
             llm_fn, temp_provider = self._build_llm_caller(eff_model=eff_model, llm_timeout=llm_timeout)
             try:
-                await generate_limited_proposals(
-                    repo_root=self.repo_root,
-                    store=self.proposal_store,
-                    llm_call=llm_fn,
-                    feedback_store=self.feedback_store,
-                    include_chat=settings["collect_from_chat"],
-                    source=source,
-                    max_proposals=max_proposals,
-                )
+                with PatrolLock(self.out_dir / "patrol.lock"):
+                    await generate_limited_proposals(
+                        repo_root=self.repo_root,
+                        store=self.proposal_store,
+                        llm_call=llm_fn,
+                        feedback_store=self.feedback_store,
+                        include_chat=settings["collect_from_chat"],
+                        source=source,
+                        max_proposals=max_proposals,
+                    )
+            except PatrolLockError as err:
+                self._last_error = str(err)
             except asyncio.CancelledError:
                 self._last_error = "本轮有限自我改进分析已取消"
                 raise
@@ -525,62 +591,70 @@ class RsiWebService:
             raise FileNotFoundError("建议不存在")
         return {"ok": True, "item": item.to_dict(), "status": self.get_status()}
 
-    async def approve_and_deploy_proposal(self, proposal_id: str, *, allow_restart: bool = True) -> dict[str, Any]:
-        """用户同意某一条人话提案后，立即在隔离沙箱测试并在全绿后备份安全上线。"""
+    async def _change(self, pid: str, *, rollback: bool, allow_restart: bool) -> dict[str, Any]:
+        health = self._reconcile_restart()
         if self.is_running():
-            raise PatrolLockError("当前已有其他自我改进任务运行中，请稍候再点同意。")
-        pid = str(proposal_id or "").strip()
-        if not _SAFE_CANDIDATE_ID_RE.fullmatch(pid):
-            raise ValueError("非法提案 ID")
+            raise PatrolLockError("当前正在处理其他任务，请稍后重试")
+        if not rollback and health.get("state") == "recovery_failed":
+            raise ValueError("上次重启健康检查未通过，请先确认服务已恢复")
         settings = self.load_settings()
-        ledger = RsiLedger(self.db_path)
-        prop, restarting = await asyncio.to_thread(
-            test_and_deploy_proposal,
-            repo_root=self.repo_root,
-            store=self.proposal_store,
-            ledger=ledger,
-            proposal_id=pid,
-            test_timeout_sec=float(settings.get("test_timeout_sec") or 90),
-            allow_restart=allow_restart,
-        )
+        if not rollback and not settings["enabled"]:
+            raise ValueError("有限自我改进已暂停，不能批准上线")
+        self._active_meta = {
+            "mode": "rollback" if rollback else "approve", "proposal_id": pid, "started_at": time.time(),
+            "label": "正在校验备份并安全撤回…" if rollback else "正在验证并应用已确认的提案…",
+        }
+        self._last_error = ""
+
+        async def worker():
+            updater = getattr(self.hub, "self_updater", None)
+            guard = updater.exclusive_code_change() if updater is not None else nullcontext()
+            async with guard:
+                operation = rollback_proposal if rollback else test_and_deploy_proposal
+                options = {} if rollback else {"test_timeout_sec": settings["test_timeout_sec"]}
+                prop, _ = await asyncio.to_thread(
+                    operation, repo_root=self.repo_root, store=self.proposal_store,
+                    ledger=RsiLedger(self.db_path), proposal_id=pid, allow_restart=False, **options,
+                )
+                restarting = False
+                if (allow_restart and updater is not None and updater.app_root == self.repo_root
+                        and prop.status in {"deployed", "rolled_back"}):
+                    try:
+                        restarting = await updater.request_rsi_restart(
+                            proposal_id=pid, backup_dir=self.out_dir / prop.backup_rel_dir, rollback=rollback,
+                        )
+                    except (OSError, ValueError, RuntimeError, KeyError):
+                        self._last_error = "自动重启未就绪，请手动确认服务状态"
+                return prop, restarting
+
+        # 浏览器取消请求时后台线程仍可能写入，必须持锁直到真正完成。
+        self._change_task = asyncio.create_task(worker(), name="rsi_code_change")
+        prop, restarting = await asyncio.shield(self._change_task)
+        ok = prop.status == ("rolled_back" if rollback else "deployed")
         return {
-            "ok": prop.status == "deployed",
-            "restarting": restarting,
-            "proposal": prop.to_dict(include_diff=True),
-            "status": self.get_status(),
+            "ok": ok, "error": "" if ok else prop.test_summary, "restarting": restarting,
+            "proposal": prop.to_dict(include_diff=True), "status": self.get_status(),
         }
 
+    async def approve_and_deploy_proposal(self, proposal_id: str, *, allow_restart: bool = True) -> dict[str, Any]:
+        return await self._change(proposal_id, rollback=False, allow_restart=allow_restart)
+
     def dismiss_proposal(self, proposal_id: str) -> dict[str, Any]:
-        pid = str(proposal_id or "").strip()
-        if not _SAFE_CANDIDATE_ID_RE.fullmatch(pid):
-            raise ValueError("非法提案 ID")
-        prop = self.proposal_store.get(pid)
-        if prop is None:
-            raise FileNotFoundError("提案不存在")
-        prop.status = "dismissed"
-        prop.updated_at = time.time()
-        self.proposal_store.upsert(prop)
+        if self.is_running():
+            raise PatrolLockError("当前正在处理其他任务，请稍后重试")
+        with PatrolLock(self.out_dir / "patrol.lock"):
+            prop = self.proposal_store.get(proposal_id)
+            if prop is None:
+                raise FileNotFoundError("提案不存在")
+            if prop.status not in APPROVABLE:
+                raise ValueError("只能忽略待确认或测试失败的提案")
+            prop.status = "dismissed"
+            prop.updated_at = time.time()
+            self.proposal_store.upsert(prop)
         return {"ok": True, "proposal": prop.to_dict(), "status": self.get_status()}
 
     async def rollback_deployed_proposal(self, proposal_id: str, *, allow_restart: bool = True) -> dict[str, Any]:
-        if self.is_running():
-            raise PatrolLockError("当前有任务运行中，请稍候再执行回滚。")
-        pid = str(proposal_id or "").strip()
-        if not _SAFE_CANDIDATE_ID_RE.fullmatch(pid):
-            raise ValueError("非法提案 ID")
-        prop, restarting = await asyncio.to_thread(
-            rollback_proposal,
-            repo_root=self.repo_root,
-            store=self.proposal_store,
-            proposal_id=pid,
-            allow_restart=allow_restart,
-        )
-        return {
-            "ok": True,
-            "restarting": restarting,
-            "proposal": prop.to_dict(include_diff=True),
-            "status": self.get_status(),
-        }
+        return await self._change(proposal_id, rollback=True, allow_restart=allow_restart)
 
     def start_live_run(
         self,

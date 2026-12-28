@@ -24,6 +24,7 @@ import stat
 import sys
 import tarfile
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -651,8 +652,20 @@ class SelfUpdater:
         return ""
 
     def _busy(self) -> bool:
-        return self._lock.locked() or (self._bg_task is not None and not self._bg_task.done()
+        return self._lock.locked() or self._rsi_restarting() or (self._bg_task is not None and not self._bg_task.done()
                                       and self._bg_task != asyncio.current_task())
+
+    def _rsi_restarting(self) -> bool:
+        return (self.updater_dir == self.app_root / "runtime" / "updater"
+                and update_recovery.rsi_restart_status(self.app_root).get("state") in {"restarting", "recovering"})
+
+    @asynccontextmanager
+    async def exclusive_code_change(self):
+        """与单条 RSI 审批共用部署锁，避免同步、回滚同时改写运行目录。"""
+        if self._busy() or self.get_snapshot().get("restart_pending"):
+            raise ValueError("GitHub 同步任务正在运行，请稍后再操作")
+        async with self._lock:
+            yield
 
     def get_snapshot(self, settings: UpdateSettings | None = None) -> dict[str, Any]:
         # 重新读取一次磁盘状态以捕获看门狗异步写入的重启/回滚结果
@@ -664,7 +677,8 @@ class SelfUpdater:
             except (OSError, json.JSONDecodeError):
                 pass
         snap = dict(self._state)
-        snap["running"] = bool(self._lock.locked() or (self._bg_task is not None and not self._bg_task.done()))
+        snap["running"] = bool(self._lock.locked() or self._rsi_restarting()
+                               or (self._bg_task is not None and not self._bg_task.done()))
         if snap["status"] == "restarting" and not snap["running"]:
             if time.time() - snap["updated_at"] < 280:
                 snap["running"] = True
@@ -1574,6 +1588,36 @@ class SelfUpdater:
                                        timeout_sec=8)
         return rc == 0
 
+    async def request_rsi_restart(self, *, proposal_id: str, backup_dir: Path, rollback: bool) -> bool:
+        """复用受管路径单元。未配置、正在对话或已有重启请求时只保存文件。"""
+        lab = self.app_root / "runtime" / "rsi_lab"
+        request_path = self.updater_dir / "restart.request"
+        if (backup_dir.parent != lab / "deploy_backups" or request_path.exists()
+                or self.chat_busy() or not await self._restart_ready(UpdateSettings())):
+            return False
+        request = {
+            "kind": "rsi", "operation": secrets.token_hex(12), "proposal_id": proposal_id,
+            "action": "rollback" if rollback else "deploy", "backup": backup_dir.name,
+            "manifest_hash": file_hash(backup_dir / "manifest.json"), "expected": _read_version_file(self.app_root),
+            "port": self.webui_port, "boot": self.boot_id,
+        }
+        files = update_recovery._rsi_files(self.app_root, request)
+        if (self.chat_busy() or request_path.exists()
+                or any(file_hash(dst) != (old if rollback else new) for _, dst, old, new in files)):
+            return False
+        self.updater_dir.mkdir(parents=True, exist_ok=True)
+        _sync_file_atomic(Path(update_recovery.__file__), self.watchdog_path)
+        state = {key: request[key] for key in ("operation", "proposal_id", "action")}
+        write_json(lab / "restart.json", dict(state, state="restarting", updated_at=time.time(),
+                                              message="正在等待服务重启与健康检查"))
+        try:
+            write_json(request_path, request)
+        except OSError:
+            write_json(lab / "restart.json", dict(state, state="manual", updated_at=time.time(),
+                                                  message="未能发起自动重启，请手动确认服务状态"))
+            return False
+        return True
+
     def _spawn_restart_watchdog(self, *, backup_path: Path, restart_command: str,
                                 recovering: bool = False) -> tuple[bool, str]:
         if not self._restart_supported(restart_command):
@@ -1626,7 +1670,7 @@ class SelfUpdater:
         push_to_github: bool = False,
     ) -> dict[str, Any]:
         """执行完整更新流水线：检查 -> 三路合并 -> 模型解冲突/对齐 -> 门禁校验与自修 -> 备份部署 -> 可选推送回 GitHub -> 看门狗重启。"""
-        if self._lock.locked():
+        if self._lock.locked() or self._rsi_restarting():
             return {"ok": False, "error": "已有更新任务正在执行，请稍候查看进度"}
 
         strategy = str(conflict_strategy or "abort").strip().lower()

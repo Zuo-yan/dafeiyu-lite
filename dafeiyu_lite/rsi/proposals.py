@@ -9,27 +9,28 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import os
 import re
 import secrets
-import shutil
-import subprocess
-import sys
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
+from zoneinfo import ZoneInfo
 
+from ..update_recovery import write_json
+from .deployment import (
+    MAX_LIMITED_CHANGED_FILES, MAX_LIMITED_DIFF_LINES,
+    infer_regression_tests as infer_regression_tests, rollback_proposal as rollback_proposal,
+    test_and_deploy_proposal as test_and_deploy_proposal,
+)
 from .diagnostics import DiagnosticFinding, scan_codebase_diagnostics
-from .evaluator import CodeEvaluator
 from .feedback import ChatFeedbackItem, RsiFeedbackStore, feedback_batch, safe_feedback_text
 from .guardrails import evaluate_guardrails, is_rsi_protected_path, normalize_rel_path
-from .ledger import RsiLedger
 from .models import PatchEdit
-from .patcher import PatchApplicationError, apply_edits_in_memory, apply_edits_to_tree, compute_patch_sha256, render_unified_diff
-from .sandbox import SandboxWorkspace, read_files_snapshot
+from .patcher import PatchApplicationError, apply_edits_in_memory, compute_patch_sha256, render_unified_diff
+from .revisions import fingerprints, read_sources
 
 CHANGE_TYPE_LABELS: dict[str, str] = {
     "bugfix": "修复 Bug",
@@ -42,35 +43,8 @@ RISK_LABELS: dict[str, str] = {
     "medium": "中风险",
 }
 
-MAX_LIMITED_CHANGED_FILES = 2
-MAX_LIMITED_DIFF_LINES = 120
 MAX_FILE_PROMPT_CHARS = 18_000
 MAX_STORED_PROPOSALS = 60
-
-# 按被改源码路径自动映射最相关的回归单测模块，确保沙箱测试又快又准
-_FILE_REGRESSION_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("api_resilience.py", ("tests.test_model_pipeline", "tests.test_rsi_promoted_fixes")),
-    ("dynamic_router.py", ("tests.test_dynamic_router",)),
-    ("reminder", ("tests.test_reminders", "tests.test_rsi_promoted_fixes")),
-    ("context_budget.py", ("tests.test_context_budget", "tests.test_rsi_promoted_fixes")),
-    ("context_policy.py", ("tests.test_context_policy",)),
-    ("memory_graph.py", ("tests.test_memory_phase1", "tests.test_rsi_promoted_fixes")),
-    ("memory_cues.py", ("tests.test_memory_phase1", "tests.test_rsi_promoted_fixes")),
-    ("memory_backup.py", ("tests.test_memory_backup", "tests.test_backup_safety")),
-    ("memory_", ("tests.test_memory_phase1", "tests.test_memory_phase2")),
-    ("private_notebook.py", ("tests.test_private_notebook",)),
-    ("notebook_learner.py", ("tests.test_private_notebook",)),
-    ("life_engine.py", ("tests.test_life_engine",)),
-    ("cognition.py", ("tests.test_cognition",)),
-    ("companionship.py", ("tests.test_companionship",)),
-    ("watch_tasks.py", ("tests.test_watch_storage",)),
-    ("sticker", ("tests.test_sticker_catalog",)),
-    ("self_updater.py", ("tests.test_self_updater",)),
-    ("webui.py", ("tests.test_web_auth", "tests.test_rsi_promoted_fixes")),
-    ("web_assets/", ("tests.test_web_auth",)),
-    ("storage.py", ("tests.test_memory_phase1", "tests.test_rsi_promoted_fixes")),
-    ("guardrails.py", ("tests.test_core",)),
-)
 
 
 @dataclass(slots=True)
@@ -91,6 +65,7 @@ class LimitedProposal:
     patch_sha256: str
     model_id: str
     source: str = "daily_24h"  # "daily_24h" | "manual"
+    base_hashes: dict[str, str] = field(default_factory=dict)
     status: str = "pending_review"  # pending_review | testing | test_failed | deployed | dismissed | rolled_back
     test_summary: str = ""
     test_checks: list[dict[str, Any]] = field(default_factory=list)
@@ -159,6 +134,7 @@ class LimitedProposal:
             patch_sha256=str(raw.get("patch_sha256") or ""),
             model_id=str(raw.get("model_id") or ""),
             source=str(raw.get("source") or "daily_24h"),
+            base_hashes=dict(raw.get("base_hashes") or {}),
             status=str(raw.get("status") or "pending_review"),
             test_summary=str(raw.get("test_summary") or ""),
             test_checks=[dict(c) for c in (raw.get("test_checks") or []) if isinstance(c, dict)],
@@ -174,9 +150,7 @@ class LimitedProposal:
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    write_json(path, payload)
 
 
 class RsiProposalStore:
@@ -190,19 +164,19 @@ class RsiProposalStore:
     def _load_raw(self) -> list[LimitedProposal]:
         if not self.proposals_path.is_file():
             return []
-        try:
-            data = json.loads(self.proposals_path.read_text(encoding="utf-8"))
-            items = data.get("proposals") if isinstance(data, dict) else []
-            if not isinstance(items, list):
-                return []
-            out = [LimitedProposal.from_storage_dict(x) for x in items if isinstance(x, dict) and x.get("proposal_id")]
-            out.sort(key=lambda p: p.created_at, reverse=True)
-            return out
-        except Exception:
-            return []
+        data = json.loads(self.proposals_path.read_text(encoding="utf-8"))
+        items = data.get("proposals") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not all(isinstance(x, dict) and x.get("proposal_id") for x in items):
+            raise ValueError("提案文件损坏，请先恢复备份")
+        out = [LimitedProposal.from_storage_dict(x) for x in items]
+        out.sort(key=lambda p: p.created_at, reverse=True)
+        return out
 
     def _save_raw(self, items: Sequence[LimitedProposal]) -> None:
-        trimmed = sorted(items, key=lambda p: p.created_at, reverse=True)[:MAX_STORED_PROPOSALS]
+        # 管理操作不能淘汰仍可撤回的备份索引或正在写入的提案。
+        ordered = sorted(items, key=lambda p: p.created_at, reverse=True)
+        trimmed = [p for i, p in enumerate(ordered)
+                   if i < MAX_STORED_PROPOSALS or p.status in ("deployed", "testing", "recovery_failed")]
         _write_json_atomic(
             self.proposals_path,
             {"updated_at": time.time(), "proposals": [p.to_storage_dict() for p in trimmed]},
@@ -234,6 +208,18 @@ class RsiProposalStore:
             return raw if isinstance(raw, dict) else {}
         except Exception:
             return {"last_cycle_at": 0.0, "last_cycle_source": "", "last_cycle_generated": 0, "last_cycle_error": ""}
+
+    def ensure_schedule(self, now: float, *, reset: bool = False) -> None:
+        """首次启用从启用时间计时。服务重启不推迟已经安排的首轮。"""
+        state = self.load_cycle_state()
+        if reset or not (state.get("first_enabled_at") or state.get("last_cycle_at")):
+            state["first_enabled_at"] = now
+            _write_json_atomic(self.cycle_state_path, state)
+
+    @staticmethod
+    def due_at(state: dict[str, Any], hours: int) -> float:
+        anchor = max(float(state.get(key) or 0) for key in ("first_enabled_at", "last_cycle_at"))
+        return anchor + max(24, hours) * 3600 if anchor > 0 else 0.0
 
     def save_cycle_state(self, *, source: str, generated: int, error: str = "") -> dict[str, Any]:
         state = {
@@ -470,6 +456,7 @@ async def generate_limited_proposals(
         pending_feedback=pending_fb,
         max_proposals=max_proposals,
     )
+    reviewed_sources = fingerprints(read_sources(repo_root, target_files))
     raw_text, used_model = await llm_call(prompt, f"limited_rsi:{source}")
     payload = _extract_json_payload(raw_text)
     if not payload or not isinstance(payload.get("proposals"), list):
@@ -503,9 +490,16 @@ async def generate_limited_proposals(
 
         # 预校验：必须能对当前基线源码精确应用，且 100% 通过静态安全与防作弊护栏
         try:
-            before_map = read_files_snapshot(repo_root, [e.rel_path for e in edits])
+            names = sorted({e.rel_path for e in edits})
+            if not set(names).issubset(allowed_set):
+                continue
+            originals = read_sources(repo_root, names)
+            hashes = fingerprints(originals)
+            if any(hashes[name] != reviewed_sources[name] for name in names):
+                continue
+            before_map = {name: data.decode("utf-8").replace("\r\n", "\n") for name, data in originals.items()}
             after_map = apply_edits_in_memory(before_map, edits)
-        except PatchApplicationError:
+        except (OSError, ValueError, PatchApplicationError):
             continue
 
         guard = evaluate_guardrails(
@@ -544,7 +538,7 @@ async def generate_limited_proposals(
         linked_quotes = [fb_by_id[fid].user_text[:120] for fid in linked_ids]
 
         prop = LimitedProposal(
-            proposal_id=f"prop_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}",
+            proposal_id=f"prop_{datetime.fromtimestamp(now, ZoneInfo('UTC')):%Y%m%d_%H%M%S}_{secrets.token_hex(3)}",
             change_type=ctype,
             plain_title=plain_title,
             plain_what=plain_what,
@@ -558,6 +552,7 @@ async def generate_limited_proposals(
             patch_sha256=patch_sha,
             model_id=str(used_model or "gemini-4-neon-high"),
             source=source,
+            base_hashes=hashes,
             status="pending_review",
             feedback_ids=linked_ids,
             feedback_quotes=linked_quotes,
@@ -571,233 +566,3 @@ async def generate_limited_proposals(
 
     store.save_cycle_state(source=source, generated=len(created), error="" if created else "本轮未筛出通过安全护栏的新增提案")
     return created
-
-
-def infer_regression_tests(changed_files: Sequence[str], repo_root: Path) -> list[str]:
-    """根据修改文件自动推导需要执行的回归单测模块列表。"""
-    selected: list[str] = []
-    for rel in changed_files:
-        norm = normalize_rel_path(rel)
-        for pattern, modules in _FILE_REGRESSION_MAP:
-            if pattern in norm:
-                for m in modules:
-                    if m not in selected:
-                        selected.append(m)
-    if not selected:
-        selected.append("tests.test_rsi_promoted_fixes")
-    # 过滤掉仓库中不存在的测试模块
-    valid: list[str] = []
-    for mod in selected:
-        rel_test = mod.replace(".", "/") + ".py"
-        if (repo_root / rel_test).is_file():
-            valid.append(mod)
-    return valid
-
-
-def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _schedule_managed_restart() -> bool:
-    """在托管 systemd 环境下延迟 1.5s 重启服务（先让当前 HTTP 响应完整返回浏览器）。"""
-    if os.environ.get("DAFEIYU_MANAGED_UPDATES") != "1" or os.name == "nt":
-        return False
-    try:
-        subprocess.Popen(
-            ["bash", "-c", "sleep 1.5 && sudo -n systemctl restart dafeiyu-lite.service"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return True
-    except Exception:
-        return False
-
-
-def test_and_deploy_proposal(
-    *,
-    repo_root: Path,
-    store: RsiProposalStore,
-    ledger: RsiLedger,
-    proposal_id: str,
-    python_executable: str | None = None,
-    test_timeout_sec: float = 90.0,
-    allow_restart: bool = True,
-) -> tuple[LimitedProposal, bool]:
-    """用户同意某一条提案后：隔离沙箱全门禁测试 -> 自动备份 -> 原子上线（失败绝不改运行代码）。"""
-    repo_root = Path(repo_root).resolve()
-    py_exe = python_executable or sys.executable
-    prop = store.get(proposal_id)
-    if prop is None:
-        raise FileNotFoundError(f"提案不存在: {proposal_id}")
-    if prop.status == "deployed":
-        return prop, False
-
-    prop.status = "testing"
-    prop.updated_at = time.time()
-    store.upsert(prop)
-
-    edits = [PatchEdit(rel_path=e["path"], search=e["search"], replace=e["replace"]) for e in prop.edits]
-    checks: list[dict[str, Any]] = []
-
-    def _fail(reason: str) -> tuple[LimitedProposal, bool]:
-        prop.status = "test_failed"
-        prop.test_summary = reason
-        prop.test_checks = checks
-        prop.updated_at = time.time()
-        store.upsert(prop)
-        return prop, False
-
-    # 1. 基线匹配 + 静态护栏复核
-    try:
-        before_map = read_files_snapshot(repo_root, [e.rel_path for e in edits])
-        after_map = apply_edits_in_memory(before_map, edits)
-    except PatchApplicationError as err:
-        checks.append({"name": "补丁匹配", "ok": False, "detail": str(err)[:220]})
-        return _fail(f"补丁无法匹配当前代码（可能代码已更新）：{err}")
-
-    guard = evaluate_guardrails(
-        before_files=before_map,
-        after_files=after_map,
-        allowed_files=tuple(prop.target_files),
-        max_changed_files=MAX_LIMITED_CHANGED_FILES,
-        max_diff_lines=MAX_LIMITED_DIFF_LINES,
-        allow_test_edits=False,
-    )
-    checks.append({"name": "安全与防作弊护栏", "ok": guard.passed, "detail": "通过" if guard.passed else guard.blocking_summary()})
-    if not guard.passed:
-        return _fail(f"未通过安全护栏：{guard.blocking_summary()}")
-
-    # 2. 隔离沙箱编译 + 回归单测
-    evaluator = CodeEvaluator(python_executable=py_exe, test_timeout_sec=test_timeout_sec)
-    regression_mods = infer_regression_tests(list(after_map.keys()), repo_root)
-
-    with SandboxWorkspace(repo_root, prefer_git_worktree=False) as sb_root:
-        apply_edits_to_tree(sb_root, edits)
-
-        py_files = [rel for rel in after_map if rel.endswith(".py")]
-        if py_files:
-            proc_comp = subprocess.run(
-                [py_exe, "-m", "py_compile", *[str(sb_root / f) for f in py_files]],
-                cwd=str(sb_root),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            ok_comp = proc_comp.returncode == 0
-            checks.append({"name": "Python 语法编译", "ok": ok_comp, "detail": "通过" if ok_comp else (proc_comp.stderr or proc_comp.stdout)[:240]})
-            if not ok_comp:
-                return _fail("沙箱语法编译失败，已取消上线。")
-
-        if regression_mods:
-            ok_reg, reg_out, reg_ms = evaluator.run_regression_suite(
-                sb_root,
-                regression_tests=regression_mods,
-                timeout_sec=test_timeout_sec,
-            )
-            checks.append({
-                "name": f"回归单测 ({', '.join(regression_mods)})",
-                "ok": ok_reg,
-                "detail": f"通过（{reg_ms / 1000.0:.1f}s）" if ok_reg else reg_out[:260],
-            })
-            if not ok_reg:
-                return _fail(f"沙箱回归测试未通过，未触碰线上代码：{reg_out[:180]}")
-
-    # 3. 备份原始文件并原子上线到当前测试分支目录
-    backup_rel = f"deploy_backups/{prop.proposal_id}"
-    backup_dir = store.out_dir / backup_rel
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    manifest: list[dict[str, str]] = []
-    for rel in sorted(after_map.keys()):
-        src_path = (repo_root / rel).resolve()
-        src_path.relative_to(repo_root)
-        b_dst = backup_dir / rel
-        b_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_path, b_dst)
-        manifest.append({"rel_path": rel, "sha256": _file_sha256(src_path)})
-    _write_json_atomic(backup_dir / "manifest.json", {"proposal_id": prop.proposal_id, "created_at": time.time(), "files": manifest})
-
-    try:
-        for rel, new_text in after_map.items():
-            dst = (repo_root / rel).resolve()
-            dst.relative_to(repo_root)
-            tmp = dst.with_suffix(dst.suffix + ".rsi.tmp")
-            tmp.write_text(new_text, encoding="utf-8", newline="\n")
-            tmp.replace(dst)
-        # 上线后复验语法
-        py_live = [str(repo_root / rel) for rel in after_map if rel.endswith(".py")]
-        if py_live:
-            chk = subprocess.run([py_exe, "-m", "py_compile", *py_live], capture_output=True, text=True, timeout=30, check=False)
-            if chk.returncode != 0:
-                raise RuntimeError(chk.stderr or chk.stdout or "live py_compile failed")
-    except Exception as err:
-        # 任何写入异常立即还原备份
-        for item in manifest:
-            shutil.copy2(backup_dir / item["rel_path"], repo_root / item["rel_path"])
-        return _fail(f"上线写入校验异常，已自动还原原文件：{err}")
-
-    # 记录账本激活
-    try:
-        ledger.record_activation(
-            candidate_id=prop.proposal_id,
-            ticket_id=f"limited:{prop.change_type}",
-            patch_sha256=prop.patch_sha256,
-            applied_ref="test/rsi-code-lab",
-            note=prop.plain_title,
-        )
-    except Exception:
-        pass
-
-    restarting = _schedule_managed_restart() if allow_restart else False
-    checks.append({"name": "备份与安全上线", "ok": True, "detail": "已备份并应用" + ("，服务即将平滑重启生效" if restarting else "")})
-    now = time.time()
-    prop.status = "deployed"
-    prop.backup_rel_dir = backup_rel
-    prop.test_checks = checks
-    prop.test_summary = "全部沙箱测试通过并已安全上线" + ("（服务将在 1~2 秒后自动平滑重启加载新代码，随时可一键回滚）" if restarting else "（已保存回滚备份）")
-    prop.deployed_at = now
-    prop.updated_at = now
-    store.upsert(prop)
-    return prop, restarting
-
-
-def rollback_proposal(
-    *,
-    repo_root: Path,
-    store: RsiProposalStore,
-    proposal_id: str,
-    allow_restart: bool = True,
-) -> tuple[LimitedProposal, bool]:
-    """一键撤回某条已上线的有限自我改进改动并还原上线前快照。"""
-    repo_root = Path(repo_root).resolve()
-    prop = store.get(proposal_id)
-    if prop is None:
-        raise FileNotFoundError(f"提案不存在: {proposal_id}")
-    if not prop.backup_rel_dir:
-        raise ValueError("该提案没有可用的回滚备份")
-
-    backup_dir = (store.out_dir / prop.backup_rel_dir).resolve()
-    manifest_path = backup_dir / "manifest.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError("回滚备份清单不存在")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    files = manifest.get("files") or []
-    for item in files:
-        rel = normalize_rel_path(str(item.get("rel_path") or ""))
-        if not rel or is_rsi_protected_path(rel):
-            continue
-        src_bak = (backup_dir / rel).resolve()
-        dst_live = (repo_root / rel).resolve()
-        dst_live.relative_to(repo_root)
-        if src_bak.is_file():
-            shutil.copy2(src_bak, dst_live)
-
-    restarting = _schedule_managed_restart() if allow_restart else False
-    now = time.time()
-    prop.status = "rolled_back"
-    prop.rolled_back_at = now
-    prop.updated_at = now
-    prop.test_summary = "已撤回此条改动并还原上线前备份" + ("（服务即将平滑重启生效）" if restarting else "")
-    store.upsert(prop)
-    return prop, restarting
