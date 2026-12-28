@@ -6891,7 +6891,10 @@ async function installCatalogPlugin(pluginId) {
     const res = await api('/api/integrations/plugins/install', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ plugin_id: pluginId }),
+      body: JSON.stringify({
+        plugin_id: pluginId,
+        expected_version: state.intCatalog?.plugins?.find(p => p.plugin_id === pluginId)?.version,
+      }),
     });
     if (res.summary) renderIntegrations(res.summary);
     if (res.catalog) {
@@ -6901,7 +6904,7 @@ async function installCatalogPlugin(pluginId) {
     if (state.activeTab === 'integrations' && !state.activeIntDrawerId && res.item?.auth_mode === 'oauth2') {
       openIntegrationDrawer(pluginId, 'guide');
     }
-    showToast(`已安装并启用「${res.item?.display_name || pluginId}」v${res.item?.plugin_version || ''}`, 'ok');
+    showToast(`${res.item?.enabled ? '已安装并启用' : '已更新，保持停用'}「${res.item?.display_name || pluginId}」v${res.item?.plugin_version || ''}`, 'ok');
   } catch (e) {
     showToast(`安装插件失败：${e.message}`, 'err');
   }

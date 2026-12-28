@@ -12,13 +12,14 @@ import logging
 import re
 import secrets
 import shutil
+import socket
 import sys
 import tempfile
 import time
 import zipfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
@@ -88,6 +89,20 @@ def is_newer_version(latest: str, current: str) -> bool:
     return a_pad > b_pad
 
 
+def _public_address(host: str) -> None:
+    ip = ipaddress.ip_address(host)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if not ip.is_global or ip.is_multicast or ip.is_unspecified or ip.is_loopback:
+        raise PluginError("仅允许从公网地址下载插件")
+
+
+def _public_socket(addr_info):
+    # 在真正连接时检查解析结果，不依赖两次 DNS 查询返回相同的地址。
+    family, kind, proto, _, addr = addr_info
+    _public_address(addr[0])
+    return socket.socket(family, kind, proto)
+
+
 def validate_remote_plugin_url(url: str, *, allow_local: bool = False) -> str:
     """校验远程插件/目录 URL，默认严格拦截 HTTP 明文与内网/回环地址（防 SSRF）。"""
     clean = str(url or "").strip()
@@ -95,9 +110,9 @@ def validate_remote_plugin_url(url: str, *, allow_local: bool = False) -> str:
         raise PluginError("远程插件 URL 不能为空")
     parsed = urlparse(clean)
     scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise PluginError(f"无效的插件 URL：{clean}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or parsed.username is not None or parsed.password is not None or "\\" in clean:
+        raise PluginError("插件 URL 无效或包含账号凭据")
     if scheme == "https":
         pass
     elif scheme == "http" and allow_local:
@@ -109,11 +124,11 @@ def validate_remote_plugin_url(url: str, *, allow_local: bool = False) -> str:
         if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
             raise PluginError("出于安全限制，禁止从本地或内网地址下载插件")
         try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                raise PluginError("出于安全限制，禁止从内网/回环 IP 下载插件")
+            ipaddress.ip_address(host)
         except ValueError:
-            pass
+            pass  # 域名稍后在 socket_factory 校验实际 IP
+        else:
+            _public_address(host)
     return clean
 
 
@@ -160,9 +175,9 @@ def _write_installed_meta(plugin_dir: Path, meta: dict[str, Any]) -> None:
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _cleanup_plugin_modules(plugin_id: str) -> None:
-    prefix = f"dafeiyu_ext_{plugin_id}_"
-    for mod_name in [k for k in sys.modules if k.startswith(prefix)]:
+def _cleanup_plugin_modules(plugin_id: str, *, keep: str = "") -> None:
+    pattern = re.compile(rf"dafeiyu_ext_{re.escape(plugin_id)}_[0-9a-f]{{8}}")
+    for mod_name in [k for k in sys.modules if k != keep and pattern.fullmatch(k)]:
         sys.modules.pop(mod_name, None)
 
 
@@ -193,38 +208,28 @@ def _instantiate_from_module(mod: Any, manifest: dict[str, Any]) -> BaseIntegrat
     return candidates[0]()
 
 
-def _replace_directory_atomic(staging_dir: Path, target_dir: Path) -> None:
-    target_dir.parent.mkdir(parents=True, exist_ok=True)
-    backup_dir: Path | None = None
-    if target_dir.exists():
-        backup_dir = target_dir.parent / f".{target_dir.name}.bak-{secrets.token_hex(4)}"
-        shutil.move(str(target_dir), str(backup_dir))
-    try:
-        shutil.move(str(staging_dir), str(target_dir))
-    except Exception:
-        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-            shutil.move(str(backup_dir), str(target_dir))
-        raise
-    else:
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-
-
 async def _download_bytes_limited(
     session: aiohttp.ClientSession,
     url: str,
     *,
     max_bytes: int = MAX_PLUGIN_BYTES,
+    allow_local: bool = False,
 ) -> bytes:
-    async with session.get(url) as resp:
-        if resp.status != 200:
-            raise PluginError(f"下载失败（HTTP {resp.status}）：{url}")
-        buf = bytearray()
-        async for chunk in resp.content.iter_chunked(65536):
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                raise PluginError(f"下载文件超过大小上限（{max_bytes // 1024} KiB）")
-        return bytes(buf)
+    for _ in range(6):
+        safe = validate_remote_plugin_url(url, allow_local=allow_local)
+        async with session.get(safe, allow_redirects=False) as resp:
+            if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                url = urljoin(safe, resp.headers["Location"])
+                continue
+            if resp.status != 200:
+                raise PluginError(f"下载失败（HTTP {resp.status}）")
+            buf = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise PluginError(f"下载文件超过大小上限（{max_bytes // 1024} KiB）")
+            return bytes(buf)
+    raise PluginError("下载插件时重定向过多")
 
 
 def _normalize_zip_entries(zf: zipfile.ZipFile) -> list[tuple[str, zipfile.ZipInfo]]:
@@ -264,7 +269,10 @@ def _normalize_zip_entries(zf: zipfile.ZipFile) -> list[tuple[str, zipfile.ZipIn
             raise PluginError(f"压缩包内未找到 {MANIFEST_NAME}")
 
     out: list[tuple[str, zipfile.ZipInfo]] = []
+    seen = set()
     for norm, zi in raw_paths:
+        if prefix and not norm.startswith(prefix):
+            raise PluginError("压缩包有插件目录以外的文件")
         rel = norm[len(prefix) :] if prefix else norm
         if not rel or rel.endswith("/"):
             continue
@@ -274,6 +282,9 @@ def _normalize_zip_entries(zf: zipfile.ZipFile) -> list[tuple[str, zipfile.ZipIn
         if Path(rel).name == INSTALLED_META_NAME:
             continue
         clean_rel = _validate_rel_path(rel)
+        if clean_rel.casefold() in seen:
+            raise PluginError(f"压缩包文件重名：{clean_rel}")
+        seen.add(clean_rel.casefold())
         out.append((clean_rel, zi))
     return out
 
@@ -297,17 +308,50 @@ class PluginStore:
         self.allow_local_urls = bool(allow_local_urls)
         self._catalog_cache: tuple[float, dict[str, Any]] | None = None
 
+    def _download_session(self, timeout: aiohttp.ClientTimeout) -> aiohttp.ClientSession:
+        connector = aiohttp.TCPConnector(socket_factory=None if self.allow_local_urls else _public_socket)
+        return aiohttp.ClientSession(timeout=timeout, connector=connector)
+
+    def _install_verified(self, staging: Path, pid: str) -> tuple[BaseIntegration, dict[str, Any]]:
+        """只从最终位置执行一次入口。新模块加载失败时保留原模块并恢复旧目录。"""
+        dest = self.plugins_dir / pid
+        if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+            raise PluginError("插件目标目录异常")
+        backup = self.plugins_dir / f".{pid}.bak-{secrets.token_hex(6)}"
+        info = None
+        if dest.exists():
+            dest.rename(backup)
+        try:
+            staging.rename(dest)
+            svc, info = self.load_plugin(dest)
+            if not isinstance(svc.default_config(), dict):
+                raise PluginError("插件默认配置必须为字典")
+        except Exception:
+            if info is not None:
+                sys.modules.pop(info["module_name"], None)
+            if dest.exists() and not staging.exists():
+                dest.rename(staging)
+            if backup.exists():
+                backup.rename(dest)
+            raise
+        _cleanup_plugin_modules(pid, keep=info["module_name"])
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        return svc, info
+
     def discover_installed(self) -> list[dict[str, Any]]:
         if not self.plugins_dir.is_dir():
             return []
         found: list[dict[str, Any]] = []
         for entry in sorted(self.plugins_dir.iterdir()):
-            if entry.name == BUILTIN_UPDATER_ID or not entry.is_dir() or entry.name.startswith("."):
+            if entry.name == BUILTIN_UPDATER_ID or entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
                 continue
             if not (entry / MANIFEST_NAME).is_file():
                 continue
             try:
                 manifest = _read_manifest(entry)
+                if entry.name != manifest["plugin_id"]:
+                    raise PluginError("目录名和清单标识不一致")
                 meta = _read_installed_meta(entry)
                 found.append({"dir": entry, "manifest": manifest, "meta": meta})
             except Exception as err:
@@ -331,8 +375,8 @@ class PluginStore:
         if spec is None or spec.loader is None:
             raise PluginError(f"无法构建插件模块加载器：{manifest['entry']}")
         mod = importlib.util.module_from_spec(spec)
-        if register_module:
-            sys.modules[mod_name] = mod
+        # dataclasses 等标准库在模块执行期间就需要按 __module__ 找到命名空间。
+        sys.modules[mod_name] = mod
         try:
             spec.loader.exec_module(mod)
             instance = _instantiate_from_module(mod, manifest)
@@ -384,8 +428,8 @@ class PluginStore:
             try:
                 safe_url = validate_remote_plugin_url(self.catalog_url, allow_local=self.allow_local_urls)
                 timeout = aiohttp.ClientTimeout(total=8.0)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    raw = await _download_bytes_limited(session, safe_url, max_bytes=512 * 1024)
+                async with self._download_session(timeout) as session:
+                    raw = await _download_bytes_limited(session, safe_url, max_bytes=512 * 1024, allow_local=self.allow_local_urls)
                 data = json.loads(raw.decode("utf-8"))
                 if not isinstance(data, dict) or not isinstance(data.get("plugins"), list):
                     raise PluginError("远程 catalog.json 格式无效")
@@ -395,7 +439,7 @@ class PluginStore:
                 self._catalog_cache = (now, data)
                 return dict(data)
             except Exception as err:
-                last_err = f"{type(err).__name__}: {err}"
+                last_err = f"{type(err).__name__}：远端目录不可用"
                 logger.info("远程拓展目录拉取失败，尝试回退本地 catalog.json：%s", last_err)
 
         local = self._read_local_catalog()
@@ -407,13 +451,15 @@ class PluginStore:
 
         raise PluginError(f"无法获取拓展功能目录（{last_err or '未配置有效目录源'}）")
 
-    async def install_from_catalog(self, plugin_id: str) -> tuple[BaseIntegration, dict[str, Any]]:
+    async def install_from_catalog(self, plugin_id: str, *, expected_version: str = "") -> tuple[BaseIntegration, dict[str, Any]]:
         pid = validate_plugin_id(plugin_id)
         catalog = await self.fetch_catalog(force_remote=False)
         entry = next(
             (p for p in (catalog.get("plugins") or []) if isinstance(p, dict) and p.get("plugin_id") == pid),
             None,
         )
+        if expected_version and (not entry or entry.get("version") != expected_version):
+            raise PluginError("目录已变化，请刷新远端目录，核对版本后再安装")
         if entry is None:
             raise PluginError(f"插件市场中未找到插件：{pid}")
         if entry.get("status") != "available":
@@ -434,13 +480,17 @@ class PluginStore:
             staging = Path(tmp) / pid
             staging.mkdir(parents=True, exist_ok=True)
             timeout = aiohttp.ClientTimeout(total=10.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            seen = set()
+            async with self._download_session(timeout) as session:
                 for f_item in files:
                     if not isinstance(f_item, dict):
                         raise PluginError("市场清单 files 条目格式无效")
                     rel = _validate_rel_path(str(f_item.get("path") or ""))
+                    if rel.casefold() in seen or Path(rel).name == INSTALLED_META_NAME:
+                        raise PluginError(f"插件清单包含重名或保留文件：{rel}")
+                    seen.add(rel.casefold())
                     expected_sha = str(f_item.get("sha256") or "").strip().lower()
-                    if not expected_sha or len(expected_sha) != 64:
+                    if not re.fullmatch("[0-9a-f]{64}", expected_sha):
                         raise PluginError(f"插件文件缺少合法 SHA-256 校验值：{rel}")
 
                     content: bytes | None = None
@@ -454,9 +504,9 @@ class PluginStore:
                     if content is None and base_raw_url:
                         file_url = f"{base_raw_url}/{pid}/{rel}"
                         try:
-                            content = await _download_bytes_limited(session, file_url)
+                            content = await _download_bytes_limited(session, file_url, allow_local=self.allow_local_urls)
                         except Exception as err:
-                            download_err = str(err)
+                            download_err = str(err) if isinstance(err, PluginError) else type(err).__name__
 
                     if content is None and not prefer_local and self.extensions_local_dir:
                         local_file = self.extensions_local_dir / pid / rel
@@ -480,11 +530,18 @@ class PluginStore:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_bytes(content)
 
-            # 安装前在暂存目录试加载，确保语法、入口与 BaseIntegration 契约无误
-            self.load_plugin(staging, register_module=False)
+            # 校验目录与包内清单一致后才能执行入口。
             manifest = _read_manifest(staging)
             if manifest["plugin_id"] != pid:
                 raise PluginError(f"清单 plugin_id（{manifest['plugin_id']}）与目标（{pid}）不匹配")
+
+            if manifest["version"] != entry.get("version"):
+                raise PluginError("插件版本与目录不一致，请刷新目录")
+            installed = self.plugins_dir / pid
+            if (installed / MANIFEST_NAME).is_file():
+                current = _read_manifest(installed)
+                if is_newer_version(current["version"], manifest["version"]):
+                    raise PluginError("目录版本低于已安装版本，已阻止降级，请刷新远端目录")
 
             meta = {
                 "plugin_id": pid,
@@ -495,11 +552,7 @@ class PluginStore:
             }
             _write_installed_meta(staging, meta)
 
-            _cleanup_plugin_modules(pid)
-            target_dir = self.plugins_dir / pid
-            _replace_directory_atomic(staging, target_dir)
-
-        return self.load_plugin(target_dir, register_module=True)
+            return self._install_verified(staging, pid)
 
     def install_from_zip_bytes(
         self,
@@ -530,7 +583,6 @@ class PluginStore:
 
                 manifest = _read_manifest(staging)
                 pid = manifest["plugin_id"]
-                self.load_plugin(staging, register_module=False)
 
                 meta = {
                     "plugin_id": pid,
@@ -541,22 +593,23 @@ class PluginStore:
                 }
                 _write_installed_meta(staging, meta)
 
-                _cleanup_plugin_modules(pid)
-                target_dir = self.plugins_dir / pid
-                _replace_directory_atomic(staging, target_dir)
-
-        return self.load_plugin(target_dir, register_module=True)
+                return self._install_verified(staging, pid)
 
     async def install_from_url(self, url: str) -> tuple[BaseIntegration, dict[str, Any]]:
         safe_url = validate_remote_plugin_url(url, allow_local=self.allow_local_urls)
         timeout = aiohttp.ClientTimeout(total=15.0)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            zip_bytes = await _download_bytes_limited(session, safe_url, max_bytes=MAX_PLUGIN_BYTES)
-        return self.install_from_zip_bytes(zip_bytes, source="url", source_url=safe_url)
+        async with self._download_session(timeout) as session:
+            zip_bytes = await _download_bytes_limited(session, safe_url, max_bytes=MAX_PLUGIN_BYTES, allow_local=self.allow_local_urls)
+        return self.install_from_zip_bytes(zip_bytes, source="url", source_url=urlparse(safe_url).hostname or "")
 
     def uninstall_plugin(self, plugin_id: str) -> None:
         pid = validate_plugin_id(plugin_id)
-        _cleanup_plugin_modules(pid)
         target_dir = self.plugins_dir / pid
+        if target_dir.is_symlink():
+            raise PluginError("插件目录异常，无法卸载")
         if target_dir.exists():
-            shutil.rmtree(target_dir)
+            # 先移出发现范围；移动失败时保留原服务。
+            removed = self.plugins_dir / f".{pid}.removed-{secrets.token_hex(6)}"
+            target_dir.rename(removed)
+            shutil.rmtree(removed, ignore_errors=True)
+        _cleanup_plugin_modules(pid)

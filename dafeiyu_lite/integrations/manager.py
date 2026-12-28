@@ -18,6 +18,7 @@ from .base import (
     IntegrationHost,
     PERMISSION_OWNER_WRITE,
     PERMISSION_PERSONAL_READ,
+    PERMISSION_PUBLIC_QUERY,
 )
 from .plugins import BUILTIN_UPDATER_ID
 from .plugins import (
@@ -160,6 +161,7 @@ class IntegrationManager:
         self._now_playing: dict[str, Any] = {}
         self._last_error: dict[str, str] = {}
         self._usage_stats: dict[str, dict[str, Any]] = {}
+        self._credential_epoch: dict[str, int] = {}
 
         # 核心零预装：仅发现并加载用户已按需安装在 runtime/plugins/ 下的扩展插件
         self.reload_installed_plugins()
@@ -288,10 +290,17 @@ class IntegrationManager:
             "plugins": plugins_out,
         }
 
-    async def install_catalog_plugin(self, plugin_id: str) -> dict[str, Any]:
-        svc, info = await self.plugin_store.install_from_catalog(plugin_id)
+    async def _catalog_after_change(self) -> dict[str, Any] | None:
+        # 本地修改已经完成，目录短暂离线不应让用户重复安装或卸载。
+        try:
+            return await self.fetch_catalog(force_remote=False)
+        except PluginError:
+            return None
+
+    async def install_catalog_plugin(self, plugin_id: str, *, expected_version: str = "") -> dict[str, Any]:
+        svc, info = await self.plugin_store.install_from_catalog(plugin_id, expected_version=expected_version)
         item = self._activate_loaded_plugin(svc, info)
-        catalog = await self.fetch_catalog(force_remote=False)
+        catalog = await self._catalog_after_change()
         return {"item": item, "summary": self.list_summary(), "catalog": catalog}
 
     async def install_zip_plugin(
@@ -303,19 +312,20 @@ class IntegrationManager:
     ) -> dict[str, Any]:
         svc, info = self.plugin_store.install_from_zip_bytes(zip_bytes, source=source, source_url=source_url)
         item = self._activate_loaded_plugin(svc, info)
-        catalog = await self.fetch_catalog(force_remote=False)
+        catalog = await self._catalog_after_change()
         return {"item": item, "summary": self.list_summary(), "catalog": catalog}
 
     async def install_url_plugin(self, url: str) -> dict[str, Any]:
         svc, info = await self.plugin_store.install_from_url(url)
         item = self._activate_loaded_plugin(svc, info)
-        catalog = await self.fetch_catalog(force_remote=False)
+        catalog = await self._catalog_after_change()
         return {"item": item, "summary": self.list_summary(), "catalog": catalog}
 
     async def uninstall_plugin(self, plugin_id: str) -> dict[str, Any]:
         pid = validate_plugin_id(plugin_id)
         if pid not in self._services and not (self.plugins_dir / pid).exists():
             raise PluginError(f"插件「{pid}」尚未安装")
+        self.plugin_store.uninstall_plugin(pid)
         self._services.pop(pid, None)
         self._plugin_meta.pop(pid, None)
         self._last_error.pop(pid, None)
@@ -323,8 +333,8 @@ class IntegrationManager:
         self._configs.pop(pid, None)
         self._save_configs()
         self.secret_store.clear_service(pid)
-        self.plugin_store.uninstall_plugin(pid)
-        catalog = await self.fetch_catalog(force_remote=False)
+        self._credential_epoch.pop(pid, None)
+        catalog = await self._catalog_after_change()
         return {"summary": self.list_summary(), "catalog": catalog}
 
     def save_updater_config(self, config: dict[str, Any], *, token: str | None = None) -> None:
@@ -365,6 +375,9 @@ class IntegrationManager:
             raise ValueError(f"未知或未安装的扩展插件: {service_id}")
         svc = self._services[service_id]
         cur = dict(self._configs.get(service_id, svc.default_config()))
+        private_fields = {field["key"] for field in svc.secret_fields() if field.get("key")}
+        if private_fields.intersection(config_updates or {}):
+            raise ValueError("请在专用凭据输入框中填写，不能写入普通配置")
         if hasattr(svc, "bind_oauth"):
             if secret_updates or set(config_updates or {}) - set(svc.default_config()):
                 raise ValueError("请通过官方授权页面绑定")
@@ -386,6 +399,7 @@ class IntegrationManager:
         self._save_configs()
         if secret_updates:
             self.secret_store.update_service(service_id, secret_updates)
+            self._credential_epoch[service_id] = self._credential_epoch.get(service_id, 0) + 1
         return self.get_service_summary(service_id)
 
     def clear_service_secrets(self, service_id: str) -> dict[str, Any]:
@@ -395,6 +409,7 @@ class IntegrationManager:
         if hasattr(svc, "reset_auth"):
             svc.reset_auth()
         self.secret_store.clear_service(service_id)
+        self._credential_epoch[service_id] = self._credential_epoch.get(service_id, 0) + 1
         return self.get_service_summary(service_id)
 
     def update_now_playing(
@@ -477,12 +492,14 @@ class IntegrationManager:
             if ctx.scope_type == "private":
                 return bool(ctx.is_owner)
             return bool(cfg.get("allow_in_group", False))
-        return True
+        return spec.permission == PERMISSION_PUBLIC_QUERY
 
     async def refresh_ambient_caches(self) -> dict[str, str]:
         """后台定时刷新所有已启用连接器的状态缓存（单连接器出错不影响其他服务）。"""
         refreshed: dict[str, str] = {}
-        for sid, svc in self._services.items():
+        for sid, svc in tuple(self._services.items()):
+            if self._services.get(sid) is not svc:
+                continue
             cfg = self.get_config(sid)
             if not cfg.get("enabled", False):
                 continue
@@ -491,6 +508,8 @@ class IntegrationManager:
                 continue
             try:
                 line = await svc.refresh_cache(cfg, secrets)
+                if self._services.get(sid) is not svc or self.get_config(sid) != cfg:
+                    continue
                 if line:
                     refreshed[sid] = line
                 self._last_error.pop(sid, None)
@@ -590,7 +609,9 @@ class IntegrationManager:
                 }
             )
 
-        for sid, svc in self._services.items():
+        for sid, svc in tuple(self._services.items()):
+            if self._services.get(sid) is not svc:
+                continue
             cfg = self.get_config(sid)
             if not cfg.get("enabled", False):
                 continue
@@ -621,6 +642,8 @@ class IntegrationManager:
 
             try:
                 enriched = await svc.enrich_message(user_text, ctx, cfg, secrets)
+                if self._services.get(sid) is not svc or self.get_config(sid) != cfg:
+                    continue
                 if enriched:
                     enriched_lines.append(f"- [{svc.display_name}预解析] {condense_tool(enriched, user_text)}")
                     trace.append(
@@ -773,11 +796,20 @@ class IntegrationManager:
             raise ValueError("缺少 qr_key 参数")
         cfg = self.get_config(service_id)
 
+        epoch = self._credential_epoch.get(service_id, 0)
+
+        def _ensure_current() -> None:
+            if (self._services.get(service_id) is not svc
+                    or self._credential_epoch.get(service_id, 0) != epoch):
+                raise ValueError("拓展或绑定状态已更改，请重新扫码")
+
         def _save(updates: dict[str, str]) -> None:
+            _ensure_current()
             if updates:
                 self.secret_store.update_service(service_id, updates)
 
         res = await svc.poll_qr_login(clean_key, cfg, _save)
+        _ensure_current()
         if isinstance(res, dict) and res.get("status") == "confirmed":
             res = dict(res)
             res["item"] = self.get_service_summary(service_id)
@@ -791,6 +823,7 @@ class IntegrationManager:
         meta = self._plugin_meta.get(service_id, {})
         latest_ver = self._latest_versions.get(service_id, "")
         st = self._usage_stats.get(service_id, {})
+        private_fields = {field["key"] for field in svc.secret_fields() if field.get("key")}
         action_calls = int(st.get("action_calls") or 0)
         enrich_hits = int(st.get("enrich_hits") or 0)
         ambient_hits = int(st.get("ambient_hits") or 0)
@@ -810,7 +843,7 @@ class IntegrationManager:
             "enabled": bool(cfg.get("enabled", False)),
             "allow_in_group": bool(cfg.get("allow_in_group", False)),
             "configured": svc.is_configured(cfg, secrets),
-            "config": cfg,
+            "config": {k: v for k, v in cfg.items() if k not in private_fields},
             "config_schema": svc.config_schema(),
             "secret_fields": svc.secret_fields(),
             "setup_guide": svc.setup_guide(),

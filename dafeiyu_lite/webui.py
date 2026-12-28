@@ -1186,7 +1186,9 @@ class WebUIServer:
         url = str(body.get("url") or "").strip()
         try:
             if plugin_id:
-                res = await self.hub.integrations.install_catalog_plugin(plugin_id)
+                res = await self.hub.integrations.install_catalog_plugin(
+                    plugin_id, expected_version=str(body.get("expected_version") or "").strip(),
+                )
             elif url:
                 res = await self.hub.integrations.install_url_plugin(url)
             else:
