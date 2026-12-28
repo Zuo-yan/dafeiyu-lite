@@ -2696,10 +2696,8 @@ class RuntimeHub:
         self,
         *,
         user_text: str,
-        assistant_reply: str,
         channel: str,
         scope_key: str,
-        sender_label: str,
         is_owner: bool,
     ) -> None:
         from .rsi import RsiFeedbackStore, load_rsi_settings_file
@@ -2710,10 +2708,8 @@ class RuntimeHub:
             return
         RsiFeedbackStore(rsi_dir).capture_from_chat(
             user_text=user_text,
-            assistant_reply=assistant_reply,
             channel=channel,
             scope_key=scope_key,
-            sender_label=sender_label,
             is_owner=is_owner,
             owner_only=bool(cfg.get("owner_only_feedback", True)),
             repo_root=PACKAGE_ROOT,
@@ -3923,18 +3919,15 @@ class RuntimeHub:
                 except Exception as err:
                     logger.debug("更新大肥鱼对话心境跳过: %s", err)
 
-                # 零延迟本地收集主人聊天中提到的 Bug、新功能需求与体验建议（供有限自我改进优先处理）
-                try:
-                    self._capture_rsi_chat_feedback(
-                        user_text=text,
-                        assistant_reply=final_reply,
-                        channel=channel,
-                        scope_key=scope_key,
-                        sender_label=sender_label,
-                        is_owner=is_owner,
-                    )
-                except Exception as err:
-                    logger.debug("收集聊天改进建议跳过: %s", err)
+                # 只收集允许保存的直接纯文本。试聊借用真实会话时已强制关闭持久化。
+                if persist_turns and allow_memory and not (indirect_input or source_quoted or images or image_status != "none"):
+                    try:
+                        self._capture_rsi_chat_feedback(
+                            user_text=text, channel=channel, scope_key=scope_key,
+                            is_owner=is_owner if channel == "webui_sandbox" else verified_owner,
+                        )
+                    except Exception as err:
+                        logger.debug("收集改进建议跳过 (%s)", type(err).__name__)
 
                 note_parts: list[str] = []
                 if dyn_plan.used and dyn_plan.reason:

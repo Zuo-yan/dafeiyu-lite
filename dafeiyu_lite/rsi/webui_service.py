@@ -22,7 +22,7 @@ from typing import Any
 from .. import __version__
 from ..config import PACKAGE_ROOT
 from .agy_provider import AgyAcpPatchProvider, resolve_best_rsi_model
-from .feedback import RsiFeedbackStore, infer_hint_files
+from .feedback import RsiFeedbackStore, infer_hint_files, safe_feedback_text
 from .guardrails import RSI_PROTECTED_PREFIXES
 from .ledger import RsiLedger
 from .models import ProblemTicket
@@ -482,6 +482,7 @@ class RsiWebService:
                     store=self.proposal_store,
                     llm_call=llm_fn,
                     feedback_store=self.feedback_store,
+                    include_chat=settings["collect_from_chat"],
                     source=source,
                     max_proposals=max_proposals,
                 )
@@ -502,6 +503,8 @@ class RsiWebService:
         clean = str(text or "").strip()
         if len(clean) < 2:
             raise ValueError("请先写一句你想改进的内容或遇到的问题。")
+        if not safe_feedback_text(clean):
+            raise ValueError("请去掉隐私信息、链接或不允许保存的内容后再提交。")
         hints = infer_hint_files(clean, repo_root=self.repo_root)
         item = self.feedback_store.add_item(
             category=category,

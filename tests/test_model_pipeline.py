@@ -173,6 +173,32 @@ class ModelPipeline(unittest.IsolatedAsyncioTestCase):
             sender_label="主人" if owner else "群友", is_owner=owner, text=text,
         )
 
+    async def test_rsi_only_collects_bound_owner_persistent_direct_text(self):
+        from dafeiyu_lite.rsi import RsiWebService
+
+        svc = RsiWebService(self.hub)
+        await self.turn("普通群友：提醒时间错了，修一下", group=True, owner=False)
+        await self.turn("不要记录这句话，提醒时间错了，修一下")
+        await self.turn("私聊示例：希望增加一个提醒功能")
+        await self.turn("群聊示例：记忆检索出问题了，修一下", group=True)
+        for text, options in (
+            ("预览：提醒时间错了", {"persist_turns": False}),
+            ("不允许记忆：提醒时间错了", {"allow_memory": False}),
+            ("转述：提醒时间错了", {"indirect_input": True}),
+            ("引用：提醒时间错了", {"ref_msg_id": "synthetic"}),
+            ("图片：提醒时间错了", {"image_status": "unavailable"}),
+        ):
+            await self.hub.chat_turn(
+                channel="webui_sandbox", scope_key="private:sandbox", scope_type="private", scope_name="测试",
+                sender_id="fixture", sender_label="测试", is_owner=True, text=text, **options,
+            )
+        svc.save_settings({"collect_from_chat": False})
+        await self.turn("关闭收集：提醒时间错了，修一下")
+        items = svc.feedback_store.list_items()
+        self.assertCountEqual([x.channel for x in items], ["qq_group", "qq_private"])
+        self.assertTrue(all(x.user_text.startswith(("私聊示例", "群聊示例")) for x in items))
+        self.assertNotIn("fixture", svc.feedback_store.path.read_text(encoding="utf-8"))
+
     async def test_rejected_key_stops_batch_fanout_but_unsupported_batch_falls_back(self):
         self.embed_failure = self.decision_failure = "key"
         client = self.hub.embedding_client

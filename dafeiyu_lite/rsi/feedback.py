@@ -12,10 +12,14 @@ import json
 import re
 import secrets
 import time
+import unicodedata
+from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
+from zoneinfo import ZoneInfo
 
+from ..private_notebook import safe_private_text
 from .guardrails import is_rsi_protected_path, normalize_rel_path
 
 MAX_FEEDBACK_ITEMS = 80
@@ -86,6 +90,30 @@ _TOPIC_FILE_HINTS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
 )
 
 
+_KNOWN_HINTS = frozenset(name for _, files in _TOPIC_FILE_HINTS for name in files)
+_NO_CAPTURE = re.compile(
+    r"(?:别|不[要用许能可想]?|勿|禁止|请勿).{0,12}(?:记录|记住|收集|留存|保存|上传|入库|收录|提交|写入|记下来)"
+    r"|(?:donot|don['’]?t|never)(?:log|save|store|record|remember|collect|share)", re.I,
+)
+_SCOPE_DIGEST = re.compile(r"scope_[0-9a-f]{32}")
+
+
+def safe_feedback_text(text: str) -> str:
+    """先对全文检查拒绝记录的意图和敏感内容，再限制保存长度。"""
+    raw = unicodedata.normalize("NFKC", text or "").strip()
+    if not raw or len(raw) > 800 or _NO_CAPTURE.search(re.sub(r"\s+", "", raw)):
+        return ""
+    if not safe_private_text(raw):
+        return ""
+    return " ".join(raw.split())[:400]
+
+
+def _scope_digest(scope: str) -> str:
+    if not scope or _SCOPE_DIGEST.fullmatch(scope):
+        return scope
+    return "scope_" + hashlib.sha256(scope.encode("utf-8")).hexdigest()[:32]
+
+
 @dataclass(slots=True)
 class ChatFeedbackItem:
     """从日常聊天中收集的一条用户改进建议或 Bug 反馈。"""
@@ -106,6 +134,8 @@ class ChatFeedbackItem:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        for key in ("scope_key", "sender_label", "context_reply", "fingerprint"):
+            data.pop(key, None)
         data["category_label"] = FEEDBACK_CATEGORY_LABELS.get(self.category, "体验改进")
         data["channel_label"] = CHANNEL_LABELS.get(self.channel, self.channel)
         return data
@@ -115,21 +145,39 @@ class ChatFeedbackItem:
         cat = str(raw.get("category") or "improvement").strip().lower()
         if cat not in FEEDBACK_CATEGORY_LABELS:
             cat = "improvement"
+        channel = str(raw.get("channel") or "qq_private")
+        scope = str(raw.get("scope_key") or "")
+        text = safe_feedback_text(str(raw.get("user_text") or ""))
+        # 旧试聊没有保存授权标识，避免把历史预览当成已授权建议。
+        if channel == "webui_sandbox" and not _SCOPE_DIGEST.fullmatch(scope):
+            text = ""
         return cls(
             feedback_id=str(raw.get("feedback_id") or ""),
             category=cat,
-            user_text=str(raw.get("user_text") or ""),
-            context_reply=str(raw.get("context_reply") or ""),
-            channel=str(raw.get("channel") or "qq_private"),
-            scope_key=str(raw.get("scope_key") or ""),
-            sender_label=str(raw.get("sender_label") or ""),
-            hint_files=[str(x) for x in (raw.get("hint_files") or [])],
-            status=str(raw.get("status") or "pending"),
+            user_text=text,
+            channel=channel,
+            scope_key=_scope_digest(scope),
+            hint_files=[str(x) for x in (raw.get("hint_files") or []) if isinstance(x, str) and x in _KNOWN_HINTS],
+            status=str(raw.get("status") or "pending") if text else "ignored",
             linked_proposal_id=str(raw.get("linked_proposal_id") or ""),
-            fingerprint=str(raw.get("fingerprint") or ""),
+            fingerprint=_fingerprint(text),
             created_at=float(raw.get("created_at") or 0.0),
             updated_at=float(raw.get("updated_at") or 0.0),
         )
+
+
+def feedback_batch(items: Sequence[ChatFeedbackItem], *, include_chat: bool = True) -> list[ChatFeedbackItem]:
+    """每次只处理同一来源、同一会话的建议，手动建议独立成组。"""
+    eligible = [
+        item for item in items
+        if item.status == "pending" and item.channel in CHANNEL_LABELS
+        and (include_chat or item.channel == "manual_note") and safe_feedback_text(item.user_text)
+    ]
+    if not eligible:
+        return []
+    first = eligible[0]
+    return [item for item in eligible
+            if (item.channel, item.scope_key) == (first.channel, first.scope_key)][:6]
 
 
 def infer_hint_files(text: str, repo_root: Path | None = None) -> list[str]:
@@ -152,8 +200,8 @@ def detect_chat_feedback(user_text: str, *, repo_root: Path | None = None) -> tu
 
     返回 `(category, hint_files)` 或 `None`（普通闲聊不收集）。
     """
-    clean = re.sub(r"\s+", " ", (user_text or "").strip())
-    if len(clean) < 5 or len(clean) > 800:
+    clean = safe_feedback_text(user_text)
+    if len(clean) < 5:
         return None
     if _IGNORE_NOISE_RE.fullmatch(clean):
         return None
@@ -234,27 +282,26 @@ class RsiFeedbackStore:
         sender_label: str = "",
         hint_files: Sequence[str] = (),
     ) -> ChatFeedbackItem | None:
-        clean_text = (user_text or "").strip()[:400]
-        if not clean_text:
+        clean_text = safe_feedback_text(user_text)
+        if not clean_text or channel not in CHANNEL_LABELS:
             return None
+        scope = _scope_digest(scope_key)
         fp = _fingerprint(clean_text)
         items = self._load()
-        # 近期重复消息自动去重（忽略同指纹未处理项）
-        for existing in items[:30]:
-            if existing.fingerprint == fp and existing.status == "pending":
+        for existing in items:
+            if (existing.fingerprint == fp and existing.status == "pending"
+                    and (existing.channel, existing.scope_key) == (channel, scope)):
                 return None
 
         now = time.time()
         cat = category if category in FEEDBACK_CATEGORY_LABELS else "improvement"
         item = ChatFeedbackItem(
-            feedback_id=f"fb_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}",
+            feedback_id=f"fb_{datetime.fromtimestamp(now, ZoneInfo('UTC')):%Y%m%d_%H%M%S}_{secrets.token_hex(3)}",
             category=cat,
             user_text=clean_text,
-            context_reply=(context_reply or "").strip()[:220],
             channel=channel,
-            scope_key=scope_key[:80],
-            sender_label=(sender_label or "").strip()[:40],
-            hint_files=[normalize_rel_path(f) for f in hint_files if f and not is_rsi_protected_path(f)][:4],
+            scope_key=scope,
+            hint_files=[f for f in hint_files if f in _KNOWN_HINTS and not is_rsi_protected_path(f)][:4],
             status="pending",
             fingerprint=fp,
             created_at=now,
@@ -277,7 +324,7 @@ class RsiFeedbackStore:
         repo_root: Path | None = None,
     ) -> ChatFeedbackItem | None:
         """从聊天轮次自动捕获用户改进需求（默认仅主人发言生效，绝不抛异常影响主聊天）。"""
-        if owner_only and not is_owner:
+        if channel not in {"qq_private", "qq_group", "webui_sandbox"} or (owner_only and not is_owner):
             return None
         detected = detect_chat_feedback(user_text, repo_root=repo_root)
         if detected is None:
@@ -286,10 +333,8 @@ class RsiFeedbackStore:
         return self.add_item(
             category=category,
             user_text=user_text,
-            context_reply=assistant_reply,
             channel=channel,
             scope_key=scope_key,
-            sender_label=sender_label,
             hint_files=hint_files,
         )
 
