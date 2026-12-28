@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from .qq_faces import decode_qq_faces_to_text
+
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGES = 10  # 单轮最多处理并送入模型的图片数量（当前消息、引用消息与合并图片统一限额）
 AUTH_CDN = "multimedia.nt.qq.com.cn"
@@ -59,7 +61,7 @@ def extract_media_and_ref(data: dict) -> tuple[tuple[str, ...], bool, str, str]:
             attachments.extend(matched.get("attachments") or ())
         attachments.extend(reference.get("attachments") or ())
 
-    return attachment_urls(attachments), quoted, ref_msg_id[:256], ref_raw_text[:6000]
+    return attachment_urls(attachments), quoted, ref_msg_id[:256], decode_qq_faces_to_text(ref_raw_text)[:6000]
 
 
 def attachment_urls(attachments: list) -> tuple[str, ...]:

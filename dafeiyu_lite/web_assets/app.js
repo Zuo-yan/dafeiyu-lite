@@ -3646,9 +3646,223 @@ async function archiveMemory(mid) {
   }
 }
 
-function renderTurnBubble(t) {
+const QQ_FACE_ID_MAP = {
+  '0': ['惊讶', '😲'], '1': ['撇嘴', '😒'], '2': ['色', '😍'], '3': ['发呆', '😳'],
+  '4': ['得意', '😎'], '5': ['流泪', '😭'], '6': ['害羞', '😊'], '7': ['闭嘴', '🤐'],
+  '8': ['睡', '😴'], '9': ['大哭', '😭'], '10': ['尴尬', '😅'], '11': ['发怒', '😠'],
+  '12': ['调皮', '😜'], '13': ['呲牙', '😁'], '14': ['微笑', '🙂'], '15': ['难过', '😢'],
+  '16': ['酷', '😎'], '18': ['抓狂', '😫'], '19': ['吐', '🤮'], '20': ['偷笑', '🤭'],
+  '21': ['可爱', '🥰'], '22': ['白眼', '🙄'], '23': ['傲慢', '😤'], '24': ['饥饿', '😋'],
+  '25': ['困', '😪'], '26': ['惊恐', '😱'], '27': ['流汗', '😓'], '28': ['憨笑', '😄'],
+  '29': ['悠闲', '😌'], '30': ['奋斗', '💪'], '31': ['咒骂', '🤬'], '32': ['疑问', '❓'],
+  '33': ['嘘', '🤫'], '34': ['晕', '😵'], '36': ['衰', '😣'], '37': ['骷髅', '💀'],
+  '38': ['敲打', '🔨'], '39': ['再见', '👋'], '41': ['发抖', '🥶'], '42': ['爱情', '❤️'],
+  '43': ['跳跳', '🤸'], '46': ['猪头', '🐷'], '49': ['拥抱', '🤗'], '53': ['蛋糕', '🎂'],
+  '56': ['刀', '🔪'], '59': ['便便', '💩'], '60': ['咖啡', '☕'], '61': ['饭', '🍚'],
+  '63': ['玫瑰', '🌹'], '64': ['凋谢', '🥀'], '66': ['爱心', '❤️'], '67': ['心碎', '💔'],
+  '74': ['太阳', '☀️'], '75': ['月亮', '🌙'], '76': ['赞', '👍'], '77': ['踩', '👎'],
+  '78': ['握手', '🤝'], '79': ['胜利', '✌️'], '85': ['飞吻', '😘'], '86': ['怄火', '😡'],
+  '89': ['西瓜', '🍉'], '96': ['冷汗', '😰'], '97': ['擦汗', '😅'], '98': ['抠鼻', '🤨'],
+  '99': ['鼓掌', '👏'], '100': ['糗大了', '😳'], '101': ['坏笑', '😏'], '102': ['左哼哼', '😤'],
+  '103': ['右哼哼', '😤'], '104': ['哈欠', '🥱'], '105': ['鄙视', '😒'], '106': ['委屈', '🥺'],
+  '107': ['快哭了', '🥹'], '108': ['阴险', '😈'], '109': ['左亲亲', '😗'], '110': ['吓', '😱'],
+  '111': ['可怜', '🥺'], '112': ['菜刀', '🔪'], '114': ['篮球', '🏀'], '116': ['示爱', '💋'],
+  '118': ['抱拳', '🙏'], '119': ['勾引', '😉'], '120': ['拳头', '✊'], '121': ['差劲', '👎'],
+  '122': ['爱你', '🤟'], '123': ['NO', '🙅'], '124': ['OK', '👌'], '144': ['喝彩', '🎉'],
+  '147': ['棒棒糖', '🍭'], '171': ['茶', '🍵'], '172': ['眨眼睛', '😉'], '173': ['泪奔', '😭'],
+  '174': ['无奈', '🤷'], '175': ['卖萌', '🥺'], '176': ['小纠结', '😣'], '177': ['喷血', '🤯'],
+  '178': ['斜眼笑', '😏'], '179': ['doge', '🐶'], '180': ['惊喜', '🤩'], '181': ['骚扰', '👉'],
+  '182': ['笑哭', '😂'], '183': ['我最美', '💅'], '185': ['羊驼', '🦙'], '187': ['幽灵', '👻'],
+  '212': ['托腮', '🤔'], '262': ['脑阔疼', '🤕'], '263': ['沧桑', '😮‍💨'], '264': ['捂脸', '🤦'],
+  '265': ['辣眼睛', '🫣'], '266': ['哦哟', '😮'], '267': ['头秃', '🧑‍🦲'], '268': ['问号脸', '❓'],
+  '269': ['暗中观察', '👀'], '270': ['emm', '🤔'], '271': ['吃瓜', '🍉'], '272': ['呵呵哒', '🙂'],
+  '273': ['我酸了', '🍋'], '274': ['太南了', '😩'], '276': ['辣椒酱', '🌶️'], '277': ['汪汪', '🐶'],
+  '278': ['汗', '😓'], '279': ['打脸', '🤦'], '280': ['击掌', '🙌'], '281': ['无眼笑', '😆'],
+  '282': ['敬礼', '🫡'], '283': ['狂笑', '🤣'], '284': ['面无表情', '😐'], '285': ['摸鱼', '🐟'],
+  '286': ['魔鬼笑', '😈'], '287': ['哦', '😮'], '289': ['睁眼', '👀'], '290': ['敲开心', '🥳'],
+  '293': ['摸锦鲤', '🎏'], '294': ['期待', '✨'], '297': ['拜谢', '🙏'], '298': ['元宝', '🪙'],
+  '299': ['牛啊', '🐮'], '300': ['胖三斤', '🐷'], '305': ['右亲亲', '😘'], '306': ['牛气冲天', '🐂'],
+  '307': ['喵喵', '🐱'], '311': ['打call', '📣'], '312': ['变形', '🫠'], '314': ['仔细分析', '🧐'],
+  '315': ['加油', '💪'], '317': ['菜汪', '🐶'], '318': ['崇拜', '🤩'], '319': ['比心', '🫶'],
+  '320': ['庆祝', '🎉'], '324': ['吃糖', '🍬'], '325': ['惊吓', '😱'], '326': ['生气', '😡'],
+  '332': ['举牌牌', '🪧'], '333': ['烟花', '🎆'], '336': ['豹富', '🐆'], '337': ['花朵脸', '🌸'],
+  '338': ['我想开了', '😌'], '339': ['舔屏', '😋'], '341': ['祈祷', '🙏'], '342': ['酸Q', '🙏'],
+  '343': ['我方了', '🟥'], '344': ['大怨种', '🤡'], '345': ['红包多多', '🧧'], '346': ['你真棒棒', '👍'],
+  '347': ['兔子', '🐰'], '352': ['eyi', '😬'], '353': ['拜托', '🙏'], '354': ['尊嘟假嘟', '🥺'],
+  '355': ['耶', '✌️'], '356': ['666', '🤙'], '357': ['裂开', '🤯'],
+};
+const QQ_FACE_NAME_TO_EMOJI = Object.fromEntries(
+  Object.values(QQ_FACE_ID_MAP).map(([name, emoji]) => [name, emoji])
+);
+const QQ_FACE_TAG_RE = /<faceType\s*=\s*(\d+)\s*,\s*faceId\s*=\s*"?([^",>\s]*)"?(?:\s*,\s*ext\s*=\s*"?([^",>\s]*)"?)?\s*>/gi;
+
+function decodeQqFaceExt(extB64) {
+  const raw = String(extB64 || '').trim();
+  if (!raw || raw.length > 512) return '';
+  try {
+    const norm = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = norm + '='.repeat((4 - (norm.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const decoded = new TextDecoder('utf-8').decode(bytes).trim();
+    let name = '';
+    if (decoded.startsWith('{')) {
+      const obj = JSON.parse(decoded);
+      if (obj && typeof obj === 'object') {
+        name = String(obj.text || obj.name || obj.desc || '').trim();
+      }
+    } else {
+      name = decoded;
+    }
+    name = name.replace(/^\/+/, '').trim();
+    if (name.startsWith('[') && name.endsWith(']') && name.length > 2) {
+      name = name.slice(1, -1).trim();
+    }
+    return name.replace(/[\r\n\t<>]+/g, '').trim().slice(0, 24);
+  } catch {
+    return '';
+  }
+}
+
+function resolveQqFaceMeta(faceType, faceId, extB64) {
+  const fid = String(faceId || '').trim();
+  const mapped = QQ_FACE_ID_MAP[fid];
+  const extName = decodeQqFaceExt(extB64);
+  const label = extName || (mapped ? mapped[0] : (fid ? `QQ表情#${fid}` : (String(faceType) === '4' ? 'QQ大表情' : 'QQ表情')));
+  const emoji = (mapped && mapped[1]) || QQ_FACE_NAME_TO_EMOJI[label] || '🙂';
+  return { label, emoji, faceId: fid };
+}
+
+function qqFacePlainText(rawText) {
+  const txt = String(rawText || '');
+  if (!txt.includes('<faceType')) return txt;
+  return txt.replace(QQ_FACE_TAG_RE, (_, ft, fid, ext) => {
+    const meta = resolveQqFaceMeta(ft, fid, ext);
+    return `[${meta.label}]`;
+  });
+}
+window.qqFacePlainText = qqFacePlainText;
+
+function buildQqFaceChipHtml(label, emoji, faceId = '') {
+  const title = faceId ? `QQ 表情 · ${label} (#${faceId})` : `QQ 表情 · ${label}`;
+  return `<span class="qq-face-pill" title="${esc(title)}"><span class="qq-face-emoji" aria-hidden="true">${esc(emoji)}</span><span class="qq-face-name">${esc(label)}</span></span>`;
+}
+
+function renderQqPlainSegment(seg, { highlightAt = false } = {}) {
+  const tokenRe = /\[([^\[\]\r\n]{1,20})\]/g;
+  let out = '';
+  let last = 0;
+  let m;
+  const formatTextChunk = (chunk) => {
+    const escaped = esc(chunk);
+    if (!highlightAt || !escaped.includes('@')) return escaped;
+    return escaped.replace(/(^|[\s，。！？、])(@[^\s@，。！？、]{1,24})/g, '$1<span class="qq-at-pill">$2</span>');
+  };
+  while ((m = tokenRe.exec(seg)) !== null) {
+    if (m.index > last) out += formatTextChunk(seg.slice(last, m.index));
+    const inner = m[1].trim();
+    if (QQ_FACE_NAME_TO_EMOJI[inner]) {
+      out += buildQqFaceChipHtml(inner, QQ_FACE_NAME_TO_EMOJI[inner]);
+    } else if (/^QQ(?:大)?表情(?:#(\d+))?$/.test(inner)) {
+      const fidMatch = inner.match(/#(\d+)$/);
+      const fid = fidMatch ? fidMatch[1] : '';
+      const mapped = QQ_FACE_ID_MAP[fid];
+      out += buildQqFaceChipHtml(mapped ? mapped[0] : inner, mapped ? mapped[1] : '🙂', fid);
+    } else {
+      out += formatTextChunk(m[0]);
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < seg.length) out += formatTextChunk(seg.slice(last));
+  return out;
+}
+
+function renderQqRichText(rawText, { highlightAt = false } = {}) {
+  const text = String(rawText || '');
+  if (!text) return '';
+  let out = '';
+  let last = 0;
+  QQ_FACE_TAG_RE.lastIndex = 0;
+  let m;
+  while ((m = QQ_FACE_TAG_RE.exec(text)) !== null) {
+    if (m.index > last) out += renderQqPlainSegment(text.slice(last, m.index), { highlightAt });
+    const meta = resolveQqFaceMeta(m[1], m[2], m[3]);
+    out += buildQqFaceChipHtml(meta.label, meta.emoji, meta.faceId);
+    last = QQ_FACE_TAG_RE.lastIndex;
+  }
+  if (last < text.length) out += renderQqPlainSegment(text.slice(last), { highlightAt });
+  return out;
+}
+
+function renderTurnBodyHtml(rawContent, { highlightAt = false } = {}) {
+  const text = String(rawContent || '');
+  if (!text) return '';
+  const voicePrefix = '（QQ 语音参考转写，可能有误）';
+  if (text.startsWith(voicePrefix)) {
+    const spoken = text.slice(voicePrefix.length).trim();
+    return `<div class="turn-voice-wrap"><span class="turn-voice-chip">🎙 语音转写</span><span class="turn-voice-text">${renderQqRichText(spoken || '（空语音）', { highlightAt })}</span></div>`;
+  }
+  if (text === '（语音未提供转写，只能看到附图）') {
+    return `<div class="turn-voice-wrap"><span class="turn-voice-chip">🎙 QQ 语音</span><span class="muted">未提供语音转写，仅含附图</span></div>`;
+  }
+  const cardPrefix = '（对方分享了一张卡片）';
+  if (text.startsWith(cardPrefix)) {
+    const rest = text.slice(cardPrefix.length).trim();
+    const parts = rest.split(' · ').map((s) => s.trim()).filter(Boolean);
+    const source = parts.length >= 2 ? parts[0] : 'QQ 分享卡片';
+    const title = parts.length >= 2 ? parts[1] : (parts[0] || '未提供卡片详情');
+    const desc = parts.length >= 3 ? parts.slice(2).join(' · ') : '';
+    return `
+      <div class="turn-share-card">
+        <div class="turn-share-source">🔗 ${esc(source)}</div>
+        <div class="turn-share-title">${renderQqRichText(title, { highlightAt })}</div>
+        ${desc ? `<div class="turn-share-desc">${renderQqRichText(desc, { highlightAt })}</div>` : ''}
+      </div>
+    `;
+  }
+  if (text === '（对方分享了一张卡片，未提供内容）' || text === '（对方分享了位置或名片，未读取隐私信息）') {
+    return `<div class="turn-share-card"><div class="turn-share-source">🔗 QQ 分享卡片</div><div class="turn-share-desc">${esc(text.slice(1, -1))}</div></div>`;
+  }
+  return `<div class="turn-text">${renderQqRichText(text, { highlightAt })}</div>`;
+}
+
+function renderTurnBubble(t, { scopeKey = '' } = {}) {
   const timeStr = formatEpoch(t.created_at);
+  const rawText = String(t.content || '').trim();
   const mediaFiles = Array.isArray(t.media_files) ? t.media_files : [];
+  const isGroup = String(scopeKey || state.selectedScope || '').startsWith('group:');
+
+  if (rawText === '（对方轻轻戳了戳你）' && !mediaFiles.length && !t.sticker && !t.reply_to) {
+    return `
+      <div class="turn-system-notice" data-turn-id="${esc(String(t.id || ''))}" data-msg-id="${esc(t.msg_id || '')}">
+        <span class="turn-system-pill">👆 ${esc(t.sender_label || '对方')} 轻轻戳了戳大肥鱼${timeStr ? ` · ${esc(timeStr)}` : ''}</span>
+      </div>
+    `;
+  }
+
+  let quoteHtml = '';
+  if (t.reply_to && typeof t.reply_to === 'object') {
+    const ref = t.reply_to;
+    const refSender = ref.sender_label || '引用消息';
+    const refPreview = qqFacePlainText(ref.content || '').replace(/\s+/g, ' ').trim();
+    const refSummary = refPreview || (ref.image_note ? `[${ref.image_note}]` : '原消息内容已不在当前历史中');
+    const canJump = Boolean(ref.turn_id || ref.msg_id);
+    const jumpAttrs = canJump
+      ? `data-jump-turn-id="${esc(String(ref.turn_id || ''))}" data-jump-msg-id="${esc(ref.msg_id || '')}" title="点击定位到被引用的原消息"`
+      : '';
+    const inner = `
+      <svg class="turn-quote-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+      <div class="turn-quote-body">
+        <div class="turn-quote-sender">${esc(refSender)}${ref.image_note && refPreview ? ` · ${esc(ref.image_note)}` : ''}</div>
+        <div class="turn-quote-text">${renderQqRichText(refSummary.slice(0, 120), { highlightAt: isGroup })}</div>
+      </div>
+    `;
+    quoteHtml = canJump
+      ? `<button type="button" class="turn-quote-card is-clickable" ${jumpAttrs}>${inner}</button>`
+      : `<div class="turn-quote-card">${inner}</div>`;
+  }
+
   let mediaHtml = '';
   if (mediaFiles.length) {
     const thumbs = mediaFiles.map((m, idx) => {
@@ -3675,19 +3889,67 @@ function renderTurnBubble(t) {
     }
   }
   return `
-    <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : ''}">
-      <div class="row-between" style="margin-bottom:4px; gap:8px;">
-        <strong style="font-size:12.5px;">${esc(t.sender_label || t.role)}</strong>
+    <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : 'user'}" data-turn-id="${esc(String(t.id || ''))}" data-msg-id="${esc(t.msg_id || '')}">
+      <div class="row-between turn-meta-row">
+        <strong class="turn-sender">${esc(t.sender_label || t.role)}</strong>
         <div class="row" style="gap:6px;">
           ${t.image_note && mediaFiles.length ? `<span class="badge">${esc(t.image_note)}</span>` : ''}
           ${timeStr ? `<span class="muted turn-time tabular">${esc(timeStr)}</span>` : ''}
         </div>
       </div>
-      <div class="turn-text">${esc(t.content)}</div>
+      ${quoteHtml}
+      ${renderTurnBodyHtml(t.content, { highlightAt: isGroup })}
       ${mediaHtml}
       ${stickerHtml}
     </div>
   `;
+}
+
+function renderTurnListHtml(items, { scopeKey = '' } = {}) {
+  if (!Array.isArray(items) || !items.length) return '';
+  const chunks = [];
+  let prevTs = 0;
+  let prevDay = '';
+  for (let i = 0; i < items.length; i += 1) {
+    const t = items[i];
+    const ts = Number(t.created_at || 0);
+    const label = formatEpoch(ts);
+    const dayKey = label ? label.slice(0, 5) : '';
+    const needDivider = ts > 0 && (
+      i === 0 ||
+      (prevDay && dayKey && dayKey !== prevDay) ||
+      (prevTs > 0 && Math.abs(ts - prevTs) >= 300)
+    );
+    if (needDivider && label) {
+      chunks.push(`<div class="turn-time-divider"><span class="tabular">${esc(label)}</span></div>`);
+    }
+    chunks.push(renderTurnBubble(t, { scopeKey }));
+    if (ts > 0) {
+      prevTs = ts;
+      prevDay = dayKey;
+    }
+  }
+  return chunks.join('');
+}
+
+function jumpToQuotedTurn(containerEl, turnId, msgId) {
+  if (!containerEl) return;
+  let target = null;
+  if (turnId && turnId !== '0') {
+    target = containerEl.querySelector(`[data-turn-id="${CSS.escape(String(turnId))}"]`);
+  }
+  if (!target && msgId) {
+    target = containerEl.querySelector(`[data-msg-id="${CSS.escape(String(msgId))}"]`);
+  }
+  if (!target) {
+    showToast('被引用的原消息不在当前加载范围，可点击加载更多或打开完整历史查看', 'info');
+    return;
+  }
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('is-jump-highlight');
+  void target.offsetWidth;
+  target.classList.add('is-jump-highlight');
+  setTimeout(() => target.classList.remove('is-jump-highlight'), 1800);
 }
 
 async function loadTurns() {
@@ -3711,7 +3973,7 @@ async function loadTurns() {
       box.innerHTML = '<div class="empty-state">当前作用域暂无短期对话记录</div>';
       return;
     }
-    box.innerHTML = items.map((t) => renderTurnBubble(t)).join('');
+    box.innerHTML = renderTurnListHtml(items, { scopeKey: scope });
     box.scrollTop = box.scrollHeight;
   } catch (e) {
     showToast(`加载对话失败：${e.message}`, 'err');
@@ -3772,7 +4034,7 @@ function renderHistoryList() {
     box.innerHTML = '<div class="empty-state">当前筛选条件下暂无历史聊天记录</div>';
     return;
   }
-  box.innerHTML = items.map((t) => renderTurnBubble(t)).join('');
+  box.innerHTML = renderTurnListHtml(items, { scopeKey: state.selectedScope });
 }
 
 async function loadHistoryTurns({ reset = true } = {}) {
@@ -5083,12 +5345,17 @@ function bindEvents() {
   $('media-lightbox')?.addEventListener('click', (e) => {
     if (e.target === $('media-lightbox')) closeMediaLightbox();
   });
-  const handleLightboxClick = (e) => {
+  const handleTurnListClick = (e) => {
+    const jumpBtn = e.target.closest('[data-jump-turn-id], [data-jump-msg-id]');
+    if (jumpBtn) {
+      jumpToQuotedTurn(e.currentTarget, jumpBtn.dataset.jumpTurnId || '', jumpBtn.dataset.jumpMsgId || '');
+      return;
+    }
     const btn = e.target.closest('[data-lightbox-src]');
     if (btn) openMediaLightbox(btn.dataset.lightboxSrc, btn.dataset.lightboxCaption || '');
   };
-  $('turn-list')?.addEventListener('click', handleLightboxClick);
-  $('history-list')?.addEventListener('click', handleLightboxClick);
+  $('turn-list')?.addEventListener('click', handleTurnListClick);
+  $('history-list')?.addEventListener('click', handleTurnListClick);
 
   $('memory-list').addEventListener('click', (e) => {
     const act = e.target.closest('[data-mem-action]');

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .context_budget import MAX_INPUT_CHARS as MAX_TEXT
+from .qq_faces import decode_qq_faces_to_text
 from .qq_media import MAX_IMAGES
 from .qq_play import PRIVATE_ACTIONS
 from .private_notebook import notebook_command
@@ -40,7 +41,7 @@ def expired(message: object, *, now: dt.datetime | None = None) -> bool:
 
 def event_text(data: dict, *, has_images: bool) -> tuple[str, str]:
     """从官方 C2C 事件提取有效文本，不转发附件 URL、账号、卡片跳转地址等元数据。"""
-    text = str(data.get("content") or "").strip()
+    text = decode_qq_faces_to_text(str(data.get("content") or "").strip())
     typ = str(data.get("message_type") or "0")
     if typ == "104":
         return "（对方轻轻戳了戳你）", "nudge"

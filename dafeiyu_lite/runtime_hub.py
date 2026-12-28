@@ -2725,7 +2725,7 @@ class RuntimeHub:
 
     def record_qq_delivery(self, scope_key: str, *, content: str, sticker: str,
                            refs: tuple[tuple[str, str, str], ...], exclude_recall: bool,
-                           reset_window: bool, greeting: tuple | None = None,
+                           reset_window: bool, reply_to_msg_id: str = "", greeting: tuple | None = None,
                            watch_events: list[dict] | None = None, hurt_at: float | None = None) -> None:
         """仅将确认送达的消息写入历史。截短或降级时下一轮重建热窗口。"""
         if reset_window:
@@ -2733,7 +2733,8 @@ class RuntimeHub:
         self.store.append_turn(
             scope_key, role="assistant", sender_id="dafeiyu", sender_label="大肥鱼",
             content=content or (f"[表情包:{sticker}]" if sticker else "[QQ 未确认送达]"),
-            sticker=sticker, msg_id=refs[0][0] if refs else "", message_refs=refs,
+            sticker=sticker, msg_id=refs[0][0] if refs else "", reply_to_msg_id=reply_to_msg_id,
+            message_refs=refs,
             exclude_recall=exclude_recall or not (content or sticker),
         )
         if sticker:

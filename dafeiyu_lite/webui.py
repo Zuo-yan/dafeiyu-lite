@@ -77,6 +77,7 @@ def _turn_to_dict(
     *,
     sticker_map: dict[str, str] | None = None,
     media_dir: Path | None = None,
+    ref_map: dict[str, dict] | None = None,
 ) -> dict:
     s_fname = ""
     if t.sticker:
@@ -89,11 +90,33 @@ def _turn_to_dict(
         }
         for fn in t.media_files
     ]
+    reply_to = None
+    if t.reply_to_msg_id:
+        ref = (ref_map or {}).get(t.reply_to_msg_id)
+        if ref:
+            reply_to = {
+                "msg_id": ref.get("msg_id") or t.reply_to_msg_id,
+                "turn_id": int(ref.get("turn_id") or 0),
+                "sender_label": str(ref.get("sender_label") or ""),
+                "content": str(ref.get("content") or "")[:240],
+                "image_note": str(ref.get("image_note") or ""),
+            }
+        else:
+            reply_to = {
+                "msg_id": t.reply_to_msg_id,
+                "turn_id": 0,
+                "sender_label": "",
+                "content": "",
+                "image_note": "",
+            }
     return {
         "id": t.id,
         "role": t.role,
         "sender_id": t.sender_id,
         "sender_label": t.sender_label,
+        "msg_id": t.msg_id,
+        "reply_to_msg_id": t.reply_to_msg_id,
+        "reply_to": reply_to,
         "content": t.content,
         "image_note": t.image_note,
         "media_files": media_items,
@@ -1002,10 +1025,11 @@ class WebUIServer:
         turns = self.hub.store.recent_turns(scope_key, limit=limit)
         total_count = self.hub.store.count_turns(scope_key)
         smap = self.hub.store.sticker_file_map()
+        ref_map = self.hub.store.resolve_refs_batch(scope_key, [t.reply_to_msg_id for t in turns if t.reply_to_msg_id])
         media_dir = self.hub.config.turn_media_dir
         return web.json_response(
             {
-                "items": [_turn_to_dict(t, sticker_map=smap, media_dir=media_dir) for t in turns],
+                "items": [_turn_to_dict(t, sticker_map=smap, media_dir=media_dir, ref_map=ref_map) for t in turns],
                 "total_count": total_count,
                 "preview_limit": limit,
                 "context_max_turns": self.hub.config.max_turns,
@@ -1054,6 +1078,9 @@ class WebUIServer:
             limit=limit,
         )
         smap = self.hub.store.sticker_file_map()
+        ref_map = self.hub.store.resolve_refs_batch(
+            scope_key, [t.reply_to_msg_id for t in res["items"] if t.reply_to_msg_id]
+        )
         media_dir = self.hub.config.turn_media_dir
         return web.json_response(
             {
@@ -1065,7 +1092,7 @@ class WebUIServer:
                 "has_more": res["has_more"],
                 "next_before_id": res["next_before_id"],
                 "context_max_turns": self.hub.config.max_turns,
-                "items": [_turn_to_dict(t, sticker_map=smap, media_dir=media_dir) for t in res["items"]],
+                "items": [_turn_to_dict(t, sticker_map=smap, media_dir=media_dir, ref_map=ref_map) for t in res["items"]],
             }
         )
 

@@ -943,6 +943,7 @@ class DafeiyuLiteClient(botpy.Client):
         self._count_delivery(trace["delivery"])
         self.hub.record_qq_delivery(
             scope_key, content=content, sticker=sticker, refs=tuple(refs),
+            reply_to_msg_id=reply_to_idx if private and sent_parts else "",
             exclude_recall=bool(res.get("exclude_recall")),
             reset_window=(not (content or sticker) or content != expected or sticker != res.get("sticker", "")),
             greeting=res.get("_qq_greeting"), watch_events=res.get("_qq_watch"),

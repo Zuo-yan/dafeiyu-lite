@@ -74,7 +74,8 @@ window.FishNotebook = (() => {
       const remove = action('移除', () => confirmDelete('remove_entry', entry.id), 'btn btn-ghost btn-sm');
       remove.setAttribute('aria-label', '移除 ' + entry.time + ' 的日记片段');
       row.append(node('time', 'tabular', entry.time), remove);
-      block.append(row, node('p', '', '你说「' + entry.text + '」'));
+      const cleanText = typeof window.qqFacePlainText === 'function' ? window.qqFacePlainText(entry.text) : entry.text;
+      block.append(row, node('p', '', '你说「' + cleanText + '」'));
       $('book-lines').append(block);
     }
     if (data.page?.closing) $('book-lines').append(node('p', 'muted', data.page.closing));

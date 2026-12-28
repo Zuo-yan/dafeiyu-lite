@@ -1235,6 +1235,62 @@ class LiteStore:
             created_at=row["created_at"],
         )
 
+    def resolve_refs_batch(self, scope_key: str, msg_ids: Sequence[str]) -> dict[str, dict]:
+        """批量解析聊天记录引用的原消息元数据（供控制台渲染 QQ 引用卡片与点击跳转，零 N+1 查询）。"""
+        unique_ids = list(dict.fromkeys(str(mid or "").strip() for mid in msg_ids if str(mid or "").strip()))
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        resolved: dict[str, dict] = {}
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                f"""
+                SELECT msg_id, sender_label, content, image_note, created_at, turn_id
+                FROM ref_index
+                WHERE scope_key = ? AND msg_id IN ({placeholders})
+                """,
+                (scope_key, *unique_ids),
+            ).fetchall()
+            for r in rows:
+                resolved[r["msg_id"]] = {
+                    "msg_id": r["msg_id"],
+                    "turn_id": int(r["turn_id"] or 0),
+                    "sender_label": str(r["sender_label"] or ""),
+                    "content": str(r["content"] or ""),
+                    "image_note": str(r["image_note"] or ""),
+                    "created_at": float(r["created_at"] or 0.0),
+                }
+            # 若 ref_index 缺失记录或未填 turn_id/content，按 turns.msg_id 兜底补全一次
+            missing_ids = [
+                mid for mid in unique_ids
+                if mid not in resolved or (not resolved[mid]["turn_id"] and not resolved[mid]["content"])
+            ]
+            if missing_ids:
+                ph2 = ",".join("?" for _ in missing_ids)
+                trows = db.execute(
+                    f"""
+                    SELECT id, msg_id, role, sender_label, content, image_note, created_at
+                    FROM turns
+                    WHERE scope_key = ? AND msg_id IN ({ph2})
+                    ORDER BY id DESC
+                    """,
+                    (scope_key, *missing_ids),
+                ).fetchall()
+                for tr in trows:
+                    mid = tr["msg_id"]
+                    prev = resolved.get(mid)
+                    if prev and prev.get("content") and prev.get("turn_id"):
+                        continue
+                    resolved[mid] = {
+                        "msg_id": mid,
+                        "turn_id": int(tr["id"]),
+                        "sender_label": (prev or {}).get("sender_label") or str(tr["sender_label"] or tr["role"] or ""),
+                        "content": (prev or {}).get("content") or str(tr["content"] or ""),
+                        "image_note": (prev or {}).get("image_note") or str(tr["image_note"] or ""),
+                        "created_at": (prev or {}).get("created_at") or float(tr["created_at"] or 0.0),
+                    }
+        return resolved
+
     # ---------- 30 秒同群同人图文聚合 ----------
 
     def discard_pending_media(self, scope_key: str, sender_id: str) -> None:
