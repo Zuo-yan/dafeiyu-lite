@@ -1,0 +1,20 @@
+[Unit]
+Description=Dafeiyu Lite Code-RSI Off-Peak Patrol (Isolated Sandbox + Ledger)
+After=network-online.target dafeiyu-lite.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__USER__
+Group=__USER__
+WorkingDirectory=__INSTALL_DIR__
+Environment=PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=220M
+MemoryMax=280M
+TimeoutStartSec=900
+ExecStart=__INSTALL_DIR__/.venv/bin/python -u __INSTALL_DIR__/scripts/rsi_lab.py patrol --db __INSTALL_DIR__/runtime/rsi_lab/ledger.sqlite3 --out-dir __INSTALL_DIR__/runtime/rsi_lab
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Off-Peak Timer for Dafeiyu Lite Code-RSI Patrol
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=900
+Persistent=true
+Unit=dafeiyu-rsi-patrol.service
+
+[Install]
+WantedBy=timers.target
