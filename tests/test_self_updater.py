@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from dafeiyu_lite import update_recovery as recovery
 from dafeiyu_lite.config import AppConfig
 from dafeiyu_lite.runtime_hub import RuntimeHub
 from dafeiyu_lite.webui import WebUIServer
@@ -63,7 +64,7 @@ def _init_sample_upstream_and_live(base_tmp: Path) -> tuple[Path, Path, Path]:
     (author_repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     (author_repo / "dafeiyu_lite").mkdir()
     (author_repo / "dafeiyu_lite" / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
-    (author_repo / "dafeiyu_lite" / "web_auth.py").write_text("AUTH_REV = 'upstream_v1'\n", encoding="utf-8")
+    (author_repo / "dafeiyu_lite" / "web_auth.py").write_text("AUTH_REV = 'live_custom_auth'\n", encoding="utf-8")
     (author_repo / "dafeiyu_lite" / "feature_mod.py").write_text(
         "def greet():\n    return 'hello v1'\n",
         encoding="utf-8",
@@ -164,10 +165,9 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             base = Path(td)
             bare_repo, author_repo, live_dir = _init_sample_upstream_and_live(base)
 
-            # 上游新增功能并修改 web_auth.py（线上应保护不覆盖）
+            # 上游新增功能，鉴权模块与线上版本一致。
             (author_repo / "VERSION").write_text("1.1.0\n", encoding="utf-8")
             (author_repo / "dafeiyu_lite" / "__init__.py").write_text('__version__ = "1.1.0"\n', encoding="utf-8")
-            (author_repo / "dafeiyu_lite" / "web_auth.py").write_text("AUTH_REV = 'upstream_v2_should_not_overwrite'\n", encoding="utf-8")
             (author_repo / "dafeiyu_lite" / "new_upstream_feature.py").write_text(
                 "def magic():\n    return 42\n",
                 encoding="utf-8",
@@ -338,10 +338,19 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             _git(["commit", "-m", "release"], author)
             _git(["push", "origin", "main"], author)
             original = (live/"dafeiyu_lite/feature_mod.py").read_text()
-            with patch("dafeiyu_lite.self_updater._sync_file_atomic", side_effect=[None, OSError("disk full")]):
+            writes = []
+
+            def fail_second_write(src, dst):
+                if writes:
+                    raise OSError("disk full")
+                recovery._sync_file_atomic(src, dst)
+                writes.append(dst)
+
+            with patch("dafeiyu_lite.self_updater._sync_file_atomic", side_effect=fail_second_write):
                 failed = asyncio.run(updater.run_update(settings, trigger="webui"))
             self.assertFalse(failed["ok"])
             self.assertIn("disk full", failed["error"])
+            self.assertEqual(writes, [live / "VERSION"])
             self.assertEqual((live/"VERSION").read_text(), "1.0.0\n")
             self.assertEqual((live/"dafeiyu_lite/feature_mod.py").read_text(), original)
             (live/"dafeiyu_lite/feature_mod.py").write_text("def greet(): return 12\n")
@@ -350,6 +359,79 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             self.assertIn("冲突", failed["error"])
             self.assertIn("12", (live/"dafeiyu_lite/feature_mod.py").read_text())
             llm.assert_not_awaited()
+
+    def test_integrity_errors_cannot_be_reported_as_passed(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, author, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live/"runtime")
+            updater.repo_dir = author
+            original = (live/"dafeiyu_lite/web_auth.py").read_bytes()
+            (author/"dafeiyu_lite/web_auth.py").write_text("AUTH_REV = 'changed'\n")
+            report = asyncio.run(updater._verify_staging(run_unit_tests=False))
+            self.assertFalse(report["ok"])
+            self.assertIn("鉴权", report["error_summary"])
+            self.assertEqual((live/"dafeiyu_lite/web_auth.py").read_bytes(), original)
+            (author/"dafeiyu_lite/web_auth.py").write_bytes(original)
+            (author/"tests/test_smoke.py").unlink()
+            (author/"dafeiyu_lite/__init__.py").unlink()
+            report = asyncio.run(updater._verify_staging(run_unit_tests=True))
+            self.assertFalse(report["ok"])
+            self.assertIn("缺少测试", report["error_summary"])
+            self.assertIn("__init__.py", report["error_summary"])
+
+    def test_edits_during_verification_are_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live/"runtime", allow_local_repos=True)
+            (author/"dafeiyu_lite/new.py").write_text("added = True\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "new module"], author)
+            _git(["push", "origin", "main"], author)
+            settings = UpdateSettings(repo_url=str(bare), auto_restart=False)
+
+            async def change_during_tests(**kwargs):
+                (live/"dafeiyu_lite/local.py").write_text("custom = 1\n")
+                return {"ok": True}
+
+            with patch.object(updater, "_verify_staging", side_effect=change_during_tests):
+                result = asyncio.run(updater.run_update(settings))
+            self.assertFalse(result["ok"])
+            self.assertIn("本地代码发生变化", result["error"])
+            self.assertFalse((live/"dafeiyu_lite/new.py").exists())
+            self.assertEqual((live/"dafeiyu_lite/local.py").read_text(), "custom = 1\n")
+            with patch.object(updater, "_auto_deploy_blocker", return_value=""), \
+                    patch.object(updater, "chat_busy", return_value=True):
+                result = asyncio.run(updater.run_update(settings, trigger="auto_schedule"))
+            self.assertTrue(result["ready_to_deploy"])
+            self.assertFalse((live/"dafeiyu_lite/new.py").exists())
+
+    def test_watchdog_recovers_code_and_quarantines_failed_revision(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, _, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live/"runtime")
+            backup = updater._create_live_backup()
+            folder = updater.updater_dir
+            new = live/"dafeiyu_lite/new.py"
+            new.write_text("extra = 1\n")
+            (live/"VERSION").write_text("1.1.0\n")
+            recovery.write_json(updater.manifest_path, {"dafeiyu_lite/new.py": recovery.file_hash(new)})
+            recovery.write_json(folder/"active.json", {"port": 18080, "expected": "1.1.0", "boot": "old",
+                                                       "backup": backup.name})
+            updater._state.update(last_applied_sha="bad_revision", last_remote_sha="bad_revision")
+            updater._save_state()
+            with patch.object(recovery, "poll_health", return_value=False):
+                self.assertEqual(recovery.run_watchdog(live), 0)
+            self.assertFalse(new.exists())
+            self.assertEqual((live/"VERSION").read_text().strip(), "1.0.0")
+            self.assertEqual((live/"data/persona_v2.md").read_text(), "LIVE_CUSTOM_PERSONA")
+            (folder/"restart.request").replace(folder/"active.json")
+            with patch.object(recovery, "poll_health", return_value=True) as health:
+                self.assertEqual(recovery.run_watchdog(live), 0)
+                health.assert_called_once_with(18080, "1.0.0", "old")
+            status = updater.get_snapshot()
+            self.assertEqual(status["status"], "rolled_back")
+            self.assertEqual(status["skipped_sha"], "bad_revision")
+            self.assertEqual(status["history"][0]["action"], "rollback")
 
     def test_environment_and_managed_file_boundary(self):
         for path in ("data/persona_v2.md", "runtime/x", "outside.py", "extensions/.env", "data/stickers/x.jpg"):

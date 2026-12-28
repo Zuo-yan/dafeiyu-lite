@@ -185,6 +185,7 @@ class RuntimeHub:
             webui_host=self.config.webui_host,
             webui_port=self.config.webui_port,
             llm_complete=self._run_self_update_llm,
+            chat_busy=self.limiter.lock.locked,
         )
         self.watch_hub = WatchTaskHub(self.store)
         self.integrations = IntegrationManager(
@@ -567,6 +568,8 @@ class RuntimeHub:
         if not settings.enabled:
             return {"ok": False, "error": "请先开启 GitHub 仓库同步"}
         snap = self.self_updater.get_snapshot(settings)
+        if snap["restart_pending"]:
+            return {"ok": False, "error": "上次部署尚未完成重启，请检查服务状态后再同步"}
         if not expected_sha or expected_sha != snap["last_remote_sha"] or not snap["behind_count"]:
             return {"ok": False, "error": "更新目标已变化，请重新检查远端提交"}
         res = self.self_updater.start_background_update(

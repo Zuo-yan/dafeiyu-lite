@@ -161,7 +161,8 @@ def poll_health(port: int, expected: str, previous_boot: str, timeout: float = 6
         try:
             with opener.open(f"http://127.0.0.1:{port}/api/self-updater/health", timeout=3) as resp:
                 data = json.loads(resp.read(2048))
-                if data.get("version") == expected and data.get("boot") and data["boot"] != previous_boot:
+                if (isinstance(data, dict) and data.get("version") == expected
+                        and isinstance(data.get("boot"), str) and data["boot"] and data["boot"] != previous_boot):
                     return True
         except (OSError, ValueError):
             pass
@@ -191,9 +192,17 @@ def run_watchdog(root: Path) -> int:
             restore_backup(root, folder / "backups" / name, folder / "managed_files.json")
             state.update(skipped_sha=state.get("last_applied_sha"), last_applied_sha="", needs_reclone=True,
                          ready_to_deploy=False, running=False, stage="restarting", status="restarting",
+                         pending_commits=[], last_remote_sha="", behind_count=0, last_verify_report={},
                          last_error="新版本未通过健康检查，已恢复代码并暂停该提交",
                          stage_message="正在重启旧版本", last_checked_at=time.time())
             request.update(recovering=True, expected=(root / "VERSION").read_text().strip())
+            history = state.setdefault("history", [])
+            if history and history[0].get("action") == "deploy" and history[0].get("backup") == name:
+                history[0].update(ok=False, summary="重启健康检查未通过")
+            history.insert(0, {"ts": time.time(), "trigger": "watchdog", "action": "rollback",
+                               "ok": True, "to_version": request["expected"], "backup": name,
+                               "summary": "新版本健康检查失败，已恢复代码快照"})
+            del history[15:]
             write_json(state_path, dict(state, updated_at=time.time()))
             write_json(folder / "restart.request", request)
             return 0

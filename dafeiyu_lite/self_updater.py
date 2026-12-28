@@ -2,7 +2,7 @@
 
 设计原则：
 1. 隔离工作区：所有 git 操作与测试均在 `runtime/updater/repo` 内进行，不要求生产目录有 `.git`，也绝不污染正在运行的服务。
-2. 零额外模型进程：遇到代码冲突或门禁报错时，复用宿主已连接的 LLM 后端逐文件融合与自修，适配 952 MiB 轻量服务器。
+2. 内置控制台和定时任务出现冲突或校验失败即停止，不调用模型改写代码。
 3. 数据绝对保护：永不覆写 `runtime/`、`.venv/`、`.env`、`data/stickers/`、`data/persona_v2.md` 及（默认保护的）`web_auth.py`。
 4. 自愈回滚：部署前自动快照备份（默认保留最近 2 份）；Linux systemd 下通过独立的固定单元重启并轮询健康检查，启动异常自动还原备份并拉起服务。
 """
@@ -319,6 +319,7 @@ class SelfUpdater:
         llm_complete: LLMCompleteFn | None = None,
         allow_local_repos: bool = False,
         unit_test_args: list[str] | None = None,
+        chat_busy: Callable[[], bool] | None = None,
     ) -> None:
         self.app_root = Path(app_root).resolve()
         self.updater_dir = Path(runtime_dir).resolve() / "updater"
@@ -334,6 +335,7 @@ class SelfUpdater:
         self.unit_test_args = list(unit_test_args) if unit_test_args is not None else None
         self._lock = asyncio.Lock()
         self._bg_task: asyncio.Task | None = None
+        self.chat_busy = chat_busy or (lambda: False)
         self.boot_id = secrets.token_hex(12)
         self._started_at = time.time()
         self._state: dict[str, Any] = self._load_state()
@@ -541,8 +543,8 @@ class SelfUpdater:
             raise SelfUpdateError(f"git {' '.join(git_args[:2])} 失败：{detail}")
         return rc, out, err
 
-    def _copy_live_files(self, allow_web_auth_update: bool) -> None:
-        """将当前生产目录受管文件快照进 staging 的 local-live 分支，返回是否产生了新的本地差异提交。"""
+    def _copy_live_files(self, allow_web_auth_update: bool) -> dict[str, str]:
+        """将当前生产目录受管文件快照进 staging 的 local-live 分支，返回实际复制进暂存区的内容指纹。"""
         live_files = _iter_managed_files(self.app_root, allow_web_auth_update=allow_web_auth_update)
         staging_files = _iter_managed_files(self.repo_dir, allow_web_auth_update=allow_web_auth_update)
 
@@ -563,17 +565,19 @@ class SelfUpdater:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(live_path, dst)
 
-    async def _sync_live_into_staging_branch(self, *, allow_web_auth_update: bool) -> bool:
-        await asyncio.to_thread(self._copy_live_files, allow_web_auth_update)
+        return {rel: file_hash(self.repo_dir / rel) for rel in live_files}
+
+    async def _sync_live_into_staging_branch(self, *, allow_web_auth_update: bool) -> dict[str, str]:
+        snapshot = await asyncio.to_thread(self._copy_live_files, allow_web_auth_update)
         _rc, status_out, _err = await self._run_git(["status", "--porcelain"], cwd=self.repo_dir)
         if not status_out.strip():
-            return False
+            return snapshot
         await self._run_git(["add", "-A"], cwd=self.repo_dir)
         await self._run_git(
             ["commit", "-m", f"chore(updater): snapshot live instance v{_read_version_file(self.app_root)}"],
             cwd=self.repo_dir,
         )
-        return True
+        return snapshot
 
     async def _find_best_ancestor_commit(self, branch: str, local_ver: str) -> str:
         """在上游提交历史中寻找最匹配当前线上 VERSION 的共同祖先提交，避免无谓冲突。"""
@@ -653,6 +657,13 @@ class SelfUpdater:
             # 确保 origin/<branch> 指向 FETCH_HEAD
             await self._run_git(["update-ref", f"refs/remotes/origin/{branch}", "FETCH_HEAD"], cwd=self.repo_dir)
 
+        applied = self._state.get("last_applied_sha")
+        if applied:
+            rc, _, _ = await self._run_git(
+                ["merge-base", "--is-ancestor", applied, f"origin/{branch}"], cwd=self.repo_dir, check=False,
+            )
+            if rc:
+                raise SelfUpdateError("上游历史与已部署提交不连续，请核对仓库历史后人工处理")
         self._state["needs_reclone"] = False
         self._state["repo_url"] = git_url
         self._state["repo_slug"] = slug
@@ -912,6 +923,13 @@ class SelfUpdater:
 
         return ai_resolved, used_model
 
+    def _auth_matches(self) -> bool:
+        live, staged = self.app_root / WEB_AUTH_REL_PATH, self.repo_dir / WEB_AUTH_REL_PATH
+        if live.is_symlink() or staged.is_symlink():
+            return False
+        return ((not live.exists() and not staged.exists()) or
+                (live.is_file() and staged.is_file() and file_hash(live) == file_hash(staged)))
+
     async def _verify_staging(self, *, run_unit_tests: bool) -> dict[str, Any]:
         """上线前四重校验门禁：Python 字节码、前端 DOM/CSP/Changelog、Node JS 语法、核心单元测试。"""
         checks: list[dict[str, Any]] = []
@@ -921,12 +939,31 @@ class SelfUpdater:
         required = ("VERSION", "dafeiyu_lite/__init__.py", "dafeiyu_lite/bot.py",
                     "dafeiyu_lite/web_assets/index.html", "dafeiyu_lite/web_assets/styles.css",
                     "dafeiyu_lite/web_assets/app.js", "dafeiyu_lite/web_assets/changelog.json",
-                    "data/persona_v2.example.md", "data/group_reply_schema.json", "data/stickers_manifest.json")
+                    "data/persona_v2.example.md", "data/group_reply_schema.json", "data/stickers_manifest.json",
+                    "dafeiyu_lite/update_recovery.py", "dafeiyu_lite/sticker_seed_v50.json", "extensions/catalog.json")
         missing = [rel for rel in required if (self.app_root / rel).is_file() and not (self.repo_dir / rel).is_file()]
         if missing:
             error_lines.append("缺少必要文件 " + "、".join(missing))
         if run_unit_tests and (self.app_root / "tests").is_dir() and not any((self.repo_dir / "tests").glob("test_*.py")):
             error_lines.append("待部署版本缺少测试")
+        if not self._auth_matches():
+            error_lines.append("登录鉴权模块与部署目录不一致，需人工核对，未覆盖任何文件")
+        init_py = self.repo_dir / "dafeiyu_lite" / "__init__.py"
+        if init_py.is_file():
+            try:
+                module = ast.parse(init_py.read_text(encoding="utf-8"))
+                version = next((n.value.value for n in module.body if isinstance(n, ast.Assign)
+                                and isinstance(n.value, ast.Constant)
+                                and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets)), None)
+                if version != _read_version_file(self.repo_dir):
+                    error_lines.append("程序版本与 VERSION 不一致")
+            except SyntaxError:
+                pass  # 交给 compileall 提供详细行号
+        if error_lines:
+            detail = "；".join(error_lines)
+            return {"ok": False, "checks": [{"name": "integrity", "ok": False, "detail": detail}],
+                    "error_summary": detail}
+
         # 1. Python 字节码全量编译校验
         compile_targets = [
             str(self.repo_dir / p)
@@ -1016,7 +1053,9 @@ class SelfUpdater:
             if not ok:
                 error_lines.append(f"[unit_tests] {last_lines[:1200]}")
 
-        all_ok = all(c["ok"] for c in checks)
+        if not checks:
+            error_lines.append("暂存目录没有可验证的代码")
+        all_ok = not error_lines and all(c["ok"] for c in checks)
         return {
             "ok": all_ok,
             "checks": checks,
@@ -1100,16 +1139,24 @@ class SelfUpdater:
                 pass
         return backup_path
 
-    def _sync_staging_to_live(self, *, backup: Path, removed_paths: list[str]) -> dict[str, int]:
+    def _sync_staging_to_live(self, *, backup: Path, removed_paths: list[str],
+                              expected_live: dict[str, str], expected_candidate: dict[str, str]) -> dict[str, int]:
         """只替换变化的受管文件。失败时按部署前快照恢复，并清理本轮新增文件。"""
         staging = _iter_managed_files(self.repo_dir)
         live = _iter_managed_files(self.app_root)
         fingerprints = {rel: file_hash(src) for rel, src in staging.items()}
+        if fingerprints != expected_candidate:
+            raise SelfUpdateError("校验过程中暂存代码发生变化，请重新验证")
+        if not self._auth_matches():
+            raise SelfUpdateError("登录鉴权模块在校验后发生变化，已停止部署")
+        current = {rel: file_hash(src) for rel, src in live.items()}
+        if current != expected_live:
+            raise SelfUpdateError("校验过程中本地代码发生变化，已保留本地修改，请重新同步")
         written = {}
         removed = 0
         try:
             for rel, src in staging.items():
-                if rel in live and filecmp.cmp(live[rel], src, shallow=False):
+                if current.get(rel) == fingerprints[rel]:
                     continue
                 _sync_file_atomic(src, self.app_root / rel)
                 written[rel] = fingerprints[rel]
@@ -1177,8 +1224,8 @@ class SelfUpdater:
             deployed = False
             try:
                 git_url, slug, branch = await self._ensure_staging_repo(settings)
-                await self._sync_live_into_staging_branch(
-                    allow_web_auth_update=settings.allow_web_auth_update
+                live_snapshot = await self._sync_live_into_staging_branch(
+                    allow_web_auth_update=False
                 )
                 _, pre_merge_sha, _ = await self._run_git(["rev-parse", "HEAD"], cwd=self.repo_dir)
                 pre_merge_sha = pre_merge_sha.strip()
@@ -1258,7 +1305,11 @@ class SelfUpdater:
                     )
 
                 await self._run_git(["merge-base", "--is-ancestor", remote_sha, "HEAD"], cwd=self.repo_dir)
-                _iter_managed_files(self.repo_dir)
+
+                def candidate_snapshot() -> dict[str, str]:
+                    return {rel: file_hash(src) for rel, src in _iter_managed_files(self.repo_dir).items()}
+
+                candidate = await asyncio.to_thread(candidate_snapshot)
                 if _read_version_file(self.repo_dir) != remote_ver:
                     raise SelfUpdateError("合并后版本与目标提交不一致")
                 # 阶段 3：上线前四重校验门禁（不通过时自动触发模型精准自修最多 2 轮）
@@ -1307,8 +1358,10 @@ class SelfUpdater:
                             ["commit", "-m", f"fix(updater): AI auto-repair round {repair_rounds}"],
                             cwd=self.repo_dir,
                         )
+                    candidate = await asyncio.to_thread(candidate_snapshot)
                     verify = await self._verify_staging(run_unit_tests=settings.run_unit_tests)
 
+                self._state["last_verify_report"] = verify
                 if not verify["ok"]:
                     raise SelfUpdateError(f"上线前门禁校验未通过，已拦截本次部署：\n{verify['error_summary'][:1000]}")
 
@@ -1326,16 +1379,23 @@ class SelfUpdater:
                 self._state["last_ai_resolved_files"] = ai_resolved
                 self._state["last_ai_model"] = used_model
                 self._state["last_run_summary"] = summary_text
-                self._state["last_verify_report"] = verify
+
+                # 测试可能持续几分钟，期间开始的聊天不能被自动重启打断。
+                deferred = scheduled and apply_deploy and self.chat_busy()
+                if deferred:
+                    apply_deploy = False
 
                 if not apply_deploy:
+                    if await asyncio.to_thread(candidate_snapshot) != candidate:
+                        raise SelfUpdateError("校验过程中暂存代码发生变化，请重新验证")
                     # 半自动确认模式：暂存区 merge-candidate 已合并验收完毕，切回 local-live 等待确认部署
                     await self._run_git(["checkout", "local-live"], cwd=self.repo_dir, check=False)
                     self._state["running"] = False
                     self._state["ready_to_deploy"] = True
                     self._set_stage(
                         "ready_to_deploy",
-                        f"已预合并 v{new_ver} 并通过全部校验门禁，等待确认部署",
+                        (f"v{new_ver} 已通过校验，聊天进行中，下次空闲巡检再部署" if deferred else
+                         f"已预合并 v{new_ver} 并通过全部校验门禁，等待确认部署"),
                         status="ready_to_deploy",
                     )
                     self._append_history({
@@ -1380,6 +1440,7 @@ class SelfUpdater:
                 backup_path = await asyncio.to_thread(self._create_live_backup, max_backups=settings.max_backups)
                 sync_stats = await asyncio.to_thread(
                     self._sync_staging_to_live, backup=backup_path, removed_paths=deleted.split("\0"),
+                    expected_live=live_snapshot, expected_candidate=candidate,
                 )
                 deployed = True
                 await self._run_git(["checkout", "-B", "local-live", "merge-candidate"], cwd=self.repo_dir)

@@ -41,7 +41,7 @@ sudo bash deploy/install.sh --user ubuntu --dir /opt/dafeiyu-lite
 - 安装 `systemd` 服务 `/etc/systemd/system/dafeiyu-lite.service` 与内存护栏 drop-in `/etc/systemd/system/dafeiyu-lite.service.d/50-memory.conf`。
 
 - 控制台「系统更新」内置 GitHub 同步，默认每 6 小时检查一次，可切换为确认后部署、手动模式或关闭。旧扩展的显式设置会保留。请仅配置受信任的仓库和分支，部署会运行其中的代码和测试。
-- 自动部署需要 Git、Node.js 及此安装器提供的 systemd 更新单元。旧安装未配置重启与健康检查时，定时任务仅检查更新。安装器会启用 `dafeiyu-lite-update.path`，新版本未通过启动检查时尝试恢复代码快照。代码回滚不恢复数据库，升级前请单独备份运行数据。
+- 自动部署需要 Git、Node.js 及此安装器提供的 systemd 更新单元。旧安装未配置重启与健康检查时，定时任务仅检查更新。安装器会启用 `dafeiyu-lite-update.path`，新版本未通过启动检查时尝试恢复代码快照。代码回滚不恢复数据库，升级前请单独备份运行数据。上游历史不连续、登录鉴权模块摘要不一致、缺少必要文件、验证期间代码变化时会中止同步。若验证结束时有聊天在进行，定时部署会留到下次巡检。
 
 首次安装后，编辑环境配置文件并填入 QQ 凭据：
 

@@ -6473,8 +6473,9 @@ function renderSelfUpdaterPanel(snap) {
   };
   const [stLabel, stCls] = snap.enabled ? (statusMap[st] || [st, '']) : ['已关闭', ''];
   const disabled = running || !snap.enabled || !snap.git_available;
-  const canDeploy = !disabled && behind > 0 && !!snap.last_remote_sha;
-  const reason = snap.enabled && snap.sync_mode === 'auto' ? snap.auto_deploy_blocker : '';
+  const canDeploy = !disabled && !snap.restart_pending && behind > 0 && !!snap.last_remote_sha;
+  const reason = snap.restart_pending && !running ? '请先完成服务重启并确认运行状态，再继续部署。'
+    : snap.enabled && snap.sync_mode === 'auto' ? snap.auto_deploy_blocker : '';
   const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'lijial74-sudo/-';
   const branchLabel = snap.configured_branch || snap.branch || 'main';
   const localVer = snap.local_version || '--';
