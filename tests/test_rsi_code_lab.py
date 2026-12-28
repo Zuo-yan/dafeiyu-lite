@@ -725,6 +725,14 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["max_rounds"], 4)
                 self.assertEqual(saved["llm_timeout_sec"], 30)
                 self.assertFalse(saved["save_local_branch"])
+                self.assertEqual(st["ledger"]["activation_limit"], 4)
+                for bad in ("false", 0, None):
+                    response = await client.post("/api/rsi/settings", json={"enabled": bad})
+                    self.assertEqual(response.status, 400)
+                for count in ("3", True, 0, 4):
+                    response = await client.post("/api/rsi/proposals/generate", json={"max_proposals": count})
+                    self.assertEqual(response.status, 400)
+                self.assertFalse(server.rsi_service.is_running())
 
                 # 3) 总开关关闭时禁止启动实测；静态体检与候选 Diff 路径穿越防护均正常
                 r_run_blocked = await client.post("/api/rsi/run", json={"ticket_id": st["tickets"][0]["ticket_id"]})
@@ -750,6 +758,14 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 r_diff = await client.get("/api/rsi/candidates/cand_demo_1/diff")
                 self.assertEqual(r_diff.status, 200)
                 self.assertIn("+++ b/x.py", (await r_diff.json())["diff"])
+
+                from dafeiyu_lite.rsi import PatrolLock
+                with PatrolLock(server.rsi_service.out_dir / "patrol.lock"):
+                    busy = await client.delete("/api/rsi/candidates/cand_demo_1")
+                    self.assertEqual(busy.status, 409)
+                    self.assertTrue((cand_dir / "cand_demo_1.diff").exists())
+                    response = await client.post("/api/rsi/settings", json={"enabled": True})
+                    self.assertEqual(response.status, 409)
 
                 r_del = await client.delete("/api/rsi/candidates/cand_demo_1")
                 self.assertEqual(r_del.status, 200)

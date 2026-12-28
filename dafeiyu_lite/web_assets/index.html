@@ -2485,7 +2485,7 @@
           <div class="card-header">
             <div>
               <h2 id="rsi-card-title" class="card-title">Code-RSI 递归自我改进</h2>
-              <p id="rsi-summary" class="card-desc">正在读取自我改进模式与 24 小时巡检状态…</p>
+              <p id="rsi-summary" class="card-desc">正在读取自我改进模式与巡检状态…</p>
             </div>
             <label class="toggle-switch">
               <input id="rsi-enabled" type="checkbox" role="switch" aria-label="启用递归自我改进" disabled>
@@ -2534,8 +2534,8 @@
                   <input id="rsi-test-timeout" class="input tabular" type="number" min="30" max="240" step="10" value="90" required>
                 </label>
                 <div class="updater-wide updater-flags">
-                  <label class="mem-pin-check"><input type="checkbox" id="rsi-collect-chat" checked>自动从主人聊天中收集 Bug 反馈、功能愿望与改进建议（仅收主人发言，防群聊注入）</label>
-                  <label class="mem-pin-check"><input type="checkbox" id="rsi-save-branch" checked>高级沙箱 7 门禁通过后同时写入本地 <code>rsi-candidate/*</code> 候选分支（绝不自动 push）</label>
+                  <label class="mem-pin-check"><input type="checkbox" id="rsi-collect-chat" checked>收集允许保存的聊天建议。默认仅收主人发言，每轮只使用一个会话，拒绝记录和临时试聊的内容会跳过。</label>
+                  <label class="mem-pin-check"><input type="checkbox" id="rsi-save-branch" checked>高级实验通过后保存到本地 <code>rsi-candidate/*</code> 分支。模拟故障只生成报告，不自动推送。</label>
                 </div>
                 <div class="updater-wide">
                   <p class="card-desc">安全红线（不可自改受保护路径）：</p>
@@ -2596,7 +2596,7 @@
           <div class="card-header">
             <div>
               <h2 id="rsi-advanced-title" class="card-title">沙箱基准实验与账本审计</h2>
-              <p class="card-desc">可选运行冻结基准任务单、审阅 7 门禁候选 Diff 与静态代码体检信号</p>
+                <p class="card-desc">实验单可包含隐藏用例和性能基准。有限提案采用单独的回归审批流程。</p>
             </div>
           </div>
 

@@ -20,6 +20,8 @@ from typing import Any
 
 from .models import CandidateRecord, CandidateState, MetaPolicy, RollbackOperation
 
+DEFAULT_ACTIVATION_LIMIT = 4
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta_policies (
     policy_id TEXT PRIMARY KEY,
@@ -108,7 +110,7 @@ class ActivationRejected(ValueError):
 class RsiLedger:
     """SQLite Code-RSI 事务账本。"""
 
-    def __init__(self, db_path: Path, *, max_activations_per_24h: int = 4) -> None:
+    def __init__(self, db_path: Path, *, max_activations_per_24h: int = DEFAULT_ACTIVATION_LIMIT) -> None:
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.max_activations_per_24h = max(1, int(max_activations_per_24h))
@@ -116,10 +118,14 @@ class RsiLedger:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            return conn
+        except sqlite3.Error:
+            conn.close()
+            raise
 
     def _init_db(self) -> None:
         with closing(self._connect()) as conn:

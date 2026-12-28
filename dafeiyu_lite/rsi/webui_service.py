@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import sys
 import time
 from contextlib import nullcontext
@@ -27,7 +28,7 @@ from .agy_provider import AgyAcpPatchProvider, resolve_best_rsi_model
 from .deployment import APPROVABLE, recover_interrupted
 from .feedback import RsiFeedbackStore, infer_hint_files, safe_feedback_text
 from .guardrails import RSI_PROTECTED_PREFIXES
-from .ledger import RsiLedger
+from .ledger import DEFAULT_ACTIVATION_LIMIT, RsiLedger
 from .models import ProblemTicket
 from .patrol import PatrolLock, PatrolLockError, _git_meta, run_rsi_patrol
 from .proposals import (
@@ -67,7 +68,7 @@ def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
         return default
     try:
         num = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, num))
 
@@ -79,18 +80,17 @@ def normalize_rsi_settings(raw: dict[str, Any] | None, current: dict[str, Any] |
     if not isinstance(raw, dict):
         return base
 
-    if "enabled" in raw:
-        base["enabled"] = bool(raw["enabled"])
+    for key in ("enabled", "collect_from_chat", "owner_only_feedback", "save_local_branch"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise ValueError(f"{key} 必须是布尔值")
+            base[key] = raw[key]
     if "mode" in raw:
         m = str(raw["mode"] or "limited").strip().lower()
         if m in _VALID_MODES:
             base["mode"] = m
     if "interval_hours" in raw:
         base["interval_hours"] = _clamp_int(raw["interval_hours"], int(base["interval_hours"]), 24, 168)
-    if "collect_from_chat" in raw:
-        base["collect_from_chat"] = bool(raw["collect_from_chat"])
-    if "owner_only_feedback" in raw:
-        base["owner_only_feedback"] = bool(raw["owner_only_feedback"])
     if "meta_policy_id" in raw:
         pid = str(raw["meta_policy_id"] or "").strip()
         if pid in BUILTIN_META_POLICIES:
@@ -108,8 +108,6 @@ def normalize_rsi_settings(raw: dict[str, Any] | None, current: dict[str, Any] |
         base["llm_timeout_sec"] = _clamp_int(raw["llm_timeout_sec"], int(base["llm_timeout_sec"]), 30, 300)
     if "test_timeout_sec" in raw:
         base["test_timeout_sec"] = _clamp_int(raw["test_timeout_sec"], int(base["test_timeout_sec"]), 30, 240)
-    if "save_local_branch" in raw:
-        base["save_local_branch"] = bool(raw["save_local_branch"])
     return base
 
 
@@ -118,9 +116,11 @@ def load_rsi_settings_file(path: Path) -> dict[str, Any]:
         return default_rsi_settings()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return normalize_rsi_settings(raw if isinstance(raw, dict) else {})
-    except Exception:
-        return default_rsi_settings()
+        if not isinstance(raw, dict):
+            raise ValueError("配置文件格式错误")
+        return normalize_rsi_settings(raw)
+    except (OSError, ValueError):
+        return dict(default_rsi_settings(), enabled=False, collect_from_chat=False)
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -186,7 +186,7 @@ class RsiWebService:
         self.settings_path = self.out_dir / "settings.json"
         self.proposal_store = RsiProposalStore(self.out_dir)
         self.feedback_store = RsiFeedbackStore(self.out_dir)
-        self._active_task: asyncio.Task[None] | None = None
+        self._active_task: asyncio.Task | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
         self._active_meta: dict[str, Any] = {}
         self._last_error: str = ""
@@ -197,7 +197,7 @@ class RsiWebService:
                 recover_interrupted(self.proposal_store, self.repo_root, RsiLedger(self.db_path))
             except PatrolLockError:
                 self._last_error = "其他自我改进任务正在运行"
-            except (OSError, ValueError):
+            except (OSError, ValueError, sqlite3.Error):
                 self._last_error = "上次提案状态无法读取，请核对本地数据"
 
     def load_settings(self) -> dict[str, Any]:
@@ -275,6 +275,14 @@ class RsiWebService:
         if due and now >= due:
             self.start_limited_proposal_cycle(source="daily_24h")
 
+    def _require_enabled(self) -> dict[str, Any]:
+        settings = self.load_settings()
+        if not settings["enabled"]:
+            raise ValueError("有限自我改进已暂停，请先开启")
+        if self._reconcile_restart().get("state") == "recovery_failed":
+            raise ValueError("上次重启健康检查未通过，请先确认服务已恢复")
+        return settings
+
     def start_scheduler(self) -> None:
         """启动轻量 24 小时周期调度器（每 15 分钟检查一次是否满 24h，绝不阻塞主对话）。"""
         if self._scheduler_task is not None and not self._scheduler_task.done():
@@ -350,6 +358,7 @@ class RsiWebService:
                     "rationale": str(data.get("rationale") or ""),
                     "benchmark": data.get("benchmark"),
                     "local_branch": str(data.get("local_branch") or ""),
+                    "branch_note": str(data.get("branch_note") or ""),
                     "created_at": float(data.get("created_at") or meta_path.stat().st_mtime),
                 }
             )
@@ -378,7 +387,8 @@ class RsiWebService:
         except Exception:
             return {
                 "experiments_count": 0,
-                "activations_24h": 0,
+                "activations_24h": None,
+                "error": "无法读取激活账本，已暂停审批",
                 "m0_stats": {},
                 "m1_stats": {},
                 "recent_experiments": [],
@@ -393,12 +403,17 @@ class RsiWebService:
         findings_list = findings_raw.get("findings") if isinstance(findings_raw.get("findings"), list) else []
         candidates = self._list_candidates()
         ledger = self._ledger_summary()
+        ledger["activation_limit"] = DEFAULT_ACTIVATION_LIMIT
         proposals = [p.to_dict(include_diff=True) for p in self.proposal_store.list_proposals()]
         feedback_items = [x.to_dict() for x in self.feedback_store.list_items()]
         cycle = self.proposal_store.load_cycle_state()
         next_cycle_at = self.proposal_store.due_at(cycle, settings["interval_hours"]) if settings["enabled"] else 0.0
 
         tickets, overlays = load_available_tickets(self.repo_root, suite="all")
+        for candidate in candidates:
+            candidate["simulation"] = candidate["ticket_id"] in overlays
+        for experiment in ledger["recent_experiments"]:
+            experiment["simulation"] = bool(experiment["summary"].get("simulation", experiment["ticket_id"] in overlays))
         ticket_items = [
             {
                 "ticket_id": t.ticket_id,
@@ -507,21 +522,18 @@ class RsiWebService:
         self._last_error = ""
         settings = self.load_settings()
         policy = BUILTIN_META_POLICIES.get(settings["meta_policy_id"]) or BUILTIN_META_POLICIES["m1_structured_surgical"]
-        summary = await run_rsi_patrol(
-            repo_root=self.repo_root,
-            out_dir=self.out_dir,
-            db_path=self.db_path,
-            tickets=(),
-            provider=None,
-            meta_policy=policy,
+        self._active_meta = {"mode": "scan", "started_at": time.time(), "label": "正在运行静态体检…"}
+        self._active_task = asyncio.create_task(
+            run_rsi_patrol(repo_root=self.repo_root, out_dir=self.out_dir, db_path=self.db_path,
+                           tickets=(), provider=None, meta_policy=policy),
+            name="rsi_scan",
         )
+        summary = await asyncio.shield(self._active_task)
         return {"ok": True, "summary": summary.to_dict(), "status": self.get_status()}
 
     def start_limited_proposal_cycle(self, *, source: str = "manual", max_proposals: int = 3) -> dict[str, Any]:
         """启动一轮「有限自我改进」分析任务（默认用最强模型 Neon-High 生成 1~3 条人话待审提案）。"""
-        settings = self.load_settings()
-        if not settings["enabled"]:
-            raise ValueError("递归自我改进总开关当前已关闭，请先开启。")
+        settings = self._require_enabled()
         if self.is_running():
             raise PatrolLockError("已有正在运行的自我改进任务，请等待本轮完成。")
 
@@ -597,6 +609,8 @@ class RsiWebService:
             raise PatrolLockError("当前正在处理其他任务，请稍后重试")
         if not rollback and health.get("state") == "recovery_failed":
             raise ValueError("上次重启健康检查未通过，请先确认服务已恢复")
+        if not rollback and self._ledger_summary().get("error"):
+            raise ValueError("激活账本暂时无法读取，已停止本次审批")
         settings = self.load_settings()
         if not rollback and not settings["enabled"]:
             raise ValueError("有限自我改进已暂停，不能批准上线")
@@ -665,9 +679,7 @@ class RsiWebService:
         max_rounds: int | None = None,
         save_local_branch: bool | None = None,
     ) -> dict[str, Any]:
-        settings = self.load_settings()
-        if not settings["enabled"]:
-            raise ValueError("递归自我改进总开关当前已关闭，请先开启后再发起沙箱实测。")
+        settings = self._require_enabled()
         if self.is_running():
             raise PatrolLockError("已有正在执行的沙箱任务，请等待本轮完成。")
 
@@ -736,14 +748,17 @@ class RsiWebService:
         return diff_path.read_text(encoding="utf-8", errors="replace")
 
     def delete_candidate(self, candidate_id: str) -> bool:
+        if self.is_running():
+            raise PatrolLockError("当前有任务运行中，请稍后再清理")
         cid = str(candidate_id or "").strip()
         if not _SAFE_CANDIDATE_ID_RE.fullmatch(cid):
             raise ValueError("非法候选补丁 ID")
         cand_root = (self.out_dir / "candidates").resolve()
         removed = False
-        for ext in (".json", ".diff"):
-            target = (cand_root / f"{cid}{ext}").resolve()
-            if target.parent == cand_root and target.is_file():
-                target.unlink(missing_ok=True)
-                removed = True
+        with PatrolLock(self.out_dir / "patrol.lock"):
+            for ext in (".json", ".diff"):
+                target = cand_root / f"{cid}{ext}"
+                if not target.is_symlink() and target.is_file():
+                    target.unlink(missing_ok=True)
+                    removed = True
         return removed

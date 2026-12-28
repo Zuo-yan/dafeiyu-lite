@@ -1232,6 +1232,8 @@ class WebUIServer:
         try:
             updated = self.rsi_service.save_settings(body)
             return web.json_response({"ok": True, "settings": updated, "status": self.rsi_service.get_status()})
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
         except ValueError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
 
@@ -1239,9 +1241,10 @@ class WebUIServer:
         try:
             body = await request.json()
         except Exception:
-            body = {}
-        max_props = int(body.get("max_proposals") or 3) if isinstance(body, dict) else 3
-        max_props = max(1, min(3, max_props))
+            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+        max_props = body.get("max_proposals", 3) if isinstance(body, dict) else None
+        if type(max_props) is not int or not 1 <= max_props <= 3:
+            return web.json_response({"ok": False, "error": "提案数须为 1 到 3 的整数"}, status=400)
         try:
             res = self.rsi_service.start_limited_proposal_cycle(source="manual", max_proposals=max_props)
             return web.json_response({**res, "status": self.rsi_service.get_status()})
@@ -1256,7 +1259,7 @@ class WebUIServer:
         pid = request.match_info.get("pid", "")
         try:
             res = await self.rsi_service.approve_and_deploy_proposal(pid)
-            return web.json_response(res)
+            return web.json_response(res, status=200 if res["ok"] else 422)
         except PatrolLockError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=409)
         except FileNotFoundError as err:
@@ -1271,6 +1274,8 @@ class WebUIServer:
         try:
             res = self.rsi_service.dismiss_proposal(pid)
             return web.json_response(res)
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
         except FileNotFoundError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=404)
         except ValueError as err:
@@ -1368,6 +1373,8 @@ class WebUIServer:
             if not removed:
                 return web.json_response({"ok": False, "error": "候选补丁不存在"}, status=404)
             return web.json_response({"ok": True, "status": self.rsi_service.get_status()})
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
         except ValueError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
 
@@ -1948,160 +1955,6 @@ class WebUIServer:
             return web.json_response({"ok": True, **result})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
-
-    # ==================== Code-RSI 递归自我改进控制台 API ====================
-
-    async def _handle_rsi_status(self, _request: web.Request) -> web.Response:
-        return web.json_response(self.rsi_service.get_status())
-
-    async def _handle_rsi_settings(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
-        try:
-            updated = self.rsi_service.save_settings(body)
-            return web.json_response({"ok": True, "settings": updated, "status": self.rsi_service.get_status()})
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-
-    async def _handle_rsi_proposals_generate(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        max_props = int(body.get("max_proposals") or 3) if isinstance(body, dict) else 3
-        max_props = max(1, min(3, max_props))
-        try:
-            res = self.rsi_service.start_limited_proposal_cycle(source="manual", max_proposals=max_props)
-            return web.json_response({**res, "status": self.rsi_service.get_status()})
-        except PatrolLockError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=409)
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-        except Exception as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
-
-    async def _handle_rsi_proposal_approve(self, request: web.Request) -> web.Response:
-        pid = request.match_info.get("pid", "")
-        try:
-            res = await self.rsi_service.approve_and_deploy_proposal(pid)
-            return web.json_response(res)
-        except PatrolLockError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=409)
-        except FileNotFoundError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=404)
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-        except Exception as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
-
-    async def _handle_rsi_proposal_dismiss(self, request: web.Request) -> web.Response:
-        pid = request.match_info.get("pid", "")
-        try:
-            res = self.rsi_service.dismiss_proposal(pid)
-            return web.json_response(res)
-        except FileNotFoundError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=404)
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-
-    async def _handle_rsi_proposal_rollback(self, request: web.Request) -> web.Response:
-        pid = request.match_info.get("pid", "")
-        try:
-            res = await self.rsi_service.rollback_deployed_proposal(pid)
-            return web.json_response(res)
-        except PatrolLockError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=409)
-        except FileNotFoundError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=404)
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-        except Exception as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
-
-    async def _handle_rsi_feedback_add(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
-        try:
-            res = self.rsi_service.add_manual_feedback(
-                text=str(body.get("text") or ""),
-                category=str(body.get("category") or "improvement"),
-            )
-            return web.json_response(res)
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-
-    async def _handle_rsi_feedback_ignore(self, request: web.Request) -> web.Response:
-        fid = request.match_info.get("fid", "")
-        try:
-            res = self.rsi_service.ignore_feedback(fid)
-            return web.json_response(res)
-        except FileNotFoundError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=404)
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-
-    async def _handle_rsi_scan(self, _request: web.Request) -> web.Response:
-        try:
-            res = await self.rsi_service.trigger_scan()
-            return web.json_response(res)
-        except PatrolLockError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=409)
-        except Exception as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
-
-    async def _handle_rsi_run(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        if not isinstance(body, dict):
-            return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
-        ticket_id = str(body.get("ticket_id") or "").strip()
-        if not ticket_id:
-            return web.json_response({"ok": False, "error": "请选择要运行的实验任务单"}, status=400)
-        try:
-            res = self.rsi_service.start_live_run(
-                ticket_id=ticket_id,
-                model_id=str(body.get("model_id") or ""),
-                policy_id=str(body.get("policy_id") or ""),
-                max_rounds=body.get("max_rounds"),
-                save_local_branch=body.get("save_local_branch"),
-            )
-            return web.json_response({**res, "status": self.rsi_service.get_status()})
-        except PatrolLockError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=409)
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-        except Exception as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
-
-    async def _handle_rsi_candidate_diff(self, request: web.Request) -> web.Response:
-        cid = request.match_info.get("cid", "")
-        try:
-            diff_text = self.rsi_service.get_candidate_diff(cid)
-            return web.json_response({"ok": True, "candidate_id": cid, "diff": diff_text})
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
-        except FileNotFoundError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=404)
-
-    async def _handle_rsi_candidate_delete(self, request: web.Request) -> web.Response:
-        cid = request.match_info.get("cid", "")
-        try:
-            removed = self.rsi_service.delete_candidate(cid)
-            if not removed:
-                return web.json_response({"ok": False, "error": "候选补丁不存在"}, status=404)
-            return web.json_response({"ok": True, "status": self.rsi_service.get_status()})
-        except ValueError as err:
-            return web.json_response({"ok": False, "error": str(err)}, status=400)
 
 
 async def _serve_standalone(port: int) -> None:

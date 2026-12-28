@@ -262,6 +262,23 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("tests.test_quota_parsing", tests)
         self.assertFalse(infer_regression_tests([CALC, "dafeiyu_lite/untested.py"], self.repo))
 
+    async def test_corrupt_ledger_or_settings_never_silently_enable_approval(self):
+        pid = await self.propose()
+        self.service.settings_path.write_text('{"enabled":"false"}', encoding="utf-8")
+        self.assertFalse(self.service.load_settings()["enabled"])
+        self.assertFalse(self.service.load_settings()["collect_from_chat"])
+        with self.assertRaises(ValueError):
+            await self.approve(pid)
+        self.service.save_settings({"enabled": True})
+        self.service.db_path.write_bytes(b"not a database")
+        summary = self.service.get_status()["ledger"]
+        self.assertTrue(summary["error"])
+        self.assertIsNone(summary["activations_24h"])
+        with self.assertRaisesRegex(ValueError, "账本"):
+            await self.approve(pid)
+        self.assertIn("return 0", self.target.read_text())
+        self.assertEqual(self.store.get(pid).status, "pending_review")
+
     async def test_first_cycle_persists_across_boot_and_obeys_pause(self):
         start = 1_700_000_000
         with patch("dafeiyu_lite.rsi.webui_service.time", SimpleNamespace(time=lambda: start)):

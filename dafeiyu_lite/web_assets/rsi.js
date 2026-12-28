@@ -14,9 +14,10 @@ window.FishRsiLab = (() => {
     pending_review: ['待你确认', 'badge gemini'],
     testing: ['沙箱测试中', 'badge warn'],
     test_failed: ['测试未通过', 'badge err'],
-    deployed: ['已测试上线', 'badge ok'],
+    deployed: ['已应用', 'badge ok'],
     dismissed: ['已忽略', 'badge'],
     rolled_back: ['已回滚', 'badge warn'],
+    recovery_failed: ['恢复待核实', 'badge err'],
   };
 
   const TYPE_BADGE_CLS = {
@@ -94,11 +95,11 @@ window.FishRsiLab = (() => {
     const s = data.settings || {};
     const enabledEl = $('rsi-enabled');
     if (enabledEl) {
-      enabledEl.disabled = false;
+      enabledEl.disabled = !!data.running || !!busyProposalId;
       enabledEl.checked = !!s.enabled;
     }
     const fields = $('rsi-fields');
-    if (fields) fields.disabled = false;
+    if (fields) fields.disabled = !!data.running || !!busyProposalId;
 
     if ($('rsi-interval-hours')) $('rsi-interval-hours').value = String(s.interval_hours ?? 24);
 
@@ -150,7 +151,7 @@ window.FishRsiLab = (() => {
           const opt = document.createElement('option');
           opt.value = t.ticket_id;
           const tag = t.has_benchmark ? `性能 ≥${Number(t.min_speedup_ratio || 1).toFixed(2)}x` : t.category;
-          opt.textContent = `[${tag}] ${t.ticket_id} · ${t.title}`;
+          opt.textContent = `[${t.simulation ? "模拟故障" : tag}] ${t.ticket_id} · ${t.title}`;
           ticketSel.append(opt);
         }
         if (prev && tickets.some(t => t.ticket_id === prev)) {
@@ -168,25 +169,39 @@ window.FishRsiLab = (() => {
       const head = data.git_head || '-';
       summaryEl.textContent = data.running
         ? (data.active_task?.label || `任务运行中（模型 ${data.active_task?.model_id || '-'}）`)
-        : `分支 ${branch} @ ${head} · 默认最强模型 ${data.resolved_model || 'gemini-4-neon-high'} · 每 ${cycle.interval_hours || 24} 小时有限巡检`;
+        : `分支 ${branch} @ ${head} · ${data.settings?.enabled ? "每 " + cycle.interval_hours + " 小时巡检" : "已暂停巡检"}`;
     }
 
     const panel = $('rsi-status-panel');
     if (!panel) return;
     panel.replaceChildren();
 
-    const stageBar = el('div', 'updater-stage-bar' + (data.running ? ' is-running' : (data.last_error ? ' is-error' : '')));
-    if (data.running && data.active_task) {
-      stageBar.textContent = data.active_task.label || `正在运行任务（模型 ${data.active_task.model_id || '-'}）…`;
-    } else if (data.last_error) {
-      stageBar.textContent = `最近一次运行提示：${data.last_error}`;
+    const restart = data.restart || {};
+    const checking = ['restarting', 'recovering'].includes(restart.state);
+    const problem = data.ledger?.error || data.last_error || cycle.last_cycle_error;
+    const stageBar = el('div', 'updater-stage-bar');
+    stageBar.classList.toggle('is-running', !!data.running);
+    stageBar.classList.toggle('is-error', !!problem && !data.running);
+    if (checking) {
+      stageBar.textContent = restart.message;
+    } else if (data.running) {
+      stageBar.textContent = data.active_task?.label || '任务正在运行…';
+    } else if (problem) {
+      stageBar.textContent = problem;
+    } else if (!data.settings?.enabled) {
+      stageBar.textContent = '已暂停提案生成、聊天收集和上线。仍可检查备份并撤回已应用的提案。';
     } else if (cycle.last_cycle_at) {
-      const nextText = cycle.next_cycle_at ? ` · 下次自动改进：${fmtTs(cycle.next_cycle_at)}` : '';
-      stageBar.textContent = `最近一轮有限自我改进：${fmtTs(cycle.last_cycle_at)}（生成 ${cycle.last_cycle_generated || 0} 条待确认方案）${nextText}`;
+      stageBar.textContent = `最近巡检 ${fmtTs(cycle.last_cycle_at)}，生成 ${cycle.last_cycle_generated || 0} 条方案。`;
     } else {
-      stageBar.textContent = '有限自我改进已就绪：日常聊天会自动收集你的改进要求，你也可以在右侧直接提建议，点击「立即进行改进」即可生成方案。';
+      stageBar.textContent = '可手动生成方案，也可以等待首次自动巡检。';
+    }
+    if (!data.running && cycle.next_cycle_at && restart.state !== 'recovery_failed') {
+      stageBar.textContent += ` 计划巡检时间 ${fmtTs(cycle.next_cycle_at)}`;
     }
     panel.append(stageBar);
+    if (!checking && restart.message) {
+      panel.append(el('p', restart.state === 'recovery_failed' ? 'updater-error-box' : 'muted', restart.message));
+    }
 
     const grid = el('div', 'updater-status-grid');
     const pendingCnt = cycle.pending_count ?? 0;
@@ -196,7 +211,8 @@ window.FishRsiLab = (() => {
     const kpis = [
       ['待处理建议/问题', `${fbPendingCnt} 条`],
       ['待你确认方案', `${pendingCnt} 条`],
-      ['已测试上线', `${deployedCnt} 条`],
+      ['已应用', `${deployedCnt} 条`],
+      ['近 24 小时激活', data.ledger?.error ? '读取失败' : `${data.ledger?.activations_24h ?? 0} / ${data.ledger?.activation_limit ?? '—'}`],
       ['当前推理模型', data.resolved_model || 'gemini-4-neon-high'],
     ];
     for (const [label, value] of kpis) {
@@ -210,9 +226,9 @@ window.FishRsiLab = (() => {
     const btnScan = $('btn-rsi-scan');
     const btnRun = $('btn-rsi-run');
     const disabledAll = !!data.running || !!busyProposalId;
-    if (btnPropose) btnPropose.disabled = disabledAll || !data.settings?.enabled;
+    if (btnPropose) btnPropose.disabled = disabledAll || !data.settings?.enabled || restart.state === 'recovery_failed';
     if (btnScan) btnScan.disabled = disabledAll;
-    if (btnRun) btnRun.disabled = disabledAll || !data.settings?.enabled || !(data.tickets || []).length;
+    if (btnRun) btnRun.disabled = disabledAll || !data.settings?.enabled || !(data.tickets || []).length || restart.state === 'recovery_failed';
 
     const guardList = $('rsi-protected-chips');
     if (guardList) {
@@ -230,7 +246,7 @@ window.FishRsiLab = (() => {
 
     const all = data.proposals || [];
     const filtered = all.filter(p => {
-      if (proposalFilter === 'pending') return p.status === 'pending_review' || p.status === 'testing' || p.status === 'test_failed';
+      if (proposalFilter === 'pending') return ['pending_review', 'testing', 'test_failed', 'recovery_failed'].includes(p.status);
       if (proposalFilter === 'deployed') return p.status === 'deployed' || p.status === 'rolled_back';
       return true;
     });
@@ -286,10 +302,20 @@ window.FishRsiLab = (() => {
       card.append(explain);
 
       if (p.test_summary) {
-        const isErr = p.status === 'test_failed';
+        const isErr = ['test_failed', 'recovery_failed'].includes(p.status);
         const isOk = p.status === 'deployed';
         const noteCls = isErr ? 'updater-error-box' : (isOk ? 'rsi-test-ok-box' : 'updater-summary-line');
         card.append(el('div', noteCls, p.test_summary));
+      }
+
+      if (p.test_checks?.length) {
+        const checks = el('details', 'updater-options');
+        checks.append(el('summary', '', '验证详情'));
+        for (const test of p.test_checks) {
+          checks.append(el('p', test.ok ? 'muted' : 'updater-error-box',
+            `${test.ok ? '通过' : '未通过'} · ${test.name} ${test.detail || ''}`));
+        }
+        card.append(checks);
       }
 
       const foot = el('div', 'row-between rsi-proposal-foot');
@@ -303,12 +329,15 @@ window.FishRsiLab = (() => {
       if (p.status === 'pending_review' || p.status === 'test_failed') {
         const approveBtn = el('button', 'btn btn-primary btn-sm', isBusy ? '沙箱测试中…' : (p.status === 'test_failed' ? '重试测试并上线' : '同意并测试上线'));
         approveBtn.type = 'button';
-        approveBtn.disabled = !!busyProposalId || !!data.running;
-        approveBtn.addEventListener('click', () => approveProposal(p));
+        const blocked = !data.settings?.enabled || data.restart?.state === 'recovery_failed'
+          || !!data.ledger?.error || (data.proposals || []).some(item => item.status === 'recovery_failed');
+        approveBtn.disabled = !!busyProposalId || !!data.running || blocked;
+        if (blocked) approveBtn.title = '请先启用有限自我改进，并确认账本和恢复状态正常';
+        approveBtn.addEventListener('click', () => changeProposal(p, false));
 
         const dismissBtn = el('button', 'btn btn-ghost btn-sm', '忽略');
         dismissBtn.type = 'button';
-        dismissBtn.disabled = !!busyProposalId;
+        dismissBtn.disabled = !!busyProposalId || !!data.running;
         dismissBtn.addEventListener('click', () => dismissProposal(p.proposal_id));
 
         actions.append(approveBtn, dismissBtn);
@@ -316,7 +345,7 @@ window.FishRsiLab = (() => {
         const rbBtn = el('button', 'btn btn-secondary btn-sm', isBusy ? '回滚中…' : '撤回并回滚');
         rbBtn.type = 'button';
         rbBtn.disabled = !!busyProposalId || !!data.running;
-        rbBtn.addEventListener('click', () => rollbackProposalAction(p));
+        rbBtn.addEventListener('click', () => changeProposal(p, true));
         actions.append(rbBtn);
       }
 
@@ -356,7 +385,7 @@ window.FishRsiLab = (() => {
       const head = el('div', 'row-between rsi-item-head');
       const titleWrap = el('div', 'rsi-item-title-wrap');
       titleWrap.append(
-        el('span', 'badge ok', '7 门禁通过'),
+        el('span', c.simulation ? 'badge warn' : 'badge ok', c.simulation ? '模拟故障 · 仅供复查' : '已通过任务验证'),
         el('strong', '', `${c.ticket_id} · ${c.ticket_title || c.candidate_id}`)
       );
 
@@ -367,6 +396,7 @@ window.FishRsiLab = (() => {
 
       const delBtn = el('button', 'btn btn-ghost btn-sm', '清理');
       delBtn.type = 'button';
+      delBtn.disabled = !!data.running || !!busyProposalId;
       delBtn.addEventListener('click', () => removeCandidate(c.candidate_id));
       actions.append(diffBtn, delBtn);
       head.append(titleWrap, actions);
@@ -384,7 +414,8 @@ window.FishRsiLab = (() => {
       if (c.benchmark && c.benchmark.speedup_ratio) {
         parts.push(`实测 ${Number(c.benchmark.speedup_ratio).toFixed(2)}x`);
       }
-      if (c.local_branch) {
+      if (c.branch_note) parts.push(c.branch_note);
+      if (c.local_branch && !c.simulation) {
         parts.push(`本地分支 ${c.local_branch}`);
       }
       meta.textContent = parts.join(' · ');
@@ -437,7 +468,7 @@ window.FishRsiLab = (() => {
           const badgeCls = status === 'accepted' ? 'badge ok' : (status.startsWith('inconclusive') ? 'badge warn' : 'badge err');
           const left = el('div', 'rsi-log-main');
           left.append(
-            el('span', badgeCls, status || '-'),
+            el('span', badgeCls, e.simulation ? `模拟实验 · ${status}` : (status || '-')),
             el('strong', '', e.ticket_id || e.experiment_id || '-'),
             el('span', 'muted', `${e.meta_policy_id || '-'} · ${e.model_id || '-'}`)
           );
@@ -527,7 +558,7 @@ window.FishRsiLab = (() => {
       if (id !== reqSeq) return;
       render(data);
     } catch (err) {
-      if (!silent) showToast('读取自我改进状态失败：' + err.message, 'error');
+      if (!silent) showToast('读取自我改进状态失败：' + err.message, 'err');
     }
   }
 
@@ -540,9 +571,9 @@ window.FishRsiLab = (() => {
         body: JSON.stringify(patch),
       });
       if (res.status) render(res.status);
-      showToast(message, 'success');
+      showToast(message, 'ok');
     } catch (err) {
-      showToast('保存设置失败：' + err.message, 'error');
+      showToast('保存设置失败：' + err.message, 'err');
       if (snapshot) syncForm(snapshot);
     } finally {
       saving = false;
@@ -558,9 +589,9 @@ window.FishRsiLab = (() => {
         body: JSON.stringify({ max_proposals: 3 }),
       });
       if (res.status) render(res.status);
-      showToast(`已启动本轮改进（模型 ${res.active_task?.model_id || 'Neon-High'}），完成后会自动展示待确认方案`, 'success');
+      showToast(`已启动本轮改进（模型 ${res.active_task?.model_id || 'Neon-High'}），完成后会自动展示待确认方案`, 'ok');
     } catch (err) {
-      showToast('启动改进失败：' + err.message, 'error');
+      showToast('启动改进失败：' + err.message, 'err');
       if (btn && !snapshot?.running) btn.disabled = false;
     }
   }
@@ -571,7 +602,7 @@ window.FishRsiLab = (() => {
     const cat = $('rsi-feedback-category')?.value || 'improvement';
     const text = (input?.value || '').trim();
     if (!text) {
-      showToast('请先写下想改进的内容或遇到的问题', 'warn');
+      showToast('请先写下想改进的内容或遇到的问题', 'err');
       input?.focus();
       return;
     }
@@ -584,9 +615,9 @@ window.FishRsiLab = (() => {
       });
       if (input) input.value = '';
       if (res.status) render(res.status);
-      showToast('已记入建议与问题箱，点「立即进行改进」会优先为你处理', 'success');
+      showToast('已记入建议与问题箱，点「立即进行改进」会优先为你处理', 'ok');
     } catch (err) {
-      showToast('提交建议失败：' + err.message, 'error');
+      showToast('提交建议失败：' + err.message, 'err');
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -599,36 +630,37 @@ window.FishRsiLab = (() => {
         body: '{}',
       });
       if (res.status) render(res.status);
-      showToast('已忽略该条建议', 'success');
+      showToast('已忽略该条建议', 'ok');
     } catch (err) {
-      showToast('操作失败：' + err.message, 'error');
+      showToast('操作失败：' + err.message, 'err');
     }
   }
 
-  async function approveProposal(p) {
-    const ok = await confirmAction(
-      '同意并测试上线',
-      `确认同意「${p.plain_title}」？系统会先在隔离沙箱跑完安全护栏与回归测试，全部通过后才备份并上线（随时可一键回滚）。`
-    );
-    if (!ok) return;
+  async function changeProposal(p, rollback) {
+    if (busyProposalId || snapshot?.running) return;
+    const title = rollback ? '撤回并回滚' : '同意并测试上线';
+    const ok = await askConfirm({
+      title, okText: title,
+      desc: rollback
+        ? `撤回「${p.plain_title}」？将先核对备份和当前文件，发现后续修改时停止撤回。`
+        : `同意「${p.plain_title}」？回归测试通过后会备份并写入源码，受管服务可能重启。`,
+    });
+    if (!ok || busyProposalId) return;
     busyProposalId = p.proposal_id;
+    ++reqSeq;
     if (snapshot) render(snapshot);
     try {
-      const res = await api(`/api/rsi/proposals/${encodeURIComponent(p.proposal_id)}/approve`, {
-        method: 'POST',
-        body: '{}',
+      const action = rollback ? 'rollback' : 'approve';
+      const res = await api(`/api/rsi/proposals/${encodeURIComponent(p.proposal_id)}/${action}`, {
+        method: 'POST', body: '{}',
       });
-      if (res.status) render(res.status);
-      if (res.ok) {
-        showToast(
-          res.restarting ? '沙箱测试全部通过并已上线，服务将在 2 秒后平滑重启生效' : '沙箱测试全部通过并已备份上线',
-          'success'
-        );
-      } else {
-        showToast('沙箱测试未通过，未改动线上代码：' + (res.proposal?.test_summary || ''), 'error');
-      }
+      proposalFilter = 'deployed';
+      if (res.status) snapshot = res.status;
+      const result = rollback ? '已还原并复核备份' : '测试通过，已备份并写入文件';
+      showToast(result + (res.restarting ? '，正在等待重启验证' : '，请确认服务已加载变更'), 'ok');
     } catch (err) {
-      showToast('测试上线失败：' + err.message, 'error');
+      showToast((rollback ? '撤回失败：' : '测试上线失败：') + err.message, 'err');
+      await load(true);
     } finally {
       busyProposalId = '';
       if (snapshot) render(snapshot);
@@ -642,29 +674,9 @@ window.FishRsiLab = (() => {
         body: '{}',
       });
       if (res.status) render(res.status);
-      showToast('已忽略该条提案', 'success');
+      showToast('已忽略该条提案', 'ok');
     } catch (err) {
-      showToast('操作失败：' + err.message, 'error');
-    }
-  }
-
-  async function rollbackProposalAction(p) {
-    const ok = await confirmAction('撤回并回滚', `确认撤回「${p.plain_title}」并还原上线前的文件备份？`);
-    if (!ok) return;
-    busyProposalId = p.proposal_id;
-    if (snapshot) render(snapshot);
-    try {
-      const res = await api(`/api/rsi/proposals/${encodeURIComponent(p.proposal_id)}/rollback`, {
-        method: 'POST',
-        body: '{}',
-      });
-      if (res.status) render(res.status);
-      showToast(res.restarting ? '已还原备份，服务即将平滑重启生效' : '已撤回该条改动并还原备份', 'success');
-    } catch (err) {
-      showToast('回滚失败：' + err.message, 'error');
-    } finally {
-      busyProposalId = '';
-      if (snapshot) render(snapshot);
+      showToast('操作失败：' + err.message, 'err');
     }
   }
 
@@ -675,9 +687,9 @@ window.FishRsiLab = (() => {
       const res = await api('/api/rsi/scan', { method: 'POST', body: '{}' });
       if (res.status) render(res.status);
       const total = res.summary?.findings_total ?? 0;
-      showToast(`静态体检完成，发现 ${total} 条候选工程信号`, 'success');
+      showToast(`静态体检完成，发现 ${total} 条候选工程信号`, 'ok');
     } catch (err) {
-      showToast('静态体检失败：' + err.message, 'error');
+      showToast('静态体检失败：' + err.message, 'err');
     } finally {
       if (btn && !snapshot?.running) btn.disabled = false;
     }
@@ -686,7 +698,7 @@ window.FishRsiLab = (() => {
   async function runLiveExperiment() {
     const ticketId = $('rsi-ticket-select')?.value || '';
     if (!ticketId) {
-      showToast('请先选择一个实验任务单', 'warn');
+      showToast('请先选择一个实验任务单', 'err');
       return;
     }
     const btn = $('btn-rsi-run');
@@ -697,9 +709,9 @@ window.FishRsiLab = (() => {
         body: JSON.stringify({ ticket_id: ticketId }),
       });
       if (res.status) render(res.status);
-      showToast(`已启动隔离沙箱实验：${ticketId}`, 'success');
+      showToast(`已启动隔离沙箱实验：${ticketId}`, 'ok');
     } catch (err) {
-      showToast('启动沙箱实验失败：' + err.message, 'error');
+      showToast('启动沙箱实验失败：' + err.message, 'err');
       if (btn && !snapshot?.running) btn.disabled = false;
     }
   }
@@ -715,20 +727,23 @@ window.FishRsiLab = (() => {
       openCandidateDiffs.set(cid, res.diff || '(空 Diff)');
       if (snapshot) renderCandidates(snapshot);
     } catch (err) {
-      showToast('读取 Diff 失败：' + err.message, 'error');
+      showToast('读取 Diff 失败：' + err.message, 'err');
     }
   }
 
   async function removeCandidate(cid) {
-    const ok = await confirmAction('清理候选补丁', `确认删除已落盘的候选补丁 ${cid}？（不会影响本地 Git 分支或账本历史）`);
+    const ok = await askConfirm({
+      title: '清理候选补丁', okText: '确认清理',
+      desc: `删除候选补丁 ${cid}？本地 Git 分支和账本历史都会保留。`,
+    });
     if (!ok) return;
     try {
       const res = await api(`/api/rsi/candidates/${encodeURIComponent(cid)}`, { method: 'DELETE' });
       openCandidateDiffs.delete(cid);
       if (res.status) render(res.status);
-      showToast('已清理候选补丁记录', 'success');
+      showToast('已清理候选补丁记录', 'ok');
     } catch (err) {
-      showToast('清理失败：' + err.message, 'error');
+      showToast('清理失败：' + err.message, 'err');
     }
   }
 
