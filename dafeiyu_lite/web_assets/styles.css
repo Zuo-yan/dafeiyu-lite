@@ -9399,6 +9399,23 @@ html[data-theme="dark"] #quick-nav {
   display: none;
 }
 
+.watch-proactive-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.watch-proactive-bar .card-desc {
+  margin: 0;
+}
+
 .watch-tasks-list,
 .watch-events-list {
   display: flex;

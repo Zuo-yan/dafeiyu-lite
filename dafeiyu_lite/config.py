@@ -133,6 +133,7 @@ PERSISTED_FIELDS = (
     "tier_classify_interval_hours",
     "proactive_festival_enabled",
     "proactive_festival_hour",
+    "proactive_watch_enabled",
     "memory_auto_backup_enabled",
     "memory_auto_backup_keep",
 )
@@ -427,6 +428,9 @@ class AppConfig:
     # 特殊节日/生日祝福主动推送策略（支持主动发送，若 QQ 账号无权限或被用户关闭则自动降级为被动聊天祝福）
     proactive_festival_enabled: bool = True
     proactive_festival_hour: int = 9
+
+    # 盯梢任务新动态主动私聊推送开关（默认关闭，仅在聊天顺口提一嘴；需同时开启 QQ_PROACTIVE_AUTHORIZED 才生效，不限免打扰时段）
+    proactive_watch_enabled: bool = False
 
     # 记忆服务端每日自动快照备份（默认每天 1 份，仅保留最近 2 份避免占用磁盘）
     memory_auto_backup_enabled: bool = True

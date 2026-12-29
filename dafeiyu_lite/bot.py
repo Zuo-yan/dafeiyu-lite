@@ -402,8 +402,9 @@ class DafeiyuLiteClient(botpy.Client):
             return {"status": "fallback", "reason": reason}
 
     async def _check_and_send_proactive_watch_events(self) -> dict | None:
-        """若具备 QQ 主动推送能力，则尝试私聊转达未读盯梢新动态；无权限或失败则静默留待下次聊天顺口提及。"""
-        if not qq_push_authorized() or not self.hub.qq_ready or not self.owner_private_openid:
+        """需同时开启 QQ_PROACTIVE_AUTHORIZED 与 proactive_watch_enabled（默认关闭，不限免打扰时段）才主动私聊转达未读盯梢动态；否则静默留待下次聊天顺口提及。"""
+        if (not qq_push_authorized() or not self.hub.config.proactive_watch_enabled
+                or not self.hub.qq_ready or not self.owner_private_openid):
             return None
         if (self.hub.limiter.lock.locked() or self._inbox.pending or self._inbox.tasks
                 or asyncio.get_running_loop().time() < getattr(self, "_watch_retry_at", 0)):

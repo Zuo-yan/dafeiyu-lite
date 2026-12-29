@@ -12,6 +12,7 @@ import secrets
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from urllib.parse import quote
 
 from aiohttp import web
@@ -20,7 +21,7 @@ from . import __version__
 from .config import AppConfig
 from .self_updater import SelfUpdateError
 from .life_engine import InteractionCooldown
-from .companionship import MeetingConflict
+from .companionship import MeetingConflict, qq_push_authorized
 from .memory_backup import MAX_UPLOAD_BYTES
 from .qq_media import image_extension
 from .runtime_hub import RuntimeHub
@@ -215,6 +216,7 @@ class WebUIServer:
         app.router.add_post("/api/integrations/{service_id}/test", self._handle_test_integration)
         app.router.add_delete("/api/integrations/{service_id}/secrets", self._handle_clear_integration_secrets)
         app.router.add_get("/api/watch-tasks", self._handle_list_watch_tasks)
+        app.router.add_post("/api/watch-tasks/settings", self._handle_watch_tasks_settings)
         app.router.add_post("/api/watch-tasks/{task_id}/toggle", self._handle_toggle_watch_task)
         app.router.add_post("/api/watch-tasks/{task_id}/poll", self._handle_poll_watch_task)
         app.router.add_delete("/api/watch-tasks/{task_id}", self._handle_delete_watch_task)
@@ -1542,8 +1544,31 @@ class WebUIServer:
         except ValueError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=404)
 
+    def _watch_tasks_payload(self, **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            **self.hub.watch_hub.snapshot(limit_events=24),
+            "qq_push_authorized": qq_push_authorized(),
+            "proactive_watch_enabled": bool(self.hub.config.proactive_watch_enabled),
+            **extra,
+        }
+
     async def _handle_list_watch_tasks(self, _request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, **self.hub.watch_hub.snapshot(limit_events=24)})
+        return web.json_response(self._watch_tasks_payload())
+
+    async def _handle_watch_tasks_settings(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "参数无效"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("proactive_watch_enabled"), bool):
+            return web.json_response({"ok": False, "error": "参数无效"}, status=400)
+        enabled = body["proactive_watch_enabled"]
+        if enabled and not qq_push_authorized():
+            return web.json_response({"ok": False, "error": "当前部署未开启 QQ 主动消息权限"}, status=400)
+        self.hub.config.proactive_watch_enabled = enabled
+        self.hub.config.save_persisted_settings()
+        return web.json_response(self._watch_tasks_payload())
 
     async def _handle_toggle_watch_task(self, request: web.Request) -> web.Response:
         try:
@@ -1555,7 +1580,7 @@ class WebUIServer:
             return web.json_response({"ok": False, "error": "任务不存在"}, status=404)
         next_status = "paused" if task.get("status") == "active" else "active"
         updated = self.hub.watch_hub.set_task_status(tid, next_status)
-        return web.json_response({"ok": True, "task": updated, **self.hub.watch_hub.snapshot(limit_events=24)})
+        return web.json_response(self._watch_tasks_payload(task=updated))
 
     async def _handle_poll_watch_task(self, request: web.Request) -> web.Response:
         try:
@@ -1566,7 +1591,7 @@ class WebUIServer:
         if task is None:
             return web.json_response({"ok": False, "error": "任务不存在"}, status=404)
         res = await self.hub.watch_hub.poll_due_tasks(self.hub.integrations, force_task_id=tid)
-        return web.json_response({"ok": True, "poll": res, **self.hub.watch_hub.snapshot(limit_events=24)})
+        return web.json_response(self._watch_tasks_payload(poll=res))
 
     async def _handle_delete_watch_task(self, request: web.Request) -> web.Response:
         try:
@@ -1575,7 +1600,7 @@ class WebUIServer:
             return web.json_response({"ok": False, "error": "无效的任务 ID"}, status=400)
         if not self.hub.watch_hub.delete_task(tid):
             return web.json_response({"ok": False, "error": "任务不存在"}, status=404)
-        return web.json_response({"ok": True, **self.hub.watch_hub.snapshot(limit_events=24)})
+        return web.json_response(self._watch_tasks_payload())
 
     async def _handle_mark_watch_events_read(self, request: web.Request) -> web.Response:
         try:
@@ -1593,7 +1618,7 @@ class WebUIServer:
             ):
                 return web.json_response({"ok": False, "error": "无效的动态编号列表"}, status=400)
             marked = self.hub.watch_hub.mark_delivered([int(i) for i in ids], via="dismissed")
-        return web.json_response({"ok": True, "marked": marked, **self.hub.watch_hub.snapshot(limit_events=24)})
+        return web.json_response(self._watch_tasks_payload(marked=marked))
 
     async def _handle_updater_health(self, request: web.Request) -> web.Response:
         if request.remote != "127.0.0.1" or request.headers.get("X-Dafeiyu-Public"):

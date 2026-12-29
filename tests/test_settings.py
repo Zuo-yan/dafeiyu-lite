@@ -49,3 +49,16 @@ class SettingsTests(unittest.TestCase):
                 self.path.write_bytes(data)
                 self.cfg.load_persisted_settings()
                 self.assertEqual(self.cfg.max_requests_per_hour, 60)
+
+    def test_proactive_watch_enabled_defaults_false_and_persists(self):
+        self.assertFalse(self.cfg.proactive_watch_enabled)
+        self.cfg.proactive_watch_enabled = True
+        self.cfg.save_persisted_settings()
+        reloaded = AppConfig(settings_path=self.path)
+        reloaded.load_persisted_settings()
+        self.assertTrue(reloaded.proactive_watch_enabled)
+        reloaded.proactive_watch_enabled = False
+        reloaded.save_persisted_settings()
+        reloaded2 = AppConfig(settings_path=self.path)
+        reloaded2.load_persisted_settings()
+        self.assertFalse(reloaded2.proactive_watch_enabled)

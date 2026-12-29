@@ -689,14 +689,56 @@ class QQPrivate(unittest.IsolatedAsyncioTestCase):
     async def test_watch_push_disabled_and_explicit_failure_does_not_retry_in_loop(self):
         self.add_updates("小鱼开放日")
         self.hub.qq_ready = True
+        self.assertFalse(self.hub.config.proactive_watch_enabled)
         await self.client._check_and_send_proactive_watch_events()
         self.assertEqual(self.sent, [])
         with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED="true"):
+            await self.client._check_and_send_proactive_watch_events()
+            self.assertEqual(self.sent, [])
+            self.hub.config.proactive_watch_enabled = True
             self.responses = [{"code": 40034105, "message": "无权限"}]
             await self.client._check_and_send_proactive_watch_events()
             await self.client._check_and_send_proactive_watch_events()
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.hub.watch_hub.count_unread(), 1)
+
+    async def test_watch_push_enabled_delivers_and_settings_api_validates(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.webui import WebUIServer
+
+        self.add_updates("鲸鱼港早潮")
+        self.hub.qq_ready = True
+        async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:
+            snap = await (await client.get("/api/watch-tasks")).json()
+            self.assertFalse(snap["qq_push_authorized"])
+            self.assertFalse(snap["proactive_watch_enabled"])
+            denied = await client.post("/api/watch-tasks/settings", json={"proactive_watch_enabled": True})
+            self.assertEqual(denied.status, 400)
+            self.assertFalse(self.hub.config.proactive_watch_enabled)
+            for bad in ({}, {"proactive_watch_enabled": "yes"}, {"proactive_watch_enabled": 1}):
+                resp = await client.post("/api/watch-tasks/settings", json=bad)
+                self.assertEqual(resp.status, 400)
+            with patch.dict(os.environ, QQ_PROACTIVE_AUTHORIZED="true"):
+                on_resp = await client.post("/api/watch-tasks/settings", json={"proactive_watch_enabled": True})
+                self.assertEqual(on_resp.status, 200)
+                on_data = await on_resp.json()
+                self.assertTrue(on_data["qq_push_authorized"])
+                self.assertTrue(on_data["proactive_watch_enabled"])
+                self.assertTrue(self.hub.config.proactive_watch_enabled)
+                saved = json.loads(self.cfg.settings_path.read_text(encoding="utf-8"))
+                self.assertTrue(saved["proactive_watch_enabled"])
+
+                res = await self.client._check_and_send_proactive_watch_events()
+                self.assertEqual(res, {"status": "ok", "count": 1})
+                self.assertEqual(len(self.sent), 1)
+                self.assertEqual(self.hub.watch_hub.count_unread(), 0)
+                events = self.hub.watch_hub.list_events(limit=5)
+                self.assertEqual(events[0]["delivered_via"], "qq_proactive")
+
+                off_resp = await client.post("/api/watch-tasks/settings", json={"proactive_watch_enabled": False})
+                self.assertEqual(off_resp.status, 200)
+                self.assertFalse((await off_resp.json())["proactive_watch_enabled"])
+                self.assertFalse(self.hub.config.proactive_watch_enabled)
 
     async def test_long_integration_result_preserves_target_and_cached_original(self):
         from dafeiyu_lite.integrations.base import ActionResult
