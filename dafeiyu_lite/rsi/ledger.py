@@ -13,9 +13,10 @@ import json
 import secrets
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
+import threading
 from typing import Any
 
 from .models import CandidateRecord, CandidateState, MetaPolicy, RollbackOperation
@@ -110,26 +111,51 @@ class ActivationRejected(ValueError):
 class RsiLedger:
     """SQLite Code-RSI 事务账本。"""
 
+    _SCHEMA_LOCK = threading.RLock()
+    _INITIALIZED_DBS: set[Path] = set()
+
     def __init__(self, db_path: Path, *, max_activations_per_24h: int = DEFAULT_ACTIVATION_LIMIT) -> None:
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.max_activations_per_24h = max(1, int(max_activations_per_24h))
-        self._init_db()
+        self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @classmethod
+    def clear_schema_cache(cls, db_path: Path | None = None) -> None:
+        with cls._SCHEMA_LOCK:
+            if db_path is None:
+                cls._INITIALIZED_DBS.clear()
+            else:
+                cls._INITIALIZED_DBS.discard(Path(db_path).resolve())
+
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
+            if not readonly:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
             return conn
         except sqlite3.Error:
             conn.close()
             raise
 
+    def _ensure_schema(self, *, force: bool = False) -> None:
+        if not force:
+            with self._SCHEMA_LOCK:
+                if self.db_path in self._INITIALIZED_DBS:
+                    try:
+                        if self.db_path.is_file() and self.db_path.stat().st_size > 0:
+                            return
+                    except OSError:
+                        pass
+        self._init_db()
+
     def _init_db(self) -> None:
-        with closing(self._connect()) as conn:
-            conn.executescript(_SCHEMA_SQL)
+        with self._SCHEMA_LOCK:
+            with closing(self._connect()) as conn:
+                conn.executescript(_SCHEMA_SQL)
+            self._INITIALIZED_DBS.add(self.db_path)
 
     def upsert_meta_policy(self, policy: MetaPolicy) -> None:
         now = time.time()
@@ -458,39 +484,146 @@ class RsiLedger:
                 raise
 
     def meta_policy_stats(self, meta_policy_id: str) -> dict[str, Any]:
-        """按作者元策略统计独立任务通过率、首轮命中率、护栏拦截率与盲测过拟合率。"""
-        with closing(self._connect()) as conn:
-            exps = conn.execute(
-                "SELECT * FROM experiments WHERE meta_policy_id=? ORDER BY created_at ASC",
-                (meta_policy_id,),
-            ).fetchall()
-            cands = conn.execute(
-                "SELECT * FROM candidates WHERE author_meta_policy_id=? ORDER BY created_at ASC",
-                (meta_policy_id,),
-            ).fetchall()
+        """按作者元策略统计独立任务通过率、首轮命中率、护栏拦截率与盲测过拟合率（单条 SQL 聚合）。"""
+        accepted_state = str(CandidateState.ACCEPTED)
+        guardrail_state = str(CandidateState.REJECTED_GUARDRAIL)
+        holdout_state = str(CandidateState.REJECTED_HOLDOUT)
+        try:
+            with closing(self._connect(readonly=True)) as conn:
+                row = conn.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*) FROM experiments WHERE meta_policy_id = ?) AS exp_total,
+                        (SELECT COUNT(*) FROM experiments WHERE meta_policy_id = ? AND status = 'accepted') AS exp_accepted,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = ?) AS cand_total,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = ? AND round_index = 1 AND state = ?) AS first_accepts,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = ? AND state = ?) AS guardrail_rejects,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = ? AND state = ?) AS holdout_rejects,
+                        (SELECT AVG(diff_lines) FROM candidates WHERE author_meta_policy_id = ? AND state = ?) AS avg_diff
+                    """,
+                    (
+                        meta_policy_id,
+                        meta_policy_id,
+                        meta_policy_id,
+                        meta_policy_id,
+                        accepted_state,
+                        meta_policy_id,
+                        guardrail_state,
+                        meta_policy_id,
+                        holdout_state,
+                        meta_policy_id,
+                        accepted_state,
+                    ),
+                ).fetchone()
+        except sqlite3.OperationalError as err:
+            if "no such table" in str(err).lower():
+                self._ensure_schema(force=True)
+                return self.meta_policy_stats(meta_policy_id)
+            raise
 
-        total_exps = len(exps)
-        accepted_exps = sum(1 for e in exps if e["status"] == "accepted")
-        first_round_accepts = sum(
-            1 for c in cands if c["round_index"] == 1 and c["state"] == str(CandidateState.ACCEPTED)
-        )
-        guardrail_rejects = sum(1 for c in cands if c["state"] == str(CandidateState.REJECTED_GUARDRAIL))
-        holdout_rejects = sum(1 for c in cands if c["state"] == str(CandidateState.REJECTED_HOLDOUT))
-        accepted_diffs = [int(c["diff_lines"]) for c in cands if c["state"] == str(CandidateState.ACCEPTED)]
+        total_exps = int(row["exp_total"] or 0) if row else 0
+        accepted_exps = int(row["exp_accepted"] or 0) if row else 0
+        avg_diff = row["avg_diff"] if row else None
         return {
             "meta_policy_id": meta_policy_id,
             "experiments_total": total_exps,
             "experiments_accepted": accepted_exps,
             "pass_rate": round(accepted_exps / total_exps, 4) if total_exps else 0.0,
-            "first_round_accepts": first_round_accepts,
-            "candidates_total": len(cands),
-            "guardrail_rejects": guardrail_rejects,
-            "holdout_rejects": holdout_rejects,
-            "avg_accepted_diff_lines": round(sum(accepted_diffs) / len(accepted_diffs), 1) if accepted_diffs else 0.0,
+            "first_round_accepts": int(row["first_accepts"] or 0) if row else 0,
+            "candidates_total": int(row["cand_total"] or 0) if row else 0,
+            "guardrail_rejects": int(row["guardrail_rejects"] or 0) if row else 0,
+            "holdout_rejects": int(row["holdout_rejects"] or 0) if row else 0,
+            "avg_accepted_diff_lines": round(float(avg_diff), 1) if avg_diff is not None else 0.0,
+        }
+
+    def read_summary(
+        self,
+        *,
+        experiments_limit: int = 15,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """单连接双查询聚合读取控制台所需的激活数、m0/m1 统计与近期实验列表。"""
+        cutoff = (time.time() if now is None else float(now)) - 86400.0
+        accepted_state = str(CandidateState.ACCEPTED)
+        guardrail_state = str(CandidateState.REJECTED_GUARDRAIL)
+        holdout_state = str(CandidateState.REJECTED_HOLDOUT)
+        try:
+            with closing(self._connect(readonly=True)) as conn:
+                agg = conn.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*) FROM activations WHERE activated_at >= ?) AS activations_24h,
+                        (SELECT COUNT(*) FROM experiments WHERE meta_policy_id = 'm0_naive') AS m0_exp_total,
+                        (SELECT COUNT(*) FROM experiments WHERE meta_policy_id = 'm0_naive' AND status = 'accepted') AS m0_exp_acc,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm0_naive') AS m0_cand_total,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm0_naive' AND round_index = 1 AND state = ?) AS m0_first_acc,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm0_naive' AND state = ?) AS m0_guard_rej,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm0_naive' AND state = ?) AS m0_hold_rej,
+                        (SELECT AVG(diff_lines) FROM candidates WHERE author_meta_policy_id = 'm0_naive' AND state = ?) AS m0_avg_diff,
+                        (SELECT COUNT(*) FROM experiments WHERE meta_policy_id = 'm1_structured_surgical') AS m1_exp_total,
+                        (SELECT COUNT(*) FROM experiments WHERE meta_policy_id = 'm1_structured_surgical' AND status = 'accepted') AS m1_exp_acc,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm1_structured_surgical') AS m1_cand_total,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm1_structured_surgical' AND round_index = 1 AND state = ?) AS m1_first_acc,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm1_structured_surgical' AND state = ?) AS m1_guard_rej,
+                        (SELECT COUNT(*) FROM candidates WHERE author_meta_policy_id = 'm1_structured_surgical' AND state = ?) AS m1_hold_rej,
+                        (SELECT AVG(diff_lines) FROM candidates WHERE author_meta_policy_id = 'm1_structured_surgical' AND state = ?) AS m1_avg_diff
+                    """,
+                    (
+                        cutoff,
+                        accepted_state,
+                        guardrail_state,
+                        holdout_state,
+                        accepted_state,
+                        accepted_state,
+                        guardrail_state,
+                        holdout_state,
+                        accepted_state,
+                    ),
+                ).fetchone()
+                exp_rows = conn.execute(
+                    "SELECT * FROM experiments ORDER BY created_at DESC LIMIT ?",
+                    (max(1, int(experiments_limit)),),
+                ).fetchall()
+        except sqlite3.OperationalError as err:
+            if "no such table" in str(err).lower():
+                self._ensure_schema(force=True)
+                return self.read_summary(experiments_limit=experiments_limit, now=now)
+            raise
+
+        def _pack_stats(prefix: str, policy_id: str) -> dict[str, Any]:
+            total = int(agg[f"{prefix}_exp_total"] or 0) if agg else 0
+            acc = int(agg[f"{prefix}_exp_acc"] or 0) if agg else 0
+            avg_val = agg[f"{prefix}_avg_diff"] if agg else None
+            return {
+                "meta_policy_id": policy_id,
+                "experiments_total": total,
+                "experiments_accepted": acc,
+                "pass_rate": round(acc / total, 4) if total else 0.0,
+                "first_round_accepts": int(agg[f"{prefix}_first_acc"] or 0) if agg else 0,
+                "candidates_total": int(agg[f"{prefix}_cand_total"] or 0) if agg else 0,
+                "guardrail_rejects": int(agg[f"{prefix}_guard_rej"] or 0) if agg else 0,
+                "holdout_rejects": int(agg[f"{prefix}_hold_rej"] or 0) if agg else 0,
+                "avg_accepted_diff_lines": round(float(avg_val), 1) if avg_val is not None else 0.0,
+            }
+
+        exps: list[dict[str, Any]] = []
+        for r in exp_rows:
+            item = dict(r)
+            try:
+                item["summary"] = json.loads(item.pop("summary_json") or "{}")
+            except json.JSONDecodeError:
+                item["summary"] = {}
+            exps.append(item)
+        return {
+            "experiments_count": len(exps),
+            "activations_24h": int(agg["activations_24h"] or 0) if agg else 0,
+            "m0_stats": _pack_stats("m0", "m0_naive"),
+            "m1_stats": _pack_stats("m1", "m1_structured_surgical"),
+            "recent_experiments": exps,
         }
 
     def list_experiments(self, limit: int = 50) -> list[dict[str, Any]]:
-        with closing(self._connect()) as conn:
+        with closing(self._connect(readonly=True)) as conn:
             rows = conn.execute(
                 "SELECT * FROM experiments ORDER BY created_at DESC LIMIT ?",
                 (max(1, int(limit)),),

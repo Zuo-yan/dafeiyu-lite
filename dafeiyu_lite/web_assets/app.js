@@ -1733,6 +1733,7 @@ async function refreshAll({ silent = false } = {}) {
     const prevBackend = previous?.backend;
     const prevModel = state.status?.model;
     state.status = s;
+    renderWindowPrewarmStatus(s.window_prewarm, s.guardrails);
 
     // 若服务端实际运行配置发生了变化，同步选中项
     if (!state.selectedBackend || prevBackend !== s.backend || prevModel !== s.model) {
@@ -2053,14 +2054,43 @@ function metricDetails(m) {
     ['失败类型', !m.ok ? String(m.note || '未知').split(/[:：\n]/)[0].slice(0, 80) : ''],
     ['审校与决策', m.review_status], ['记忆操作', m.memory_op], ['表情包', m.sticker],
   ]);
+  const switchReasonMap = {
+    first_create: '首次建窗',
+    process_restart: '进程重启',
+    age_limit: '达到年龄上限',
+    turn_limit: '达到轮次上限',
+    token_limit: '达到 Token 上限',
+    model_incompatible: '模型变更',
+    persona_or_auth_change: '人设或权限变化',
+    memory_invalidated: '记忆失效',
+    maintenance_compaction: '后台整理压缩',
+    error_recovery: '错误恢复',
+    manual_reset: '手动重置',
+    unknown: '未知原因',
+  };
+  const st = (t.stages_ms && typeof t.stages_ms === 'object') ? t.stages_ms : {};
   const timings = section('耗时明细', [
     ['推理总耗时', time(m.latency_ms)], ['QQ 全程', time(t.qq_total_ms)],
-    ['消息合并等待', time(t.inbox_ms)], ['推理排队', time(t.queue_ms)],
+    ['实际处理耗时', time(t.processing_ms ?? t.qq_processing_ms)],
+    ['消息合并等待', time(t.merge_wait_ms ?? t.inbox_ms)],
+    ['队列总等待', time(t.queue_wait_ms)],
+    ['推理排队', time(t.queue_ms ?? st.chat_lock)],
+    ['本机调度延迟', time(t.local_scheduling_ms ?? t.local_sched_ms)],
+    ['额度等待', time(t.quota_ms ?? st.quota_wait)],
+    ['SQLite 读取', time(t.sqlite_read_ms ?? st.sqlite_read ?? t.sqlite_ms)],
+    ['全文检索', time(st.fts_search ?? t.fts_ms)],
+    ['向量调用', time(t.embedding_ms ?? st.vector_call ?? t.vector_ms)],
+    ['情景召回', time(t.episode_recall_ms ?? st.episode_recall ?? t.episode_ms)],
     ['记忆检索', time(t.recall_ms)], ['拓展处理', time(t.plugin_ms)],
-    ['首稿首段', time(first?.first_text_ms)], ['首条发送至回执', time(t.first_send_ms)],
+    ['建立窗口', time(st.session_new ?? t.session_new_ms)],
+    ['切换模型', time(st.session_set_model ?? t.set_model_ms)],
+    ['模型请求耗时', time(t.model_request_ms ?? t.model_ms)],
+    ['首稿首段', time(first?.first_text_ms ?? st.first_text)],
+    ['首条发送至回执', time(t.first_send_ms ?? st.send_confirm)],
   ]);
   const context = section('上下文与记忆', [
     ['任务类型', route], ['首稿窗口', ({delta:'增量', full:'完整'})[t.window]],
+    ['换窗原因', switchReasonMap[t.window_switch_reason] || ''],
     ['首稿提示词', unit(t.prompt_chars, ' 字符')], ['窗口内生成', unit(first?.generation_index, ' 次')],
     ['记忆条数', unit(t.memories, ' 条')], ['片段召回', unit(t.episodes, ' 个')],
     ['实际发送片段', unit(t.sent_episodes, ' 个')], ['记忆预算', tier],
@@ -4231,6 +4261,12 @@ function applyGuardrailFields(g) {
   if ($('gr-consolidate-min-mem')) $('gr-consolidate-min-mem').value = g.consolidate_min_memories ?? 100;
   if ($('gr-consolidate-min-chars')) $('gr-consolidate-min-chars').value = g.consolidate_min_chars ?? 8000;
   if ($('gr-consolidation-model')) $('gr-consolidation-model').value = g.consolidation_model || '';
+  if ($('gr-window-local-prep')) $('gr-window-local-prep').checked = g.window_local_prep_enabled !== false;
+  if ($('gr-window-silent-prewarm')) $('gr-window-silent-prewarm').checked = g.window_silent_prewarm_enabled === true;
+  if ($('gr-window-prewarm-max-attempts')) $('gr-window-prewarm-max-attempts').value = g.window_prewarm_max_attempts_per_hour ?? 3;
+  if ($('gr-window-prewarm-timeout')) $('gr-window-prewarm-timeout').value = g.window_prewarm_timeout_sec ?? 12;
+  if ($('gr-window-prewarm-cooldown')) $('gr-window-prewarm-cooldown').value = g.window_prewarm_cooldown_sec ?? 300;
+  renderWindowPrewarmStatus(state.status?.window_prewarm, g);
   $('gr-bot-loc').value = g.bot_location_label || '';
   setTimezoneField('gr-bot-tz', g.bot_timezone || 'Asia/Shanghai');
   $('gr-user-loc').value = g.user_location_label || '';
@@ -4246,6 +4282,36 @@ function applyGuardrailFields(g) {
   if (state.status?.spacetime?.note) {
     $('gr-spacetime-preview').textContent = state.status.spacetime.note;
   }
+}
+
+function renderWindowPrewarmStatus(wp, g) {
+  const badge = $('window-prewarm-mode-badge');
+  const detail = $('window-prewarm-summary-text');
+  if (!badge || !detail) return;
+  const localOn = wp ? wp.local_prep_enabled !== false : (g ? g.window_local_prep_enabled !== false : true);
+  const silentOn = wp ? wp.silent_prewarm_enabled === true : (g ? g.window_silent_prewarm_enabled === true : false);
+  badge.className = `badge ${silentOn ? 'warn' : (localOn ? 'ok' : '')}`;
+  badge.textContent = `${localOn ? '本地预备开' : '本地预备关'} · ${silentOn ? '模型预读开（实验）' : '模型预读关'}`;
+  if (!wp || !wp.stats) {
+    detail.textContent = '仅本地预备生效时零模型开销；模型预读默认关闭，等待状态上报统计。';
+    return;
+  }
+  const st = wp.stats || {};
+  const parts = [
+    `本地预备命中 ${Number(st.local_prep_hits || 0)}/${Number(st.local_prep_builds || 0)}`,
+    `静默预读成功 ${Number(st.prewarm_succeeded || 0)}/${Number(st.prewarm_attempts || 0)}`,
+    `接管 ${Number(st.candidate_taken_over || 0)} · 抢占 ${Number(st.prewarm_preempted || 0)}`,
+  ];
+  if (Number.isFinite(Number(st.candidate_unused_rate)) && Number(st.prewarm_succeeded || 0) > 0) {
+    parts.push(`候选未使用率 ${Math.round(Number(st.candidate_unused_rate) * 100)}%`);
+  }
+  if (Number(st.total_prewarm_tokens || 0) > 0) {
+    parts.push(`预读消耗 ${Number(st.total_prewarm_tokens).toLocaleString('zh-CN')} Token`);
+  }
+  if (Number(st.last_prewarm_latency_ms || 0) > 0) {
+    parts.push(`最近预读 ${formatLatencySec(Number(st.last_prewarm_latency_ms))}`);
+  }
+  detail.textContent = parts.join(' · ');
 }
 
 function applyReviewFields(g) {
@@ -4778,6 +4844,11 @@ async function saveGuardrails() {
         consolidate_min_memories: Number($('gr-consolidate-min-mem')?.value || 100),
         consolidate_min_chars: Number($('gr-consolidate-min-chars')?.value || 8000),
         consolidation_model: $('gr-consolidation-model')?.value.trim() || '',
+        window_local_prep_enabled: !!$('gr-window-local-prep')?.checked,
+        window_silent_prewarm_enabled: !!$('gr-window-silent-prewarm')?.checked,
+        window_prewarm_max_attempts_per_hour: Number($('gr-window-prewarm-max-attempts')?.value || 3),
+        window_prewarm_timeout_sec: Number($('gr-window-prewarm-timeout')?.value || 12),
+        window_prewarm_cooldown_sec: Number($('gr-window-prewarm-cooldown')?.value || 300),
         bot_location_label: $('gr-bot-loc').value.trim(),
         bot_timezone: $('gr-bot-tz').value.trim(),
         user_location_label: $('gr-user-loc').value.trim(),

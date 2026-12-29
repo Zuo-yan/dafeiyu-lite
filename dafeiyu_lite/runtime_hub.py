@@ -86,6 +86,7 @@ from .qq_media import image_extension
 from .integrations.plugins import BUILTIN_UPDATER_ID
 from .self_updater import SelfUpdater, UpdateSettings
 from .spacetime import build_compact_spacetime_note, build_spacetime_note, get_spacetime_snapshot, validate_timezone
+from .status_cache import StatusReadCache
 from .special_days import (
     SpecialDayRecord,
     extract_special_days_from_text,
@@ -133,6 +134,7 @@ class RuntimeHub:
             self.config.load_persisted_settings()
         self.config.ensure_dirs()
         self.store = LiteStore(self.config.db_path, media_window_sec=self.config.media_link_window_sec)
+        self._status_cache = StatusReadCache(self.config.db_path, ttl_sec=2.0)
         try:
             seed_stickers_from_manifest(
                 self.store,
@@ -4468,9 +4470,16 @@ class RuntimeHub:
                     ):
                         self.schedule_scope_compaction(scope_key, delay_sec=4.0, reason="capacity")
 
-    def get_status_snapshot(self) -> dict:
-        stickers_all = self.store.list_stickers()
-        stickers_enabled = [s for s in stickers_all if s.enabled]
+    def invalidate_status_cache(self) -> None:
+        """数据库或配置变动后立即失效状态快照缓存。"""
+        self._status_cache.invalidate()
+
+    def get_status_snapshot(self, *, use_cache: bool = True) -> dict:
+        db_snap = self._status_cache.get(
+            model=self.embedding_client.model,
+            dim=self.embedding_client.dim,
+            use_cache=use_cache,
+        )
         latencies = [m.latency_ms for m in self.metrics if m.ok and m.latency_ms > 0]
         p50 = round(statistics.median(latencies), 1) if latencies else 0.0
         # 同步后端后台异步刷新得到的最新配额快照
@@ -4484,6 +4493,33 @@ class RuntimeHub:
         cur_model_id = self.current_model_label()
         cur_model_display = (cur_backend_info.get("model_labels") or {}).get(cur_model_id, cur_model_id)
         int_summary = self.integrations.list_summary()
+        scopes = [dict(sc) for sc in db_snap.scopes]
+        private, group = bound_scopes()
+        keys = {sc["scope_key"] for sc in scopes}
+        for key in (private, group):
+            if key and key not in keys:
+                scopes.append({"scope_key": key, "memories": 0, "turns": 0,
+                               "learned_memories": 0, "latest_at": 0})
+        if private:
+            scopes.sort(key=lambda sc: sc["scope_key"] != private)
+        vectors_status = {
+            **db_snap.vector_stats,
+            "embedding_enabled": self.config.embedding_enabled,
+            "embedding_available": self.embedding_client.is_available(),
+            "episode_recall_enabled": self.config.episode_recall_enabled,
+            "sticker_vector_enabled": self.config.sticker_vector_enabled,
+            "api_failover_enabled": self.config.api_failover_enabled,
+            "embedding_breaker": self.embedding_breaker.status_dict(),
+            "decision_breaker": self.decision_breaker.status_dict(),
+        }
+        spacetime_status = get_spacetime_snapshot(
+            bot_location=self.config.bot_location_label,
+            bot_tz=self.config.bot_timezone,
+            user_location=self.config.user_location_label,
+            user_tz=self.config.user_timezone,
+            custom_special_days=db_snap.special_days,
+            scope_key="",
+        )
         return {
             "version": __version__,
             "owner_name": self.get_owner_display_name(),
@@ -4506,8 +4542,8 @@ class RuntimeHub:
                 "web_search_mode": "native_tool",
                 "web_search_available": bool(self.config.web_search_enabled and self.config.backend == "agy_acp"),
             },
-            "vectors": self.get_vector_status(),
-            "spacetime": self.get_spacetime_snapshot(),
+            "vectors": vectors_status,
+            "spacetime": spacetime_status,
             "integrations_enabled": int_summary["enabled_count"],
             "integrations_installed": int_summary["installed_count"],
             "cognition_mood": self.life.get_snapshot(bot_tz=self.config.bot_timezone)["mood_label"],
@@ -4515,9 +4551,9 @@ class RuntimeHub:
             "quota": quota_dict,
             "quota_status": self.get_quota_status_snapshot(),
             "readiness": self.get_readiness_snapshot(),
-            "stickers_total": len(stickers_all),
-            "stickers_enabled": len(stickers_enabled),
-            "scopes": self.console_scopes(),
+            "stickers_total": db_snap.stickers_total,
+            "stickers_enabled": db_snap.stickers_enabled,
+            "scopes": scopes,
             "p50_latency_ms": p50,
             "recent_metrics": [
                 {

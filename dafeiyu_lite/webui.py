@@ -140,6 +140,11 @@ class WebUIServer:
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
 
+    def _invalidate_status_cache(self) -> None:
+        fn = getattr(self.hub, "invalidate_status_cache", None)
+        if callable(fn):
+            fn()
+
     def _build_app(self) -> web.Application:
         auth = ConsoleAuth()
         app = web.Application(client_max_size=MAX_UPLOAD_BYTES, middlewares=[auth.middleware()])
@@ -230,6 +235,8 @@ class WebUIServer:
         app.router.add_post("/api/rsi/settings", self._handle_rsi_settings)
         app.router.add_post("/api/rsi/scan", self._handle_rsi_scan)
         app.router.add_post("/api/rsi/proposals/generate", self._handle_rsi_proposals_generate)
+        app.router.add_get("/api/rsi/proposals/{pid}/diff", self._handle_rsi_proposal_diff)
+        app.router.add_post("/api/rsi/proposals/{pid}/regenerate", self._handle_rsi_proposal_regenerate)
         app.router.add_post("/api/rsi/proposals/{pid}/approve", self._handle_rsi_proposal_approve)
         app.router.add_post("/api/rsi/proposals/{pid}/dismiss", self._handle_rsi_proposal_dismiss)
         app.router.add_post("/api/rsi/proposals/{pid}/rollback", self._handle_rsi_proposal_rollback)
@@ -459,6 +466,7 @@ class WebUIServer:
             target.unlink(missing_ok=True)
             raise
         rec = self.hub.store.get_sticker_by_id(sid)
+        self._invalidate_status_cache()
         self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "item": _sticker_to_dict(rec) if rec else None})
 
@@ -481,6 +489,7 @@ class WebUIServer:
         )
         if not rec:
             return web.json_response({"ok": False, "error": "表情包不存在"}, status=404)
+        self._invalidate_status_cache()
         self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "item": _sticker_to_dict(rec)})
 
@@ -489,6 +498,7 @@ class WebUIServer:
         rec = self.hub.store.delete_sticker(sid)
         if not rec:
             return web.json_response({"ok": False, "error": "表情包不存在"}, status=404)
+        self._invalidate_status_cache()
         fpath = self.hub.config.stickers_dir / rec.file_name
         if (Path(rec.file_name).name == rec.file_name and fpath.is_file() and not fpath.is_symlink()
                 and rec.file_name not in self.hub.store.sticker_file_map().values()):
@@ -652,6 +662,7 @@ class WebUIServer:
             expires_at=exp_val if has_exp else 0.0,
         )
         if mid is not None:
+            self._invalidate_status_cache()
             self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "id": mid})
 
@@ -686,6 +697,7 @@ class WebUIServer:
         if rec is None:
             return web.json_response({"ok": False, "error": "未找到可恢复的历史记忆"}, status=404)
         self.hub._prompt_scopes.pop(scope_key, None)
+        self._invalidate_status_cache()
         self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": True, "item": _memory_to_dict(rec)})
 
@@ -772,6 +784,7 @@ class WebUIServer:
         )
         if new_id is not None:
             self.hub._prompt_scopes.pop(scope_key, None)
+            self._invalidate_status_cache()
             self.hub.schedule_vector_sync(delay_sec=0.5)
         return web.json_response({"ok": new_id is not None, "id": new_id})
 
@@ -781,6 +794,7 @@ class WebUIServer:
         ok = self.hub.store.archive_memory(scope_key, mid)
         if ok:
             self.hub._prompt_scopes.pop(scope_key, None)
+            self._invalidate_status_cache()
         return web.json_response({"ok": ok})
 
     async def _handle_export_memories(self, request: web.Request) -> web.StreamResponse:
@@ -900,6 +914,7 @@ class WebUIServer:
                     name,
                     mode=mode, target_scope=target_scope, restore_turns=restore_turns,
                 )
+            self._invalidate_status_cache()
             return web.json_response({"ok": True, "result": res, **self.hub.get_memory_backups_status()})
         except FileNotFoundError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=404)
@@ -955,6 +970,7 @@ class WebUIServer:
                     raw_bytes,
                     mode=mode, target_scope=target_scope, restore_turns=restore_turns,
                 )
+            self._invalidate_status_cache()
             return web.json_response({"ok": True, "result": res, **self.hub.get_memory_backups_status()})
         except ValueError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
@@ -1153,6 +1169,7 @@ class WebUIServer:
                     except OSError:
                         pass
         await self.hub.reset_sessions(scope_key)
+        self._invalidate_status_cache()
         return web.json_response({"ok": True, "deleted": deleted})
 
     async def _handle_get_guardrails(self, _request: web.Request) -> web.Response:
@@ -1162,6 +1179,7 @@ class WebUIServer:
         body = await request.json()
         try:
             updated = self.hub.update_guardrails(body)
+            self._invalidate_status_cache()
             return web.json_response({"ok": True, "guardrails": updated})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
@@ -1187,6 +1205,7 @@ class WebUIServer:
                 source="manual",
                 enabled=bool(body.get("enabled", True)),
             )
+            self._invalidate_status_cache()
             return web.json_response({"ok": True, "id": sd_id, "snapshot": self.hub.get_special_days_snapshot()})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
@@ -1194,10 +1213,14 @@ class WebUIServer:
     async def _handle_delete_special_day(self, request: web.Request) -> web.Response:
         sd_id = int(request.match_info["sd_id"])
         ok = self.hub.store.delete_special_day(sd_id)
+        if ok:
+            self._invalidate_status_cache()
         return web.json_response({"ok": ok, "snapshot": self.hub.get_special_days_snapshot()})
 
     async def _handle_sync_special_days(self, _request: web.Request) -> web.Response:
         added = self.hub.store.sync_special_days_from_memories()
+        if added:
+            self._invalidate_status_cache()
         return web.json_response({"ok": True, "added": added, "snapshot": self.hub.get_special_days_snapshot()})
 
     async def _handle_get_vectors_status(self, _request: web.Request) -> web.Response:
@@ -1213,6 +1236,7 @@ class WebUIServer:
                 max_episodes=500,
                 max_stickers=200,
             )
+            self._invalidate_status_cache()
             return web.json_response({"ok": True, **result})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)
@@ -1247,9 +1271,32 @@ class WebUIServer:
             return web.json_response({"ok": False, "error": "提案数须为 1 到 3 的整数"}, status=400)
         try:
             res = self.rsi_service.start_limited_proposal_cycle(source="manual", max_proposals=max_props)
-            return web.json_response({**res, "status": self.rsi_service.get_status()})
+            return web.json_response({**res, "status": self.rsi_service.get_status(use_cache=False)})
         except PatrolLockError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+    async def _handle_rsi_proposal_diff(self, request: web.Request) -> web.Response:
+        pid = request.match_info.get("pid", "")
+        try:
+            return web.json_response(self.rsi_service.get_proposal_diff(pid))
+        except FileNotFoundError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=404)
+        except ValueError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+    async def _handle_rsi_proposal_regenerate(self, request: web.Request) -> web.Response:
+        pid = request.match_info.get("pid", "")
+        try:
+            res = self.rsi_service.start_regenerate_proposal(pid)
+            return web.json_response({**res, "status": self.rsi_service.get_status(use_cache=False)})
+        except PatrolLockError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=409)
+        except FileNotFoundError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=404)
         except ValueError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=400)
         except Exception as err:
@@ -1952,6 +1999,7 @@ class WebUIServer:
                     allow_memory=bool(persist and not images),
                     persist_turns=persist,
                 )
+            self._invalidate_status_cache()
             return web.json_response({"ok": True, **result})
         except Exception as err:
             return web.json_response({"ok": False, "error": str(err)}, status=500)

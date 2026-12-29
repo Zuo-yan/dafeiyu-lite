@@ -8,7 +8,7 @@ window.FishRsiLab = (() => {
   let proposalFilter = 'pending';
   let bound = false;
   const openCandidateDiffs = new Map();
-  const openProposalDiffs = new Set();
+  const openProposalDiffs = new Map();
 
   const STATUS_META = {
     pending_review: ['待你确认', 'badge gemini'],
@@ -205,12 +205,13 @@ window.FishRsiLab = (() => {
 
     const grid = el('div', 'updater-status-grid');
     const pendingCnt = cycle.pending_count ?? 0;
+    const staleCnt = cycle.stale_count ?? 0;
     const deployedCnt = cycle.deployed_count ?? 0;
     const fbPendingCnt = cycle.pending_feedback_count ?? 0;
 
     const kpis = [
       ['待处理建议/问题', `${fbPendingCnt} 条`],
-      ['待你确认方案', `${pendingCnt} 条`],
+      ['待你确认方案', staleCnt > 0 ? `${pendingCnt} 条（${staleCnt} 条过时）` : `${pendingCnt} 条`],
       ['已应用', `${deployedCnt} 条`],
       ['近 24 小时激活', data.ledger?.error ? '读取失败' : `${data.ledger?.activations_24h ?? 0} / ${data.ledger?.activation_limit ?? '—'}`],
       ['当前推理模型', data.resolved_model || 'gemini-4-neon-high'],
@@ -275,6 +276,16 @@ window.FishRsiLab = (() => {
         el('span', stCls, stLabel),
         el('span', 'badge', p.risk_label || '低风险')
       );
+      if (p.stale) {
+        titleWrap.append(el('span', 'badge err', '补丁已过时'));
+      } else if (p.base_hash_status === 'missing') {
+        titleWrap.append(el('span', 'badge warn', '缺基线哈希 · 未验证'));
+      } else if (p.hash_verified) {
+        titleWrap.append(el('span', 'badge ok', '基线已校验'));
+      }
+      if (p.regenerated_from) {
+        titleWrap.append(el('span', 'badge', '重新生成'));
+      }
       if ((p.feedback_quotes || []).length) {
         titleWrap.append(el('span', 'badge warn', '回应你的建议'));
       }
@@ -283,6 +294,12 @@ window.FishRsiLab = (() => {
       const meta = el('span', 'muted tabular rsi-proposal-time', `${p.model_id || '-'} · ${fmtTs(p.created_at)}`);
       head.append(titleWrap, meta);
       card.append(head);
+
+      if (p.stale && p.stale_reason) {
+        card.append(el('div', 'updater-error-box rsi-stale-box', `补丁已不适用：${p.stale_reason}`));
+      } else if (p.applicability_state === 'unverified_legacy' && p.stale_reason) {
+        card.append(el('div', 'rsi-legacy-note', p.stale_reason));
+      }
 
       if ((p.feedback_quotes || []).length) {
         card.append(el('div', 'rsi-quote-banner', `对应你的建议：「${p.feedback_quotes[0]}」`));
@@ -327,13 +344,23 @@ window.FishRsiLab = (() => {
       const isBusy = busyProposalId === p.proposal_id;
 
       if (p.status === 'pending_review' || p.status === 'test_failed') {
-        const approveBtn = el('button', 'btn btn-primary btn-sm', isBusy ? '沙箱测试中…' : (p.status === 'test_failed' ? '重试测试并上线' : '同意并测试上线'));
-        approveBtn.type = 'button';
         const blocked = !data.settings?.enabled || data.restart?.state === 'recovery_failed'
           || !!data.ledger?.error || (data.proposals || []).some(item => item.status === 'recovery_failed');
-        approveBtn.disabled = !!busyProposalId || !!data.running || blocked;
-        if (blocked) approveBtn.title = '请先启用有限自我改进，并确认账本和恢复状态正常';
+        const approveBtn = el('button', p.stale ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm', isBusy ? '沙箱测试中…' : (p.status === 'test_failed' ? '重试测试并上线' : '同意并测试上线'));
+        approveBtn.type = 'button';
+        approveBtn.disabled = !!busyProposalId || !!data.running || blocked || !!p.stale;
+        if (p.stale) approveBtn.title = p.stale_reason || '原补丁已过时，请基于当前源码重新生成';
+        else if (blocked) approveBtn.title = '请先启用有限自我改进，并确认账本和恢复状态正常';
         approveBtn.addEventListener('click', () => changeProposal(p, false));
+
+        if (p.stale || p.can_regenerate) {
+          const regenBtn = el('button', p.stale ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm', '重新生成');
+          regenBtn.type = 'button';
+          regenBtn.disabled = !!busyProposalId || !!data.running || !data.settings?.enabled || data.restart?.state === 'recovery_failed' || !p.can_regenerate;
+          if (!p.can_regenerate) regenBtn.title = p.stale_reason || '当前目标文件不可重新生成';
+          regenBtn.addEventListener('click', () => regenerateProposal(p));
+          actions.append(regenBtn);
+        }
 
         const dismissBtn = el('button', 'btn btn-ghost btn-sm', '忽略');
         dismissBtn.type = 'button';
@@ -352,18 +379,14 @@ window.FishRsiLab = (() => {
       const diffOpen = openProposalDiffs.has(p.proposal_id);
       const diffBtn = el('button', 'btn btn-ghost btn-sm', diffOpen ? '收起代码改动' : '查看代码改动');
       diffBtn.type = 'button';
-      diffBtn.addEventListener('click', () => {
-        if (openProposalDiffs.has(p.proposal_id)) openProposalDiffs.delete(p.proposal_id);
-        else openProposalDiffs.add(p.proposal_id);
-        if (snapshot) renderProposals(snapshot);
-      });
+      diffBtn.addEventListener('click', () => toggleProposalDiff(p));
       actions.append(diffBtn);
 
       foot.append(actions);
       card.append(foot);
 
       if (diffOpen) {
-        card.append(el('pre', 'rsi-diff-pre', p.diff_text || '(无 Diff 文本)'));
+        card.append(el('pre', 'rsi-diff-pre', openProposalDiffs.get(p.proposal_id) || p.diff_text || '(无 Diff 文本)'));
       }
 
       box.append(card);
@@ -664,6 +687,47 @@ window.FishRsiLab = (() => {
     } finally {
       busyProposalId = '';
       if (snapshot) render(snapshot);
+    }
+  }
+
+  async function toggleProposalDiff(p) {
+    const pid = p.proposal_id;
+    if (openProposalDiffs.has(pid)) {
+      openProposalDiffs.delete(pid);
+      if (snapshot) renderProposals(snapshot);
+      return;
+    }
+    if (typeof p.diff_text === 'string' && p.diff_text.length > 0) {
+      openProposalDiffs.set(pid, p.diff_text);
+      if (snapshot) renderProposals(snapshot);
+      return;
+    }
+    try {
+      const res = await api(`/api/rsi/proposals/${encodeURIComponent(pid)}/diff`);
+      openProposalDiffs.set(pid, res.diff_text || '(无 Diff 文本)');
+      if (snapshot) renderProposals(snapshot);
+    } catch (err) {
+      showToast('读取提案代码改动失败：' + err.message, 'err');
+    }
+  }
+
+  async function regenerateProposal(p) {
+    if (busyProposalId || snapshot?.running) return;
+    const ok = await askConfirm({
+      title: '基于当前源码重新生成提案',
+      okText: '确认重新生成',
+      desc: `为「${p.plain_title}」重新生成一条新方案？原有历史记录会完整保留，新方案仍需你手动确认后才会测试上线。`,
+    });
+    if (!ok || busyProposalId) return;
+    try {
+      const res = await api(`/api/rsi/proposals/${encodeURIComponent(p.proposal_id)}/regenerate`, {
+        method: 'POST',
+        body: '{}',
+      });
+      if (res.status) render(res.status);
+      showToast('已启动重新生成（旧记录已保留），完成后会自动展示新提案', 'ok');
+    } catch (err) {
+      showToast('重新生成失败：' + err.message, 'err');
     }
   }
 

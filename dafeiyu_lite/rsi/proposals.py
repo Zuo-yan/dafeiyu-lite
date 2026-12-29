@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from ..update_recovery import write_json
 from .deployment import (
-    MAX_LIMITED_CHANGED_FILES, MAX_LIMITED_DIFF_LINES,
+    APPROVABLE, MAX_LIMITED_CHANGED_FILES, MAX_LIMITED_DIFF_LINES,
     infer_regression_tests as infer_regression_tests, rollback_proposal as rollback_proposal,
     test_and_deploy_proposal as test_and_deploy_proposal,
 )
@@ -30,7 +30,7 @@ from .feedback import ChatFeedbackItem, RsiFeedbackStore, feedback_batch, safe_f
 from .guardrails import evaluate_guardrails, is_rsi_protected_path, normalize_rel_path
 from .models import PatchEdit
 from .patcher import PatchApplicationError, apply_edits_in_memory, compute_patch_sha256, render_unified_diff
-from .revisions import fingerprints, read_sources
+from .revisions import Revision, fingerprints, read_sources
 
 CHANGE_TYPE_LABELS: dict[str, str] = {
     "bugfix": "修复 Bug",
@@ -72,6 +72,7 @@ class LimitedProposal:
     feedback_ids: list[str] = field(default_factory=list)
     feedback_quotes: list[str] = field(default_factory=list)
     backup_rel_dir: str = ""
+    regenerated_from: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
     deployed_at: float = 0.0
@@ -90,6 +91,7 @@ class LimitedProposal:
             "risk_label": RISK_LABELS.get(self.risk_level, "低风险"),
             "target_files": list(self.target_files),
             "diff_lines": int(self.diff_lines),
+            "has_diff": bool(self.diff_text),
             "patch_sha256": self.patch_sha256,
             "model_id": self.model_id,
             "source": self.source,
@@ -98,6 +100,9 @@ class LimitedProposal:
             "test_checks": list(self.test_checks),
             "feedback_ids": list(self.feedback_ids),
             "feedback_quotes": list(self.feedback_quotes),
+            "regenerated_from": self.regenerated_from,
+            "base_hash_status": "recorded" if self.base_hashes else "missing",
+            "hash_verified": False,
             "can_rollback": bool(self.status == "deployed" and self.backup_rel_dir),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -141,11 +146,112 @@ class LimitedProposal:
             feedback_ids=[str(x) for x in (raw.get("feedback_ids") or [])],
             feedback_quotes=[quote for x in (raw.get("feedback_quotes") or []) if (quote := safe_feedback_text(str(x)))],
             backup_rel_dir=str(raw.get("backup_rel_dir") or ""),
+            regenerated_from=str(raw.get("regenerated_from") or ""),
             created_at=float(raw.get("created_at") or 0.0),
             updated_at=float(raw.get("updated_at") or 0.0),
             deployed_at=float(raw.get("deployed_at") or 0.0),
             rolled_back_at=float(raw.get("rolled_back_at") or 0.0),
         )
+
+
+def evaluate_proposal_applicability(repo_root: Path, proposal: LimitedProposal) -> dict[str, Any]:
+    """只读评估提案对当前源码的适用性（绝不自动审批、绝不自动删除、缺历史哈希永不标为已验证）。"""
+    has_base_hashes = bool(proposal.base_hashes)
+    if proposal.status not in APPROVABLE:
+        return {
+            "applicability_state": "historical",
+            "stale": False,
+            "stale_code": "",
+            "stale_reason": "",
+            "base_hash_status": "recorded" if has_base_hashes else "missing",
+            "hash_verified": False,
+            "can_regenerate": False,
+        }
+
+    targets = [normalize_rel_path(f) for f in proposal.target_files if str(f or "").strip()]
+    target_label = "、".join(targets) or "未知文件"
+
+    if not proposal.diff_text or compute_patch_sha256(proposal.diff_text) != proposal.patch_sha256:
+        return {
+            "applicability_state": "stale",
+            "stale": True,
+            "stale_code": "diff_mismatch",
+            "stale_reason": "保存的补丁差异摘要不一致，原补丁已不可直接应用，请基于当前源码重新生成。",
+            "base_hash_status": "recorded" if has_base_hashes else "missing",
+            "hash_verified": False,
+            "can_regenerate": True,
+        }
+
+    try:
+        before = read_sources(Path(repo_root).resolve(), targets)
+    except (OSError, ValueError) as err:
+        return {
+            "applicability_state": "stale",
+            "stale": True,
+            "stale_code": "target_missing",
+            "stale_reason": f"目标文件（{target_label}）已不存在或不再允许修改：{err}",
+            "base_hash_status": "unreadable" if has_base_hashes else "missing",
+            "hash_verified": False,
+            "can_regenerate": False,
+        }
+
+    cur_hashes = fingerprints(before)
+    if has_base_hashes:
+        changed = [
+            name for name in targets
+            if proposal.base_hashes.get(name) != cur_hashes.get(name)
+        ]
+        if changed or set(proposal.base_hashes.keys()) != set(cur_hashes.keys()):
+            changed_label = "、".join(changed or targets)
+            return {
+                "applicability_state": "stale",
+                "stale": True,
+                "stale_code": "base_changed",
+                "stale_reason": f"提案生成后源码已变化（{changed_label}），旧补丁已不适用，请基于当前源码重新生成。",
+                "base_hash_status": "changed",
+                "hash_verified": False,
+                "can_regenerate": True,
+            }
+
+    try:
+        edits = [
+            PatchEdit(rel_path=str(e.get("path") or ""), search=str(e.get("search") or ""), replace=str(e.get("replace") or ""))
+            for e in proposal.edits
+            if isinstance(e, dict)
+        ]
+        Revision.prepare(before, edits, proposal.patch_sha256)
+    except (PatchApplicationError, ValueError):
+        return {
+            "applicability_state": "stale",
+            "stale": True,
+            "stale_code": "patch_not_applicable",
+            "stale_reason": f"旧补丁上下文在当前源码（{target_label}）中已无法匹配，请保留记录并基于当前源码重新生成。",
+            "base_hash_status": "matched" if has_base_hashes else "missing",
+            "hash_verified": False,
+            "can_regenerate": True,
+        }
+
+    if not has_base_hashes:
+        # 严格规则：缺少历史基线哈希时绝不可误标为已验证
+        return {
+            "applicability_state": "unverified_legacy",
+            "stale": False,
+            "stale_code": "",
+            "stale_reason": "历史提案缺少基线文件哈希，尚未校验基线一致性；可在内存重建，建议谨慎核对或重新生成。",
+            "base_hash_status": "missing",
+            "hash_verified": False,
+            "can_regenerate": True,
+        }
+
+    return {
+        "applicability_state": "applicable",
+        "stale": False,
+        "stale_code": "",
+        "stale_reason": "",
+        "base_hash_status": "matched",
+        "hash_verified": True,
+        "can_regenerate": proposal.status == "test_failed",
+    }
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -349,8 +455,28 @@ def build_limited_proposal_prompt(
     findings_by_file: dict[str, list[DiagnosticFinding]],
     pending_feedback: Sequence[ChatFeedbackItem] = (),
     max_proposals: int = 3,
+    regenerate_from: LimitedProposal | None = None,
 ) -> str:
     """构造「有限自我改进」提案提示词：优先回应聊天反馈与用户建议，并输出通俗人话说明 + 最小补丁。"""
+    regen_section = ""
+    if regenerate_from is not None:
+        regen_info = json.dumps(
+            {
+                "previous_proposal_id": regenerate_from.proposal_id,
+                "previous_title": regenerate_from.plain_title,
+                "previous_what": regenerate_from.plain_what,
+                "previous_why": regenerate_from.plain_why,
+                "target_files": list(regenerate_from.target_files),
+                "feedback_quotes": list(regenerate_from.feedback_quotes[:3]),
+            },
+            ensure_ascii=False,
+        )
+        regen_section = (
+            "## 重新生成说明（旧补丁已过时或待刷新，旧记录将保留）\n"
+            "请结合以下原提案意图，基于当前最新源码重新生成一条精确适用、最小改动的补丁；若当前源码已经修复该问题则输出空 proposals 列表：\n"
+            + regen_info
+            + "\n\n"
+        )
     feedback_section = ""
     pending_feedback = feedback_batch(pending_feedback)
     if pending_feedback:
@@ -416,6 +542,7 @@ def build_limited_proposal_prompt(
         "  ]\n"
         "}\n"
         "```\n\n"
+        + regen_section
         + feedback_section
         + "\n\n".join(file_blocks)
     )
@@ -430,6 +557,8 @@ async def generate_limited_proposals(
     include_chat: bool = True,
     source: str = "daily_24h",
     max_proposals: int = 3,
+    forced_target_files: Sequence[str] | None = None,
+    regenerate_from: LimitedProposal | None = None,
 ) -> list[LimitedProposal]:
     """执行一次有限自我改进分析（优先响应聊天/手动建议），自动过滤不合格补丁并落盘为 `pending_review`。"""
     repo_root = Path(repo_root).resolve()
@@ -438,13 +567,35 @@ async def generate_limited_proposals(
     pending_fb = feedback_batch(feedback_store.list_items(status="pending"), include_chat=include_chat) if feedback_store else []
     fb_by_id = {fb.feedback_id: fb for fb in pending_fb}
 
-    target_files, findings_by_file = _select_limited_targets(
-        repo_root,
-        findings,
-        existing,
-        pending_feedback=pending_fb,
-        max_files=3,
-    )
+    if forced_target_files:
+        by_file_all: dict[str, list[DiagnosticFinding]] = {}
+        for f in findings:
+            by_file_all.setdefault(normalize_rel_path(f.rel_path), []).append(f)
+        target_files = []
+        for raw_rel in forced_target_files:
+            rel = normalize_rel_path(raw_rel)
+            if not rel or rel in target_files or is_rsi_protected_path(rel):
+                continue
+            abs_p = repo_root / rel
+            if not abs_p.is_file():
+                continue
+            try:
+                if abs_p.stat().st_size > MAX_FILE_PROMPT_CHARS * 2:
+                    continue
+            except OSError:
+                continue
+            target_files.append(rel)
+        findings_by_file = {rel: by_file_all.get(rel, []) for rel in target_files}
+        if not target_files:
+            raise ValueError("原提案涉及的目标文件已不存在或受保护，无法基于原文件重新生成")
+    else:
+        target_files, findings_by_file = _select_limited_targets(
+            repo_root,
+            findings,
+            existing,
+            pending_feedback=pending_fb,
+            max_files=3,
+        )
     if not target_files:
         store.save_cycle_state(source=source, generated=0, error="暂无新的待巡检候选文件（其余文件已有待审提案）")
         return []
@@ -455,6 +606,7 @@ async def generate_limited_proposals(
         findings_by_file=findings_by_file,
         pending_feedback=pending_fb,
         max_proposals=max_proposals,
+        regenerate_from=regenerate_from,
     )
     reviewed_sources = fingerprints(read_sources(repo_root, target_files))
     raw_text, used_model = await llm_call(prompt, f"limited_rsi:{source}")
@@ -536,6 +688,9 @@ async def generate_limited_proposals(
             if str(fid).strip() in fb_by_id
         ]
         linked_quotes = [fb_by_id[fid].user_text[:120] for fid in linked_ids]
+        if regenerate_from is not None and not linked_ids and regenerate_from.feedback_ids:
+            linked_ids = list(regenerate_from.feedback_ids)
+            linked_quotes = list(regenerate_from.feedback_quotes)
 
         prop = LimitedProposal(
             proposal_id=f"prop_{datetime.fromtimestamp(now, ZoneInfo('UTC')):%Y%m%d_%H%M%S}_{secrets.token_hex(3)}",
@@ -556,6 +711,7 @@ async def generate_limited_proposals(
             status="pending_review",
             feedback_ids=linked_ids,
             feedback_quotes=linked_quotes,
+            regenerated_from=regenerate_from.proposal_id if regenerate_from is not None else "",
             created_at=now,
             updated_at=now,
         )

@@ -2131,6 +2131,20 @@
                 </div>
                 <span class="ftc-desc">超限后用向量聚类合并碎片、软归档过期项并保留撤销日志</span>
               </label>
+              <label class="feature-toggle-card">
+                <div class="ftc-head">
+                  <input id="gr-window-local-prep" type="checkbox" checked />
+                  <strong>换窗前本地静默预备</strong>
+                </div>
+                <span class="ftc-desc">确定需要换窗时，先在本地预组装静态人设、有效摘要与置顶记忆；零模型调用、零额度消耗，绝不发消息。</span>
+              </label>
+              <label class="feature-toggle-card">
+                <div class="ftc-head">
+                  <input id="gr-window-silent-prewarm" type="checkbox" />
+                  <strong>静默模型预读（实验 · 默认关闭）</strong>
+                </div>
+                <span class="ftc-desc">仅在明确换窗、主机空闲且安全禁工具时在隔离候选会话预读；会消耗额度与 Token，绝不向 QQ 发消息或写记录。</span>
+              </label>
             </div>
             <div class="spacetime-form-grid">
               <div>
@@ -2165,6 +2179,25 @@
                 <label class="field-label" for="gr-consolidation-model">指定整理模型（留空则随当前主模型）</label>
                 <input id="gr-consolidation-model" class="input tabular" type="text" placeholder="留空默认跟随主模型" />
               </div>
+              <div>
+                <label class="field-label" for="gr-window-prewarm-max-attempts">单会话每小时预读上限（次，1 ~ 12）</label>
+                <input id="gr-window-prewarm-max-attempts" class="input tabular" type="number" min="1" max="12" value="3" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-window-prewarm-timeout">单次静默预读超时（秒，3 ~ 30）</label>
+                <input id="gr-window-prewarm-timeout" class="input tabular" type="number" min="3" max="30" value="12" />
+              </div>
+              <div>
+                <label class="field-label" for="gr-window-prewarm-cooldown">单会话预读冷却时长（秒，30 ~ 3600）</label>
+                <input id="gr-window-prewarm-cooldown" class="input tabular" type="number" min="30" max="3600" step="30" value="300" />
+              </div>
+            </div>
+            <div id="window-prewarm-status-box" class="prewarm-diag-box" aria-live="polite">
+              <div class="row-between" style="flex-wrap:wrap; gap:8px;">
+                <strong style="font-size:13px;">换窗预备与静默预读诊断摘要</strong>
+                <span id="window-prewarm-mode-badge" class="badge">本地预备开 · 模型预读关</span>
+              </div>
+              <div id="window-prewarm-summary-text" class="muted tabular" style="font-size:12px;">等待采集窗口预备与预读统计…</div>
             </div>
           </div>
 

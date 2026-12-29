@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -112,22 +113,156 @@ class PatrolSummary:
         }
 
 
-def _git_meta(repo_root: Path) -> tuple[str, str]:
-    def _run(args: list[str]) -> str:
-        try:
-            proc = subprocess.run(
-                ["git", *args],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            return proc.stdout.strip() if proc.returncode == 0 else ""
-        except Exception:
-            return ""
+_GIT_META_LOCK = threading.RLock()
+_GIT_META_CACHE: dict[Path, tuple[float, tuple[int, int, int, int, int, int], tuple[str, str]]] = {}
+_GIT_META_TTL_SEC = 5.0
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{12,64}$")
 
-    return _run(["rev-parse", "--abbrev-ref", "HEAD"]) or "unknown", _run(["rev-parse", "--short=12", "HEAD"]) or "unknown"
+
+def clear_git_meta_cache() -> None:
+    """清空 Git 元数据缓存（用于测试或分支切换后强制重读）。"""
+    with _GIT_META_LOCK:
+        _GIT_META_CACHE.clear()
+
+
+def _resolve_git_dirs(repo_root: Path) -> tuple[Path | None, Path | None]:
+    """解析普通仓库与 git worktree 的 (git_dir, common_dir)，零子进程。"""
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git, dot_git
+    if dot_git.is_file():
+        try:
+            first = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if first.startswith("gitdir:"):
+                raw = first[len("gitdir:"):].strip()
+                git_dir = Path(raw)
+                if not git_dir.is_absolute():
+                    git_dir = (repo_root / git_dir).resolve()
+                common_dir = git_dir
+                cd_file = git_dir / "commondir"
+                if cd_file.is_file():
+                    cd_raw = cd_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if cd_raw:
+                        cd_path = Path(cd_raw)
+                        common_dir = cd_path if cd_path.is_absolute() else (git_dir / cd_path).resolve()
+                return git_dir, common_dir
+        except OSError:
+            return None, None
+    return None, None
+
+
+def _stat_pair(path: Path | None) -> tuple[int, int]:
+    if path is None:
+        return (-1, -1)
+    try:
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (-1, -1)
+
+
+def _lookup_packed_ref(common_dir: Path, ref_name: str) -> str:
+    packed = common_dir / "packed-refs"
+    if not packed.is_file():
+        return ""
+    try:
+        for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or line.startswith("^"):
+                continue
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and parts[1].strip() == ref_name and _HEX_SHA_RE.fullmatch(parts[0].strip()):
+                return parts[0].strip()[:12]
+    except OSError:
+        return ""
+    return ""
+
+
+def _read_git_meta_fast(repo_root: Path) -> tuple[tuple[str, str] | None, tuple[int, int, int, int, int, int]]:
+    """纯 Python 读取 .git/HEAD 与目标引用，避免正常状态查询派生 Git 子进程。"""
+    git_dir, common_dir = _resolve_git_dirs(repo_root)
+    if git_dir is None or common_dir is None:
+        return ("unknown", "unknown"), (-1, -1, -1, -1, -1, -1)
+    head_file = git_dir / "HEAD"
+    head_stat = _stat_pair(head_file)
+    if head_stat == (-1, -1):
+        return ("unknown", "unknown"), (*head_stat, -1, -1, -1, -1)
+    try:
+        head_raw = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None, (*head_stat, -1, -1, -1, -1)
+    if head_raw.startswith("ref:"):
+        ref_name = head_raw[4:].strip()
+        branch = ref_name[len("refs/heads/"):] if ref_name.startswith("refs/heads/") else ref_name
+        ref_file = common_dir / ref_name
+        if not ref_file.is_file():
+            alt_ref = git_dir / ref_name
+            if alt_ref.is_file():
+                ref_file = alt_ref
+        ref_stat = _stat_pair(ref_file)
+        packed_stat = _stat_pair(common_dir / "packed-refs")
+        sig = (*head_stat, *ref_stat, *packed_stat)
+        sha = ""
+        if ref_stat != (-1, -1):
+            try:
+                raw_sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                if _HEX_SHA_RE.fullmatch(raw_sha):
+                    sha = raw_sha[:12]
+            except OSError:
+                sha = ""
+        if not sha:
+            sha = _lookup_packed_ref(common_dir, ref_name)
+        if sha:
+            return (branch or "unknown", sha), sig
+        return None, sig
+    if _HEX_SHA_RE.fullmatch(head_raw):
+        sig = (*head_stat, -1, -1, -1, -1)
+        return ("HEAD", head_raw[:12]), sig
+    return None, (*head_stat, -1, -1, -1, -1)
+
+
+def _git_meta(repo_root: Path, *, use_cache: bool = True) -> tuple[str, str]:
+    root = Path(repo_root).resolve()
+    now = time.monotonic()
+    fast_val, sig = _read_git_meta_fast(root)
+    if use_cache:
+        with _GIT_META_LOCK:
+            cached = _GIT_META_CACHE.get(root)
+            if cached is not None:
+                cached_at, cached_sig, cached_meta = cached
+                if cached_sig == sig and (now - cached_at) < _GIT_META_TTL_SEC:
+                    return cached_meta
+    if fast_val is not None:
+        with _GIT_META_LOCK:
+            _GIT_META_CACHE[root] = (now, sig, fast_val)
+        return fast_val
+
+    # 兜底：仅在非标准 Git 引用后端（如 reftable）下回退 git rev-parse
+    try:
+        proc_branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        proc_head = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        branch = proc_branch.stdout.strip() if proc_branch.returncode == 0 else "unknown"
+        head = proc_head.stdout.strip()[:12] if proc_head.returncode == 0 else "unknown"
+        result = (branch or "unknown", head or "unknown")
+    except Exception:
+        result = ("unknown", "unknown")
+    with _GIT_META_LOCK:
+        _GIT_META_CACHE[root] = (now, sig, result)
+    return result
 
 
 def _read_version(repo_root: Path) -> str:

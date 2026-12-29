@@ -38,11 +38,12 @@ from .engine import CodeRsiEngine, MetaPolicyBatchReport, VerifiedRollbackContro
 from .diagnostics import DiagnosticFinding, scan_codebase_diagnostics
 from .agy_provider import AgyAcpPatchProvider, resolve_agy_binary, resolve_best_rsi_model, resolve_default_agy_model
 from .feedback import ChatFeedbackItem, RsiFeedbackStore, detect_chat_feedback, infer_hint_files
-from .patrol import PatrolLock, PatrolLockError, PatrolSummary, export_verified_candidate, run_rsi_patrol
+from .patrol import PatrolLock, PatrolLockError, PatrolSummary, clear_git_meta_cache, export_verified_candidate, run_rsi_patrol
 from .proposals import (
     CHANGE_TYPE_LABELS,
     LimitedProposal,
     RsiProposalStore,
+    evaluate_proposal_applicability,
     generate_limited_proposals,
     rollback_proposal,
     test_and_deploy_proposal,
@@ -88,10 +89,12 @@ __all__ = [
     "apply_edits_to_tree",
     "build_proposal_prompt",
     "build_repair_prompt",
+    "clear_git_meta_cache",
     "compute_patch_sha256",
     "default_rsi_settings",
     "detect_chat_feedback",
     "evaluate_guardrails",
+    "evaluate_proposal_applicability",
     "export_verified_candidate",
     "infer_hint_files",
     "generate_limited_proposals",
