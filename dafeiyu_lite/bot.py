@@ -8,6 +8,7 @@ import hashlib
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Awaitable, Iterable
@@ -17,6 +18,7 @@ from botpy.message import C2CMessage, GroupMessage
 
 from .config import AppConfig
 from .companionship import bound_scopes, group_pair, incoming_date, owner_in_scope, qq_push_authorized, record_meeting
+from .inference_metrics import finalize_trace_stages, record_stage_ms
 from .memory_cues import safe_detail
 from .persona import sanitize_qq_plain_text
 from .private_notebook import notebook_command
@@ -593,6 +595,7 @@ class DafeiyuLiteClient(botpy.Client):
         return notify()
 
     async def _handle_message(self, **kwargs) -> None:
+        recv_started = time.perf_counter()
         item = Incoming(**kwargs)
         if item.kind == "nudge" and not (item.scope_type == "private" and item.is_owner
                                          and self.hub.config.qq_private_play):
@@ -628,6 +631,7 @@ class DafeiyuLiteClient(botpy.Client):
         if not hasattr(self, "_inbox"):
             self._inbox = QQInbox(self._dispatch_batch, on_busy=self._busy_notice)
         cfg = self.hub.config
+        self.hub.qq_health.record_stage("receive", (time.perf_counter() - recv_started) * 1000.0)
         task = self._inbox.submit(
             item, merge_ms=cfg.qq_private_merge_ms if item.scope_type == "private" else cfg.qq_group_merge_ms,
             image_sec=self.PURE_IMAGE_DEBOUNCE_SEC,
@@ -658,12 +662,19 @@ class DafeiyuLiteClient(botpy.Client):
         refs = tuple((idx, part.content, f"附带{len(part.image_urls)}张图" if part.image_urls else "")
                      for part in batch.parts for idx in part.indexes)
         loop = asyncio.get_running_loop()
-        trace = {"messages": len(batch.parts), "delivery": "pending",
-                 "inbox_ms": round((loop.time() - batch.started) * 1000, 1)}
+        batch_wait_ms = round((loop.time() - batch.started) * 1000, 2)
+        trace = {
+            "messages": len(batch.parts),
+            "delivery": "pending",
+            "inbox_ms": round(batch_wait_ms, 1),
+            "stages_ms": {"receive": 0.0, "batch_wait": batch_wait_ms},
+            "stage_counts": {"receive": len(batch.parts), "batch_wait": 1},
+        }
         await self._process_ready_message(
             item=item, merged_text=text, merged_urls=urls, qq_refs=refs, trace=trace,
         )
         trace["qq_total_ms"] = round((loop.time() - batch.started) * 1000, 1)
+        finalize_trace_stages(trace)
 
     async def _quick_reply(self, item: Incoming, refs: tuple, *, text: str = "",
                            suggestions: tuple[str, ...] = (), sticker: str = "", file_name: str = "",
@@ -885,7 +896,7 @@ class DafeiyuLiteClient(botpy.Client):
         chunks = prepare_qq_bubbles(raw, scope_type=scope_type, has_sticker=has_media or has_sticker,
                                     reserved=reserved)
         sent_parts: list[Receipt] = []
-        send_started = asyncio.get_running_loop().time()
+        send_started = time.perf_counter()
         for seq, chunk in enumerate(chunks, start=1 + reserved):
             if sent_parts:
                 await asyncio.sleep(human_bubble_delay_sec(chunk))
@@ -894,7 +905,7 @@ class DafeiyuLiteClient(botpy.Client):
             if not sent:
                 break
             if not sent_parts:
-                trace["first_send_ms"] = round((asyncio.get_running_loop().time() - send_started) * 1000, 1)
+                trace["first_send_ms"] = round((time.perf_counter() - send_started) * 1000, 1)
             sent_parts.append(sent)
 
         image = None
@@ -911,7 +922,7 @@ class DafeiyuLiteClient(botpy.Client):
                 if image:
                     sticker = res["sticker"]
         if image and not sent_parts:
-            trace["first_send_ms"] = round((asyncio.get_running_loop().time() - send_started) * 1000, 1)
+            trace["first_send_ms"] = round((time.perf_counter() - send_started) * 1000, 1)
         if not chunks and not image:
             # 纯配图上传失败时仍给用户明确反馈。已尝试的富媒体序号不复用。
             attempted_media = has_media or has_sticker
@@ -919,7 +930,10 @@ class DafeiyuLiteClient(botpy.Client):
                     else "本鱼刚才没接上话，再说一次好吗？")
             fallback = await send_text(message, text, sequence=reserved + 1 + int(attempted_media), max_attempts=2)
             if fallback:
-                trace["first_send_ms"] = round((asyncio.get_running_loop().time() - send_started) * 1000, 1)
+                trace["first_send_ms"] = round((time.perf_counter() - send_started) * 1000, 1)
+            send_confirm_ms = round((time.perf_counter() - send_started) * 1000, 2)
+            record_stage_ms("send_confirm", send_confirm_ms, trace=trace, replace=True)
+            self.hub.qq_health.record_stage("send_confirm", send_confirm_ms)
             trace["delivery"] = "fallback" if fallback else "unconfirmed"
             self._count_delivery(trace["delivery"])
             self.hub.record_qq_delivery(
@@ -939,6 +953,9 @@ class DafeiyuLiteClient(botpy.Client):
         text_complete = not raw or "".join(content.split()) == "".join(expected.split())
         complete = (len(sent_parts) == len(chunks) and text_complete
                     and (not (has_media or has_sticker) or image is not None))
+        send_confirm_ms = round((time.perf_counter() - send_started) * 1000, 2)
+        record_stage_ms("send_confirm", send_confirm_ms, trace=trace, replace=True)
+        self.hub.qq_health.record_stage("send_confirm", send_confirm_ms)
         trace["delivery"] = "unconfirmed" if not (sent_parts or image) else "ok" if complete else "partial"
         self._count_delivery(trace["delivery"])
         self.hub.record_qq_delivery(

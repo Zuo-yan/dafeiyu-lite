@@ -14,7 +14,7 @@ from typing import Callable
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot, finite_quota_value
-from ..inference_metrics import first_text, measure_call, token_counts
+from ..inference_metrics import first_text, measure_call, measure_stage, token_counts
 from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import ReplyRequest, ReplyResult
 from .window import WindowBackend, SessionMeta as _SessionMeta
@@ -339,6 +339,8 @@ class AgyAcpBackend(WindowBackend):
         if not self.config.agy_bin:
             raise FileNotFoundError("未找到官方 agy 可执行文件，请检查 PATH 或 AGY_BIN。")
         self.config.ensure_dirs()
+        if self._sessions or self._session_meta:
+            self.note_process_restart(self._sessions.keys())
         self._sessions.clear()
         self._session_models.clear()
         self._session_tokens.clear()
@@ -373,6 +375,8 @@ class AgyAcpBackend(WindowBackend):
     async def _terminate_proc(self) -> None:
         proc = self._proc
         self._proc = None
+        if self._sessions or self._session_meta:
+            self.note_process_restart(self._sessions.keys())
         self._sessions.clear()
         self._session_models.clear()
         self._session_tokens.clear()
@@ -494,11 +498,12 @@ class AgyAcpBackend(WindowBackend):
 
     async def _open_session(self, target_model: str | None = None) -> str:
         chosen_model = (target_model or self.model_id).strip()
-        res, _ = await self._rpc_call(
-            "session/new",
-            {"cwd": str(self.config.agy_sandbox_dir), "mcpServers": []},
-            timeout=12.0,
-        )
+        with measure_stage("session_new"):
+            res, _ = await self._rpc_call(
+                "session/new",
+                {"cwd": str(self.config.agy_sandbox_dir), "mcpServers": []},
+                timeout=12.0,
+            )
         sid = res.get("sessionId")
         if not sid:
             raise RuntimeError("agy acp session/new 未返回 sessionId")
@@ -512,11 +517,12 @@ class AgyAcpBackend(WindowBackend):
             raise ValueError(f"模型 {chosen_model} 为 Orchestrator 调度模型，已从聊天模型目录中禁用")
         if self.model_catalog and chosen_model not in self.model_catalog:
             raise ValueError(f"当前 Antigravity ACP 账号未提供模型 {chosen_model}")
-        await self._rpc_call(
-            "session/set_model",
-            {"sessionId": sid, "modelId": chosen_model},
-            timeout=12.0,
-        )
+        with measure_stage("session_set_model"):
+            await self._rpc_call(
+                "session/set_model",
+                {"sessionId": sid, "modelId": chosen_model},
+                timeout=12.0,
+            )
         return sid
 
     def _within_window_budget(
@@ -629,11 +635,12 @@ class AgyAcpBackend(WindowBackend):
                     raise ValueError(f"模型 {chosen_model} 为 Orchestrator 调度模型，已禁用")
                 if self.model_catalog and chosen_model not in self.model_catalog:
                     raise ValueError(f"当前 Antigravity ACP 账号未提供模型 {chosen_model}")
-                await self._rpc_call(
-                    "session/set_model",
-                    {"sessionId": sid, "modelId": chosen_model},
-                    timeout=12.0,
-                )
+                with measure_stage("session_set_model"):
+                    await self._rpc_call(
+                        "session/set_model",
+                        {"sessionId": sid, "modelId": chosen_model},
+                        timeout=12.0,
+                    )
                 self._session_models[scope_key] = chosen_model
                 if meta is not None:
                     meta.model_id = chosen_model

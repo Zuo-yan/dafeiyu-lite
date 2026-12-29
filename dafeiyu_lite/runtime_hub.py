@@ -23,7 +23,7 @@ from .api_resilience import ApiCircuitBreaker
 from .api_secrets import ApiSecretStore, VALID_GEMINI_PROVIDERS
 from .backends import AgyAcpBackend, CodexAppServerBackend, LLMBackend, ReplyRequest
 from .backends.agy_acp import filter_and_sort_models, is_excluded_model, pool_key_for_model
-from .backends.window import WindowBackend
+from .backends.window import WindowBackend, WindowSwitchReason
 from .cognition import OwnerCognitionManager
 from .companionship import (
     BRIDGE_KEYS, bound_scopes, calendar_note, calendar_snapshot, confirm_deployed, confirm_meeting, group_pair, initialize_dates,
@@ -43,7 +43,7 @@ from .memory_cues import (
     safe_detail,
     wants_episode_detail,
 )
-from .inference_metrics import capture_calls, summarize_calls
+from .inference_metrics import capture_calls, finalize_trace_stages, measure_stage, record_stage_ms, summarize_calls
 from .life_engine import DafeiyuLifeEngine
 from .memory_backup import (
     MemoryBackupManager,
@@ -64,6 +64,7 @@ from .dynamic_router import (
     VALID_EFFORT_TARGETS,
     decide_dynamic_model,
     resolve_auto_balanced_tiers,
+    same_model_family,
 )
 from .embedding_client import GeminiEmbeddingClient, content_sha1
 from .guardrails import QuotaSnapshot, RateLimiter
@@ -673,6 +674,8 @@ class RuntimeHub:
                 if not self._started or self.limiter.lock.locked() or self._lifecycle_lock.locked():
                     return
                 async with self._lifecycle_lock:
+                    if isinstance(self.backend, WindowBackend):
+                        self.backend.note_switch_reason(scope_key, WindowSwitchReason.MAINTENANCE_COMPACTION)
                     await self.compactor.compact_scope(self, scope_key, force=True, reason=reason)
             except asyncio.CancelledError:
                 raise
@@ -1297,9 +1300,14 @@ class RuntimeHub:
     async def reset_sessions(self, scope_key: str = "") -> None:
         async with self.limiter.lock:
             if scope_key:
+                if isinstance(self.backend, WindowBackend):
+                    self.backend.note_switch_reason(scope_key, WindowSwitchReason.MANUAL_RESET)
                 await self.backend.reset_scope(scope_key)
                 await self.backend.reset_scope(f"review:{scope_key}")
             else:
+                if isinstance(self.backend, WindowBackend):
+                    for sk in list(getattr(self.backend, "_session_meta", {}).keys()):
+                        self.backend.note_switch_reason(sk, WindowSwitchReason.MANUAL_RESET)
                 await self.backend.close()
                 await self.backend.start()
 
@@ -2753,6 +2761,8 @@ class RuntimeHub:
         """仅将确认送达的消息写入历史。截短或降级时下一轮重建热窗口。"""
         if reset_window:
             self._prompt_scopes.pop(scope_key, None)
+            if isinstance(self.backend, WindowBackend):
+                self.backend.note_switch_reason(scope_key, WindowSwitchReason.ERROR_RECOVERY)
         self.store.append_turn(
             scope_key, role="assistant", sender_id="dafeiyu", sender_label="大肥鱼",
             content=content or (f"[表情包:{sticker}]" if sticker else "[QQ 未确认送达]"),
@@ -2835,9 +2845,13 @@ class RuntimeHub:
         backend_scope = None
         try:
             async with self.limiter.lock, capture_calls(trace):
-                trace["queue_ms"] = round((time.perf_counter() - started) * 1000, 1)
+                queue_ms = round((time.perf_counter() - started) * 1000, 1)
+                trace["queue_ms"] = queue_ms
+                record_stage_ms("chat_lock", queue_ms, replace=True)
                 def _record_failure(err: Exception) -> None:
                     trace["usage_totals"] = summarize_calls(trace["calls"])
+                    finalize_trace_stages(trace)
+                    self.qq_health.record_turn(trace, switch_reason=trace.get("window_switch_reason"), ok=False)
                     detail = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
                     self.metrics.append(
                         TurnMetric(
@@ -2879,10 +2893,11 @@ class RuntimeHub:
                 try:
                     if not self.limiter.try_acquire():
                         raise RuntimeError("已达每小时请求硬上限，请稍后再试。")
-                    if isinstance(self.backend, AgyAcpBackend):
-                        healthy, snap = await self.backend.check_quota(defer_refresh=True)
-                    else:
-                        healthy, snap = await self.backend.check_quota()
+                    with measure_stage("quota_wait"):
+                        if isinstance(self.backend, AgyAcpBackend):
+                            healthy, snap = await self.backend.check_quota(defer_refresh=True)
+                        else:
+                            healthy, snap = await self.backend.check_quota()
                     self.last_quota = snap
 
                     candidates_models, skip_reasons = [self.current_model_label()], {}
@@ -2900,28 +2915,29 @@ class RuntimeHub:
                     backend_scope = "sandbox:preview" if preview else scope_key
                     memory_started = time.perf_counter()
                     source_quoted = bool(ref_msg_id or ref_raw_text)
-                    quoted_ref = self.store.lookup_ref(scope_key, ref_msg_id) if ref_msg_id else None
-                    # 被要求不记的消息仅保留空引用以拦截重复投递。QQ 附带的引用原文也不能重新带回它。
-                    if quoted_ref and (not quoted_ref.content and not quoted_ref.image_note
-                                       or quoted_ref.content and not safe_detail(quoted_ref.content)):
-                        quoted_ref = None
-                        ref_raw_text = ""
-                    elif ref_raw_text and not safe_detail(ref_raw_text):
-                        ref_raw_text = ""
-                    recent_turns = [t for t in self.store.recent_turns(scope_key, limit=self.config.max_turns)
-                                    if not t.exclude_recall]
-                    quote = quoted_ref.content if quoted_ref else ref_raw_text
-                    search_query = head_tail(text, 3000) + (" " + head_tail(quote, 900) if quote else "")
-                    pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
-                    pinned_ids = {m.id for m in pinned_memories}
+                    with measure_stage("sqlite_read"):
+                        quoted_ref = self.store.lookup_ref(scope_key, ref_msg_id) if ref_msg_id else None
+                        # 被要求不记的消息仅保留空引用以拦截重复投递。QQ 附带的引用原文也不能重新带回它。
+                        if quoted_ref and (not quoted_ref.content and not quoted_ref.image_note
+                                           or quoted_ref.content and not safe_detail(quoted_ref.content)):
+                            quoted_ref = None
+                            ref_raw_text = ""
+                        elif ref_raw_text and not safe_detail(ref_raw_text):
+                            ref_raw_text = ""
+                        recent_turns = [t for t in self.store.recent_turns(scope_key, limit=self.config.max_turns)
+                                        if not t.exclude_recall]
+                        quote = quoted_ref.content if quoted_ref else ref_raw_text
+                        search_query = head_tail(text, 3000) + (" " + head_tail(quote, 900) if quote else "")
+                        pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
+                        pinned_ids = {m.id for m in pinned_memories}
 
-                    personal_text = bool(
-                        verified_owner and scope_type == "private" and not indirect_input
-                        and not (source_quoted or images or image_status != "none")
-                        and safe_detail(text)
-                    )
-                    vocabulary = (self.notebook.vocabulary(scope_key, text if personal_text else "")
-                                  if verified_owner and scope_type == "private" else Vocabulary())
+                        personal_text = bool(
+                            verified_owner and scope_type == "private" and not indirect_input
+                            and not (source_quoted or images or image_status != "none")
+                            and safe_detail(text)
+                        )
+                        vocabulary = (self.notebook.vocabulary(scope_key, text if personal_text else "")
+                                      if verified_owner and scope_type == "private" else Vocabulary())
 
                     # 先判定是否命中闲聊零延迟快路径（避免纯寒暄白烧向量与记忆检索）
                     memory_fast_path = bool(
@@ -2953,12 +2969,13 @@ class RuntimeHub:
                                 self.store.prefetch_memory_ids, scope_key, cues, exclude_ids=pinned_ids,
                             ))
                         try:
-                            emb_res = await self.embedding_client.embed_content(
-                                text=search_query,
-                                image_paths=images[:1],
-                                task_type="RETRIEVAL_QUERY",
-                                timeout_sec=5.0,
-                            )
+                            with measure_stage("vector_call"):
+                                emb_res = await self.embedding_client.embed_content(
+                                    text=search_query,
+                                    image_paths=images[:1],
+                                    task_type="RETRIEVAL_QUERY",
+                                    timeout_sec=5.0,
+                                )
                         except BaseException:
                             if lexical is not None:
                                 lexical.cancel()
@@ -2979,17 +2996,19 @@ class RuntimeHub:
                     if memory_fast_path:
                         hybrid_cands, recalled_episodes = [], []
                     else:
-                        hybrid_cands, _vec_scores = await asyncio.to_thread(
-                            self.store.hybrid_search_memories,
-                            scope_key, cues, query_vec if cues or images else None, model=emb_model, dim=emb_dim,
-                            limit=24, exclude_ids=pinned_ids, sender_label=sender_label, is_owner=is_owner,
-                            include_fallback=False, prefetched_ids=prefetched_ids,
-                        )
-                        recalled_episodes = await asyncio.to_thread(
-                            self._recall_episodes,
-                            scope_key, search_query, query_vec, model=emb_model, dim=emb_dim,
-                            oldest_recent_id=recent_turns[0].id if recent_turns else None,
-                        )
+                        with measure_stage("fts_search"):
+                            hybrid_cands, _vec_scores = await asyncio.to_thread(
+                                self.store.hybrid_search_memories,
+                                scope_key, cues, query_vec if cues or images else None, model=emb_model, dim=emb_dim,
+                                limit=24, exclude_ids=pinned_ids, sender_label=sender_label, is_owner=is_owner,
+                                include_fallback=False, prefetched_ids=prefetched_ids,
+                            )
+                        with measure_stage("episode_recall"):
+                            recalled_episodes = await asyncio.to_thread(
+                                self._recall_episodes,
+                                scope_key, search_query, query_vec, model=emb_model, dim=emb_dim,
+                                oldest_recent_id=recent_turns[0].id if recent_turns else None,
+                            )
 
                     # 清理任务可能尚未执行，过期记录不进入决策或最终提示。
                     now_ts = time.time()
@@ -3316,12 +3335,16 @@ class RuntimeHub:
                     eff_sticker_mode = "blocked" if not allow_sticker else (sticker_mode or "normal")
                     stickers_sig = sticker_prompt_signature(eff_sticker_mode, candidates)
                     # 仅成功的生成可以复用。超时或任务取消后，下一次必须重新发送完整上下文。
-                    reset_prompt = preview or self._prompt_scopes.pop(backend_scope, None) != persona_hash
+                    prev_prompt_hash = self._prompt_scopes.pop(backend_scope, None)
+                    prompt_scope_matched = (not preview) and (prev_prompt_hash == persona_hash)
+                    reset_prompt = not prompt_scope_matched
+                    memory_valid = True
                     if not reset_prompt and isinstance(self.backend, WindowBackend):
                         # 旧偏好可能在后台到期、被取代或在控制台撤回。全量重发也必须使用新会话。
-                        reset_prompt = not self.store.window_memories_current(
+                        memory_valid = self.store.window_memories_current(
                             scope_key, self.backend.memory_versions(backend_scope)
                         )
+                        reset_prompt = not memory_valid
                     summary_rec = self.store.get_session_summary(scope_key)
                     latest_turn_ts = self.store.latest_turn_time(scope_key)
                     active_summary = ""
@@ -3453,6 +3476,23 @@ class RuntimeHub:
                             )
                         else:
                             delta_bundle = None
+                        planned_switch_reason: WindowSwitchReason | None = None
+                        if isinstance(self.backend, WindowBackend):
+                            proc = getattr(self.backend, "_proc", None)
+                            proc_alive = bool(proc is not None and getattr(proc, "returncode", None) is None)
+                            planned_switch_reason = self.backend.diagnose_switch_reason(
+                                backend_scope,
+                                proc_alive=proc_alive,
+                                target_model=cand_model,
+                                persona_hash=persona_hash,
+                                max_age_sec=float(self.config.window_max_age_hours) * 3600.0,
+                                max_tokens=int(self.config.window_max_tokens),
+                                max_turns=int(self.config.window_max_turns),
+                                memory_valid=memory_valid,
+                                prompt_scope_matched=prompt_scope_matched,
+                                early_rotation=early,
+                                same_family_fn=same_model_family if self.config.backend == "agy_acp" else None,
+                            )
                         try:
                             res, sent_bundle, used_delta_window = await self._generate_stage(
                                 stage="draft", context=full_args, model=cand_model, scope=backend_scope,
@@ -3461,6 +3501,17 @@ class RuntimeHub:
                                                        and self.config.incremental_window_enabled and not is_warm),
                             )
                             sent_prompt_chars = len(sent_bundle.prompt_text)
+                            if isinstance(self.backend, WindowBackend):
+                                if used_delta_window:
+                                    trace["window_switch_reason"] = None
+                                else:
+                                    eff_reason = (
+                                        WindowSwitchReason.ERROR_RECOVERY
+                                        if idx > 0
+                                        else (planned_switch_reason or WindowSwitchReason.UNKNOWN)
+                                    )
+                                    recorded_reason = self.backend.record_switch_reason(backend_scope, eff_reason)
+                                    trace["window_switch_reason"] = recorded_reason.value
                             self.backend.record_session_injection(
                                 backend_scope,
                                 persona_hash=persona_hash,
@@ -3494,6 +3545,8 @@ class RuntimeHub:
                             break
                         except Exception as model_err:
                             reset_prompt = True
+                            if isinstance(self.backend, WindowBackend):
+                                self.backend.note_switch_reason(backend_scope, WindowSwitchReason.ERROR_RECOVERY)
                             err_brief = f"{type(model_err).__name__}: {model_err}" if str(model_err) else type(model_err).__name__
                             attempt_errors.append(f"{cand_model}({err_brief[:120]})")
                             # 若模型下架或目录变动导致调用失败，立即静默重拉最新 ACP 目录以便后续自动适配
@@ -3644,24 +3697,25 @@ class RuntimeHub:
                     if res.reply
                     else []
                 )
-                review_res = await self.post_reviewer.review(
-                    config=self.config,
-                    store=self.store,
-                    scope_key=scope_key,
-                    scope_type=scope_type,
-                    user_text=text,
-                    draft_reply=res.reply,
-                    spacetime_note=spacetime_note,
-                    pinned_memories=pinned_memories,
-                    recalled_memories=recalled,
-                    draft_missed_memories=draft_missed,
-                    persona_text=persona_text,
-                    recent_turns=recent_turns[-4:],
-                    routed_from=primary_model if routed_reason else "",
-                    decision_client=self.decision_client,
-                    has_web_search=has_web_search,
-                    has_images=bool(images),
-                )
+                with measure_stage("review"):
+                    review_res = await self.post_reviewer.review(
+                        config=self.config,
+                        store=self.store,
+                        scope_key=scope_key,
+                        scope_type=scope_type,
+                        user_text=text,
+                        draft_reply=res.reply,
+                        spacetime_note=spacetime_note,
+                        pinned_memories=pinned_memories,
+                        recalled_memories=recalled,
+                        draft_missed_memories=draft_missed,
+                        persona_text=persona_text,
+                        recent_turns=recent_turns[-4:],
+                        routed_from=primary_model if routed_reason else "",
+                        decision_client=self.decision_client,
+                        has_web_search=has_web_search,
+                        has_images=bool(images),
+                    )
                 if has_web_search:
                     review_res.search_triggered = True
                     review_res.search_stage = search_stage
@@ -3948,6 +4002,8 @@ class RuntimeHub:
                     fast_path=memory_fast_path,
                     plugin_ms=round(plugin_ms, 1),
                 )
+                finalize_trace_stages(trace)
+                self.qq_health.record_turn(trace, switch_reason=trace.get("window_switch_reason"), ok=True)
                 self.metrics.append(
                     TurnMetric(
                         ts=self.get_user_now()[0].strftime("%H:%M:%S"),
@@ -4016,6 +4072,7 @@ class RuntimeHub:
                     },
                     "window": {
                         "mode": "delta" if used_delta_window else "full",
+                        "switch_reason": trace.get("window_switch_reason"),
                         "early_rotation": trace["early_rotation"],
                         "budget_mode": budget.mode,
                         "budget_chars": budget.chars,
@@ -4040,10 +4097,14 @@ class RuntimeHub:
         except asyncio.CancelledError:
             if backend_scope is not None:
                 self._prompt_scopes.pop(backend_scope, None)
+                if isinstance(self.backend, WindowBackend):
+                    self.backend.note_switch_reason(backend_scope, WindowSwitchReason.ERROR_RECOVERY)
             raise
         except Exception as err:
             if backend_scope is not None:
                 self._prompt_scopes.pop(backend_scope, None)
+                if isinstance(self.backend, WindowBackend):
+                    self.backend.note_switch_reason(backend_scope, WindowSwitchReason.ERROR_RECOVERY)
             # 插件、质检或记忆整理也可能在首轮推理之后失败。保留入站索引以阻止重投重复执行。
             if late_failure is not None:
                 late_failure(err)

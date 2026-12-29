@@ -3,11 +3,44 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Iterable
+from enum import StrEnum
+from typing import Callable, Iterable
 
 from ..context_policy import WindowTiming
 from ..persona import EpisodeMark
 from .base import LLMBackend, ReplyRequest
+
+
+class WindowSwitchReason(StrEnum):
+    """换窗原因标准枚举（有界、脱敏，不含用户标识或消息内容）。"""
+
+    FIRST_CREATE = "first_create"
+    PROCESS_RESTART = "process_restart"
+    AGE_LIMIT = "age_limit"
+    TURN_LIMIT = "turn_limit"
+    TOKEN_LIMIT = "token_limit"
+    MODEL_INCOMPATIBLE = "model_incompatible"
+    PERSONA_OR_AUTH_CHANGE = "persona_or_auth_change"
+    MEMORY_INVALIDATED = "memory_invalidated"
+    MAINTENANCE_COMPACTION = "maintenance_compaction"
+    ERROR_RECOVERY = "error_recovery"
+    MANUAL_RESET = "manual_reset"
+    UNKNOWN = "unknown"
+
+
+_VALID_SWITCH_REASONS: frozenset[str] = frozenset(r.value for r in WindowSwitchReason)
+_MAX_TRACKED_SCOPES = 128
+
+
+def normalize_switch_reason(raw: object) -> WindowSwitchReason:
+    """将任意输入安全规范为 WindowSwitchReason 枚举，无法识别时明确记为 unknown。"""
+    if isinstance(raw, WindowSwitchReason):
+        return raw
+    if isinstance(raw, str):
+        clean = raw.strip().lower()
+        if clean in _VALID_SWITCH_REASONS:
+            return WindowSwitchReason(clean)
+    return WindowSwitchReason.UNKNOWN
 
 
 @dataclass(slots=True)
@@ -32,10 +65,128 @@ class SessionMeta:
     last_stickers_sig: str = ""
     last_spacetime_date: str = ""
     last_runtime_sig: str = ""
+    switch_reason: WindowSwitchReason = WindowSwitchReason.UNKNOWN
 
 
 class WindowBackend(LLMBackend):
     _session_meta: dict[str, SessionMeta]
+
+    def _switch_state(self) -> tuple[dict[str, WindowSwitchReason], dict[str, WindowSwitchReason], dict[str, None]]:
+        pending = getattr(self, "_pending_switch_reasons", None)
+        if pending is None:
+            pending = {}
+            self._pending_switch_reasons = pending
+        last = getattr(self, "_last_switch_reasons", None)
+        if last is None:
+            last = {}
+            self._last_switch_reasons = last
+        seen = getattr(self, "_seen_window_scopes", None)
+        if seen is None:
+            seen = {}
+            self._seen_window_scopes = seen
+        return pending, last, seen
+
+    @staticmethod
+    def _bound_dict(mapping: dict) -> None:
+        while len(mapping) > _MAX_TRACKED_SCOPES:
+            mapping.pop(next(iter(mapping)))
+
+    def note_switch_reason(self, scope_key: str, reason: WindowSwitchReason | str) -> None:
+        """登记某作用域下次重建窗口的原因（例如维护压缩、手动重置、错误恢复或进程重启）。"""
+        if not scope_key:
+            return
+        pending, _, _ = self._switch_state()
+        pending[scope_key] = normalize_switch_reason(reason)
+        self._bound_dict(pending)
+
+    def note_process_restart(self, scope_keys: Iterable[str] = ()) -> None:
+        """底层常驻进程重启/异常退出时，为受影响的已存在作用域标记 process_restart。"""
+        pending, _, seen = self._switch_state()
+        targets = set(scope_keys) | set(getattr(self, "_session_meta", {}).keys())
+        for sk in targets:
+            if sk:
+                if pending.get(sk) != WindowSwitchReason.MANUAL_RESET:
+                    pending[sk] = WindowSwitchReason.PROCESS_RESTART
+                seen[sk] = None
+        self._bound_dict(pending)
+        self._bound_dict(seen)
+
+    def record_switch_reason(self, scope_key: str, reason: WindowSwitchReason | str) -> WindowSwitchReason:
+        """确认并保存本次窗口切换原因，同时清除待消费标记。"""
+        norm = normalize_switch_reason(reason)
+        pending, last, seen = self._switch_state()
+        pending.pop(scope_key, None)
+        if scope_key:
+            last[scope_key] = norm
+            seen[scope_key] = None
+            self._bound_dict(last)
+            self._bound_dict(seen)
+        meta = self._session_meta.get(scope_key)
+        if meta is not None:
+            meta.switch_reason = norm
+        return norm
+
+    def last_switch_reason(self, scope_key: str) -> WindowSwitchReason:
+        """返回作用域最近一次记录的换窗原因（不可知时返回 unknown）。"""
+        meta = self._session_meta.get(scope_key)
+        if meta is not None and meta.switch_reason != WindowSwitchReason.UNKNOWN:
+            return meta.switch_reason
+        _, last, _ = self._switch_state()
+        return last.get(scope_key, WindowSwitchReason.UNKNOWN)
+
+    def diagnose_switch_reason(
+        self,
+        scope_key: str,
+        *,
+        proc_alive: bool = True,
+        target_model: str = "",
+        persona_hash: str = "",
+        max_age_sec: float = 0.0,
+        max_tokens: int = 0,
+        max_turns: int = 0,
+        memory_valid: bool = True,
+        prompt_scope_matched: bool = True,
+        early_rotation: bool = False,
+        now_ts: float | None = None,
+        same_family_fn: Callable[[str, str], bool] | None = None,
+    ) -> WindowSwitchReason | None:
+        """判定作用域是否需要换窗及精确原因；返回 None 表示当前热窗仍可复用。"""
+        pending, _, seen = self._switch_state()
+        explicit = pending.get(scope_key)
+        meta = self._session_meta.get(scope_key)
+        ts = time.time() if now_ts is None else float(now_ts)
+
+        if explicit is not None:
+            return explicit
+        if not proc_alive:
+            return WindowSwitchReason.PROCESS_RESTART if (meta is not None or scope_key in seen) else WindowSwitchReason.FIRST_CREATE
+        if meta is None:
+            return WindowSwitchReason.FIRST_CREATE if scope_key not in seen else WindowSwitchReason.UNKNOWN
+        if not memory_valid:
+            return WindowSwitchReason.MEMORY_INVALIDATED
+        if not prompt_scope_matched:
+            if meta.turns_in_window <= 0:
+                return WindowSwitchReason.FIRST_CREATE
+            return WindowSwitchReason.PERSONA_OR_AUTH_CHANGE
+        if persona_hash and meta.persona_hash and meta.persona_hash != persona_hash:
+            return WindowSwitchReason.PERSONA_OR_AUTH_CHANGE
+        if target_model and meta.model_id and meta.model_id != target_model:
+            same_fam = bool(same_family_fn(meta.model_id, target_model)) if same_family_fn else False
+            if not same_fam:
+                return WindowSwitchReason.MODEL_INCOMPATIBLE
+        if max_tokens > 0 and meta.tokens >= max_tokens:
+            return WindowSwitchReason.TOKEN_LIMIT
+        if max_age_sec > 0 and (ts - meta.created_at) >= max_age_sec:
+            return WindowSwitchReason.AGE_LIMIT
+        in_image_grace = meta.last_image_at > 0 and (ts - meta.last_image_at) < 180.0
+        eff_max_turns = max_turns + (2 if in_image_grace else 0)
+        if max_turns > 0 and meta.turns_in_window >= eff_max_turns:
+            return WindowSwitchReason.TURN_LIMIT
+        if early_rotation:
+            return WindowSwitchReason.MAINTENANCE_COMPACTION
+        if meta.turns_in_window <= 0:
+            return WindowSwitchReason.FIRST_CREATE
+        return None
 
     def session_marker(self, scope_key: str) -> object | None:
         meta = self._session_meta.get(scope_key)
