@@ -295,6 +295,10 @@ def _install_mock_acp(
             backend._session_models.clear()
             backend._session_tokens.clear()
             backend._session_meta.clear()
+            if hasattr(backend, "_prewarm_candidates"):
+                backend._prewarm_candidates.clear()
+            if hasattr(backend, "_proc_token"):
+                backend._proc_token = object()
 
     async def fake_rpc_call(
         method: str,
@@ -303,6 +307,7 @@ def _install_mock_acp(
         timeout: float = 45.0,
         expected_session_id: str | None = None,
         search_queries_out: list[str] | None = None,
+        **_extra: Any,
     ) -> tuple[dict, str]:
         state["rpc_calls"].append(method)
         if method == "session/new":
@@ -1429,6 +1434,29 @@ async def run_scenario_6_status_and_rsi(work_dir: Path) -> dict[str, Any]:
         await hub.close()
 
 
+async def run_scenario_7_window_prewarm_abc(iterations: int = 20) -> dict[str, Any]:
+    """Compare Group A (P0 only), Group B (P0 + local prep), and Group C (P0 + silent prewarm)."""
+    try:
+        import dafeiyu_lite.context_prewarm  # noqa: F401
+        from tests.test_context_prewarm import run_abc_window_experiment
+    except Exception:
+        return {
+            "scenario": "window_prewarm_abc",
+            "supported": False,
+            "note": "context_prewarm module not present on this revision (baseline).",
+        }
+    n = max(20, int(iterations))
+    groups = await run_abc_window_experiment(iterations=n, invalidation_rate=0.25)
+    return {
+        "scenario": "window_prewarm_abc",
+        "supported": True,
+        "iterations_per_group": n,
+        "invalidation_rate": 0.25,
+        "simulation_note": "Offline synthetic ACP A/B/C comparison; Group C remains default OFF until real-model cache benefit is verified.",
+        "groups": groups,
+    }
+
+
 async def run_all(args: argparse.Namespace) -> dict[str, Any]:
     git_info = _git_head_info(REPO_ROOT)
     temp_base = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
@@ -1441,6 +1469,7 @@ async def run_all(args: argparse.Namespace) -> dict[str, Any]:
         s4 = await run_scenario_4_consecutive_and_cross_session(work_dir)
         s5 = await run_scenario_5_small_host_load_batch(work_dir, iterations=args.iterations)
         s6 = await run_scenario_6_status_and_rsi(work_dir)
+        s7 = await run_scenario_7_window_prewarm_abc(iterations=args.iterations)
 
     return {
         "schema_version": "v0.54.0-benchmark-1",
@@ -1465,6 +1494,7 @@ async def run_all(args: argparse.Namespace) -> dict[str, Any]:
             "4_consecutive_4_and_cross_session": s4,
             "5_small_host_load_batch": s5,
             "6_status_and_rsi_overhead": s6,
+            "7_window_prewarm_abc": s7,
         },
     }
 
