@@ -15,6 +15,7 @@ def check_cognition(browser, touch):
     page.route("**/*", lambda route: route.abort())
     page.set_content((ASSETS / "index.html").read_text(encoding="utf-8"))
     page.add_style_tag(path=ASSETS / "styles.css")
+    page.add_style_tag(path=ASSETS / "workspace.css")
     page.evaluate("""() => {
         document.querySelector('.tab-panel.active').classList.remove('active');
         document.querySelector('#tab-cognition').classList.add('active');

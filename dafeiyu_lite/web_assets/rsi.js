@@ -4,6 +4,9 @@ window.FishRsiLab = (() => {
   let pollTimer = null;
   let reqSeq = 0;
   let saving = false;
+  let formDirty = false;
+  let lastProposalSig = '';
+  let focusedReading = false;
   let busyProposalId = '';
   let proposalFilter = 'pending';
   let bound = false;
@@ -51,6 +54,7 @@ window.FishRsiLab = (() => {
   function ensurePoll() {
     if (pollTimer) return;
     pollTimer = setInterval(() => {
+      if (document.hidden) return;
       if (state.activeTab !== 'rsi') {
         stopPoll();
         return;
@@ -91,7 +95,7 @@ window.FishRsiLab = (() => {
     }
   }
 
-  function syncForm(data) {
+  function syncForm(data, force = false) {
     const s = data.settings || {};
     const enabledEl = $('rsi-enabled');
     if (enabledEl) {
@@ -101,43 +105,47 @@ window.FishRsiLab = (() => {
     const fields = $('rsi-fields');
     if (fields) fields.disabled = !!data.running || !!busyProposalId;
 
-    if ($('rsi-interval-hours')) $('rsi-interval-hours').value = String(s.interval_hours ?? 24);
+    const formEl = $('rsi-form');
+    const editingForm = !force && (formDirty || (formEl && document.activeElement && formEl.contains(document.activeElement)));
+    if (!editingForm) {
+      if ($('rsi-interval-hours')) $('rsi-interval-hours').value = String(s.interval_hours ?? 24);
 
-    const policySel = $('rsi-policy');
-    if (policySel) {
-      policySel.replaceChildren();
-      for (const p of data.policies || []) {
-        const opt = document.createElement('option');
-        opt.value = p.policy_id;
-        opt.textContent = `${p.name} (${p.policy_id})`;
-        policySel.append(opt);
+      const policySel = $('rsi-policy');
+      if (policySel) {
+        policySel.replaceChildren();
+        for (const p of data.policies || []) {
+          const opt = document.createElement('option');
+          opt.value = p.policy_id;
+          opt.textContent = `${p.name} (${p.policy_id})`;
+          policySel.append(opt);
+        }
+        policySel.value = s.meta_policy_id || 'm1_structured_surgical';
       }
-      policySel.value = s.meta_policy_id || 'm1_structured_surgical';
-    }
 
-    const modelList = $('rsi-model-datalist');
-    if (modelList) {
-      modelList.replaceChildren();
-      for (const m of data.available_models || []) {
-        const opt = document.createElement('option');
-        opt.value = m;
-        modelList.append(opt);
+      const modelList = $('rsi-model-datalist');
+      if (modelList) {
+        modelList.replaceChildren();
+        for (const m of data.available_models || []) {
+          const opt = document.createElement('option');
+          opt.value = m;
+          modelList.append(opt);
+        }
       }
-    }
 
-    if ($('rsi-model')) {
-      $('rsi-model').value = s.model_id || '';
-      $('rsi-model').placeholder = `留空自动使用最强模型（当前：${data.resolved_model || 'gemini-4-neon-high'}）`;
+      if ($('rsi-model')) {
+        $('rsi-model').value = s.model_id || '';
+        $('rsi-model').placeholder = `留空自动使用最强模型（当前：${data.resolved_model || 'gemini-4-neon-high'}）`;
+      }
+      if ($('rsi-suite')) $('rsi-suite').value = s.default_suite || 'hard';
+      if ($('rsi-max-rounds')) $('rsi-max-rounds').value = String(s.max_rounds ?? 2);
+      if ($('rsi-llm-timeout')) $('rsi-llm-timeout').value = String(s.llm_timeout_sec ?? 180);
+      if ($('rsi-test-timeout')) $('rsi-test-timeout').value = String(s.test_timeout_sec ?? 90);
+      if ($('rsi-collect-chat')) $('rsi-collect-chat').checked = s.collect_from_chat !== false;
+      if ($('rsi-save-branch')) $('rsi-save-branch').checked = !!s.save_local_branch;
     }
-    if ($('rsi-suite')) $('rsi-suite').value = s.default_suite || 'hard';
-    if ($('rsi-max-rounds')) $('rsi-max-rounds').value = String(s.max_rounds ?? 2);
-    if ($('rsi-llm-timeout')) $('rsi-llm-timeout').value = String(s.llm_timeout_sec ?? 180);
-    if ($('rsi-test-timeout')) $('rsi-test-timeout').value = String(s.test_timeout_sec ?? 90);
-    if ($('rsi-collect-chat')) $('rsi-collect-chat').checked = s.collect_from_chat !== false;
-    if ($('rsi-save-branch')) $('rsi-save-branch').checked = !!s.save_local_branch;
 
     const ticketSel = $('rsi-ticket-select');
-    if (ticketSel) {
+    if (ticketSel && document.activeElement !== ticketSel) {
       const prev = ticketSel.value;
       ticketSel.replaceChildren();
       const tickets = data.tickets || [];
@@ -240,157 +248,271 @@ window.FishRsiLab = (() => {
     }
   }
 
-  function renderProposals(data) {
+  let selection = '', pane = 0, section = 'review', listOnly = false;
+  const pages = ['提案', '建议箱', '活动记录', '实验室', '设置'];
+  const keys = ['review', 'feedback', 'history', 'lab', 'settings'];
+  function button(text, fn, cls = 'btn btn-ghost btn-sm') {
+    const node = el('button', cls, text);
+    node.type = 'button';
+    node.addEventListener('click', fn);
+    return node;
+  }
+
+  function switchPage(key) {
+    section = key;
+    if (key !== 'review') focusedReading = false;
+    document.querySelectorAll('#tab-rsi [data-pane]').forEach(node => {
+      node.hidden = !node.dataset.pane.split(' ').includes(key);
+    });
+    $('review-nav').querySelectorAll('button').forEach((node, i) =>
+      node.setAttribute('aria-pressed', String(keys[i] === key)));
+    lastProposalSig = '';
+    if (snapshot) renderProposals(snapshot, true);
+  }
+
+  function makeFocusIcon() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '18');
+    svg.setAttribute('height', '18');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', focusedReading
+      ? 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5'
+      : 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5');
+    svg.append(path);
+    return svg;
+  }
+
+  function renderDiffPre(text) {
+    const pre = el('pre', 'rsi-diff-pre review-diff');
+    const raw = text || '(无 Diff 文本)';
+    for (const line of raw.split('\n')) {
+      let cls = 'diff-line';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) cls += ' is-hunk';
+      else if (line.startsWith('+')) cls += ' is-ins';
+      else if (line.startsWith('-')) cls += ' is-del';
+      pre.append(el('span', cls, line || ' '));
+    }
+    return pre;
+  }
+
+  function setupWorkbench() {
+    const root = $('tab-rsi');
+    const nav = el('div', 'review-tabs');
+    nav.id = 'review-nav';
+    nav.setAttribute('role', 'group');
+    nav.setAttribute('aria-label', '自我改进导航');
+    pages.forEach((title,i) => nav.append(button(title, () => {
+      listOnly = i === 0;
+      switchPage(keys[i]);
+    })));
+    root.prepend(nav);
+    const settings = $('rsi-form').closest('details');
+    settings.open = true;
+    settings.dataset.pane = 'settings';
+    $('rsi-mode-cards').dataset.pane = 'settings';
+    $('rsi-status-panel').dataset.pane = 'history';
+    $('rsi-advanced-title').closest('section').dataset.pane = 'lab';
+    root.querySelector('.rsi-proposals-col').dataset.pane = 'review history';
+    root.querySelector('.rsi-feedback-col').dataset.pane = 'feedback';
+    root.querySelector('.rsi-workbench').dataset.pane = 'review history feedback';
+    switchPage('review');
+  }
+
+  function reportPanel(p) {
+    const panel = el('div', 'review-report');
+    for (const check of p.test_checks || []) {
+      const row = el('div', 'review-check');
+      row.append(el('strong', '', check.name), el('span', check.ok ? 'review-ok' : 'review-fail', check.ok ? '✓ 通过' : '× 未通过'));
+      panel.append(row);
+      if (check.detail) panel.append(el('small', '', check.detail));
+      if (check.comparison?.headline) {
+        const cmpBox = el('div', 'review-compare-note' + (check.comparison.kind === 'passed' ? ' is-ok' : ' is-fail'));
+        cmpBox.append(el('strong', '', check.comparison.headline), el('p', '', check.comparison.guidance || ''));
+        panel.append(cmpBox);
+      }
+      for (const [key, label] of [['baseline','原版'],['candidate','提案版']]) {
+        for (const run of check[key] || []) {
+          if (run.status === 'not_run') {
+            panel.append(el('p', 'muted', label + ' · ' + run.module + ' · 未运行 · ' + (run.reason || '前序终止或总时限已到')));
+            continue;
+          }
+          const total = run.total == null ? '无完整统计' : '执行 ' + run.total + ' 项';
+          const rcText = run.returncode == null ? '未执行' : '退出码 ' + run.returncode;
+          panel.append(el('p', '', label + ' · ' + run.module + ' · ' + run.reason + ' · ' + total + ' · ' + run.duration_ms + ' ms · ' + rcText));
+          const detail = [...(run.cases || []), ...(run.exceptions || [])].join(' · ');
+          if (detail) panel.append(el('code', 'review-fail', detail));
+        }
+      }
+    }
+    if (!panel.childElementCount) panel.append(el('p', '', p.test_summary || '尚无检查结果'));
+    return panel;
+  }
+
+  function renderProposals(data, force = false) {
     const box = $('rsi-proposals-list');
     if (!box) return;
-    box.replaceChildren();
-
     const all = data.proposals || [];
     const filtered = all.filter(p => {
-      if (proposalFilter === 'pending') return ['pending_review', 'testing', 'test_failed', 'recovery_failed'].includes(p.status);
-      if (proposalFilter === 'deployed') return p.status === 'deployed' || p.status === 'rolled_back';
+      if (section === 'history') return true;
+      if (proposalFilter === 'pending') return APPROVAL.has(p.status) || ['testing','recovery_failed'].includes(p.status);
+      if (proposalFilter === 'deployed') return ['deployed','rolled_back','dismissed'].includes(p.status);
       return true;
     });
+    const sig = JSON.stringify({
+      section, proposalFilter, selection, pane, listOnly, focusedReading,
+      running: !!data.running, busyProposalId, enabled: !!data.settings?.enabled,
+      restart: data.restart?.state || '',
+      diffLoaded: openProposalDiffs.has(selection) ? openProposalDiffs.get(selection)?.length : -1,
+      items: filtered.map(x => [x.proposal_id, x.status, x.updated_at, x.stale, x.verification?.id || '', !!x.verification_expired, (x.test_checks || []).length]),
+    });
+    if (!force && sig === lastProposalSig) return;
+    lastProposalSig = sig;
 
-    for (const btn of document.querySelectorAll('#rsi-proposal-filters [data-rsi-filter]')) {
-      btn.classList.toggle('active', btn.dataset.rsiFilter === proposalFilter);
+    $('rsi-proposal-filters').hidden = section === 'history';
+    for (const b of $('rsi-proposal-filters').querySelectorAll('button')) {
+      b.classList.toggle('active', b.dataset.rsiFilter === proposalFilter);
     }
-
+    box.replaceChildren();
+    box.classList.toggle('is-focused', focusedReading && section === 'review');
     if (!filtered.length) {
-      const msg = proposalFilter === 'pending'
-        ? '目前没有待确认的改进方案。可以先在右侧写下建议或问题，然后点上方「立即进行改进」。'
-        : (proposalFilter === 'deployed' ? '还没有已上线的有限自我改进记录。' : '暂无历史改进记录。');
-      box.append(el('div', 'empty-state', msg));
+      box.classList.remove('is-focused');
+      box.append(el('div','empty-state','没有匹配的提案。可切换到全部或生成新提案。'));
       return;
     }
-
-    for (const p of filtered) {
-      const card = el('article', 'rsi-item-card rsi-proposal-card');
-      const head = el('div', 'row-between rsi-item-head');
-      const titleWrap = el('div', 'rsi-item-title-wrap');
-
-      const typeCls = TYPE_BADGE_CLS[p.change_type] || 'badge';
-      const [stLabel, stCls] = STATUS_META[p.status] || [p.status, 'badge'];
-      titleWrap.append(
-        el('span', typeCls, p.change_type_label || p.change_type),
-        el('span', stCls, stLabel),
-        el('span', 'badge', p.risk_label || '低风险')
-      );
-      if (p.stale) {
-        titleWrap.append(el('span', 'badge err', '补丁已过时'));
-      } else if (p.base_hash_status === 'missing') {
-        titleWrap.append(el('span', 'badge warn', '缺基线哈希 · 未验证'));
-      } else if (p.hash_verified) {
-        titleWrap.append(el('span', 'badge ok', '基线已校验'));
+    if (section === 'history') {
+      box.classList.remove('is-focused');
+      for (const p of [...filtered].sort((a,b)=>b.updated_at-a.updated_at)) {
+        box.append(button(fmtTs(p.updated_at)+' · '+stateLabel(p)+' · '+p.plain_title,()=>{
+          proposalFilter='all';selection=p.proposal_id;pane=3;listOnly=false;switchPage('review');
+        },'review-event'));
       }
-      if (p.regenerated_from) {
-        titleWrap.append(el('span', 'badge', '重新生成'));
-      }
-      if ((p.feedback_quotes || []).length) {
-        titleWrap.append(el('span', 'badge warn', '回应你的建议'));
-      }
-      titleWrap.append(el('strong', 'rsi-proposal-title', p.plain_title));
-
-      const meta = el('span', 'muted tabular rsi-proposal-time', `${p.model_id || '-'} · ${fmtTs(p.created_at)}`);
-      head.append(titleWrap, meta);
-      card.append(head);
-
-      if (p.stale && p.stale_reason) {
-        card.append(el('div', 'updater-error-box rsi-stale-box', `补丁已不适用：${p.stale_reason}`));
-      } else if (p.applicability_state === 'unverified_legacy' && p.stale_reason) {
-        card.append(el('div', 'rsi-legacy-note', p.stale_reason));
-      }
-
-      if ((p.feedback_quotes || []).length) {
-        card.append(el('div', 'rsi-quote-banner', `对应你的建议：「${p.feedback_quotes[0]}」`));
-      }
-
-      const explain = el('div', 'rsi-plain-explain');
-      for (const [k, v] of [
-        ['改了什么', p.plain_what],
-        ['为什么改', p.plain_why],
-        ['上线变化', p.plain_impact],
-      ]) {
-        if (!v) continue;
-        const line = el('div', 'rsi-plain-line');
-        line.append(el('span', 'rsi-plain-key', k), el('span', 'rsi-plain-val', v));
-        explain.append(line);
-      }
-      card.append(explain);
-
-      if (p.test_summary) {
-        const isErr = ['test_failed', 'recovery_failed'].includes(p.status);
-        const isOk = p.status === 'deployed';
-        const noteCls = isErr ? 'updater-error-box' : (isOk ? 'rsi-test-ok-box' : 'updater-summary-line');
-        card.append(el('div', noteCls, p.test_summary));
-      }
-
-      if (p.test_checks?.length) {
-        const checks = el('details', 'updater-options');
-        checks.append(el('summary', '', '验证详情'));
-        for (const test of p.test_checks) {
-          checks.append(el('p', test.ok ? 'muted' : 'updater-error-box',
-            `${test.ok ? '通过' : '未通过'} · ${test.name} ${test.detail || ''}`));
-        }
-        card.append(checks);
-      }
-
-      const foot = el('div', 'row-between rsi-proposal-foot');
-      foot.append(
-        el('span', 'rsi-item-meta tabular', `涉及文件：${(p.target_files || []).join(', ') || '-'} · 共 ${p.diff_lines || 0} 行改动`)
-      );
-
-      const actions = el('div', 'rsi-item-actions');
-      const isBusy = busyProposalId === p.proposal_id;
-
-      if (p.status === 'pending_review' || p.status === 'test_failed') {
-        const blocked = !data.settings?.enabled || data.restart?.state === 'recovery_failed'
-          || !!data.ledger?.error || (data.proposals || []).some(item => item.status === 'recovery_failed');
-        const approveBtn = el('button', p.stale ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm', isBusy ? '沙箱测试中…' : (p.status === 'test_failed' ? '重试测试并上线' : '同意并测试上线'));
-        approveBtn.type = 'button';
-        approveBtn.disabled = !!busyProposalId || !!data.running || blocked || !!p.stale;
-        if (p.stale) approveBtn.title = p.stale_reason || '原补丁已过时，请基于当前源码重新生成';
-        else if (blocked) approveBtn.title = '请先启用有限自我改进，并确认账本和恢复状态正常';
-        approveBtn.addEventListener('click', () => changeProposal(p, false));
-
-        if (p.stale || p.can_regenerate) {
-          const regenBtn = el('button', p.stale ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm', '重新生成');
-          regenBtn.type = 'button';
-          regenBtn.disabled = !!busyProposalId || !!data.running || !data.settings?.enabled || data.restart?.state === 'recovery_failed' || !p.can_regenerate;
-          if (!p.can_regenerate) regenBtn.title = p.stale_reason || '当前目标文件不可重新生成';
-          regenBtn.addEventListener('click', () => regenerateProposal(p));
-          actions.append(regenBtn);
-        }
-
-        const dismissBtn = el('button', 'btn btn-ghost btn-sm', '忽略');
-        dismissBtn.type = 'button';
-        dismissBtn.disabled = !!busyProposalId || !!data.running;
-        dismissBtn.addEventListener('click', () => dismissProposal(p.proposal_id));
-
-        actions.append(approveBtn, dismissBtn);
-      } else if (p.status === 'deployed' && p.can_rollback) {
-        const rbBtn = el('button', 'btn btn-secondary btn-sm', isBusy ? '回滚中…' : '撤回并回滚');
-        rbBtn.type = 'button';
-        rbBtn.disabled = !!busyProposalId || !!data.running;
-        rbBtn.addEventListener('click', () => changeProposal(p, true));
-        actions.append(rbBtn);
-      }
-
-      const diffOpen = openProposalDiffs.has(p.proposal_id);
-      const diffBtn = el('button', 'btn btn-ghost btn-sm', diffOpen ? '收起代码改动' : '查看代码改动');
-      diffBtn.type = 'button';
-      diffBtn.addEventListener('click', () => toggleProposalDiff(p));
-      actions.append(diffBtn);
-
-      foot.append(actions);
-      card.append(foot);
-
-      if (diffOpen) {
-        card.append(el('pre', 'rsi-diff-pre', openProposalDiffs.get(p.proposal_id) || p.diff_text || '(无 Diff 文本)'));
-      }
-
-      box.append(card);
+      return;
     }
+    const p = filtered.find(x=>x.proposal_id===selection) || filtered[0];
+    if (selection !== p.proposal_id) pane = 0;
+    selection = p.proposal_id;
+    box.classList.toggle('list-only',listOnly);
+    const queue = el('div','review-queue');
+    for (const item of filtered) {
+      const row = button('',()=>{
+        selection=item.proposal_id;pane=0;listOnly=false;renderProposals(data, true);
+      },'review-row');
+      row.setAttribute('aria-pressed',String(p===item));
+      const stateCls = (item.status === 'test_failed' || item.stale || item.status === 'recovery_failed')
+        ? 'q-state is-fail' : (item.status === 'deployed' || (item.verification?.id && !item.verification_expired))
+        ? 'q-state is-ok' : 'q-state';
+      const topRow = el('span', 'review-row-top');
+      topRow.append(el('small', stateCls, stateLabel(item)), el('small', 'tabular', fmtTs(item.created_at)));
+      row.append(topRow, el('strong','',item.plain_title),
+                 el('small','',(item.target_files || []).map(f=>f.split('/').pop()).join(', ')));
+      queue.append(row);
+    }
+    const card=el('article','rsi-proposal-card review-detail');
+    const idBar = el('div', 'row-between review-identity');
+    idBar.append(el('div','review-meta',[p.change_type_label,p.risk_label,p.model_id,fmtTs(p.created_at)].filter(Boolean).join(' · ')));
+    const focusBtn = el('button', 'btn btn-ghost review-focus-btn');
+    focusBtn.type = 'button';
+    focusBtn.setAttribute('aria-label', focusedReading ? '退出专注阅读' : '切换专注阅读');
+    focusBtn.title = focusedReading ? '退出专注阅读' : '切换专注阅读';
+    focusBtn.setAttribute('aria-pressed', String(focusedReading));
+    focusBtn.append(makeFocusIcon());
+    focusBtn.addEventListener('click', () => {
+      focusedReading = !focusedReading;
+      renderProposals(data, true);
+    });
+    idBar.append(focusBtn);
+    card.append(button('← 返回提案列表',()=>{listOnly=true;renderProposals(data, true);},'btn btn-ghost review-back'),
+      idBar,
+      el('h3','',p.plain_title),el('div','review-meta',(p.target_files||[]).join(', ')+' · '+p.diff_lines+' 行变更'));
+    const busy=!!busyProposalId||data.running;
+    const active=busyProposalId===selection||data.active_task?.proposal_id===selection;
+    const blocked=!data.settings?.enabled||data.restart?.state==='recovery_failed'||data.ledger?.error||all.some(x=>x.status==='recovery_failed');
+    const failed=p.status==='test_failed';
+    const expired=!!p.verification_expired;
+    const valid=!!p.verification?.id && !expired && !p.stale && p.status==='pending_review';
+    const alertCls = 'review-notice'
+      + (failed||p.stale||p.status==='recovery_failed'||expired ? ' warning' : (valid||p.status==='deployed' ? ' positive' : ''));
+    const alert=el('div', alertCls);
+    const copy=el('div','');
+    const last=p.test_checks?.find(c=>!c.ok);
+    const legacy=failed&&last?.name==='回归测试'&&!last?.candidate;
+    const explain=expired
+      ? '上次对照测试已超过有效期，请重新运行仅测试后再确认上线。'
+      : (legacy ? '旧记录没有保存具体用例和退出原因，请仅重试测试。' : p.test_summary);
+    copy.append(el('strong','',active?'正在处理…':stateLabel(p)),el('p','',p.stale?p.stale_reason:explain||'在隔离副本中对照测试。通过后仍需单独确认上线。'));
+    if (last?.detail) copy.append(el('code','',last.detail));
+    if (p.base_hash_status==='missing') copy.append(el('p','','缺少历史基线哈希，需重新核实。'));
+    if (blocked && APPROVAL.has(p.status)) copy.append(el('p','','请检查启用开关、账本与恢复状态。'));
+    alert.append(copy);
+    const actions=el('div','review-actions');
+    function action(label,fn,primary=false,disabled=false) {
+      const b=button(label,fn,primary?'btn btn-primary':'btn btn-ghost btn-sm');
+      b.disabled=!!(busy||disabled);
+      (primary?alert:actions).append(b);
+    }
+    if (APPROVAL.has(p.status)) {
+      if (!p.stale) {
+        action(valid?'重新测试':failed?'仅重试测试':'仅运行测试',()=>changeProposal(p,false,true),!valid,blocked);
+        if (valid) action('确认上线',()=>changeProposal(p,false),true,blocked);
+      }
+      if (p.can_regenerate) action('重新生成',()=>regenerateProposal(p),!!p.stale,blocked);
+      action('忽略提案',()=>dismissProposal(p.proposal_id));
+    } else if (p.status==='deployed'&&p.can_rollback) {
+      action('撤回并回滚',()=>changeProposal(p,true),true);
+    }
+    const tabs=el('div','review-tabs');
+    const body=el('div','review-body');
+    const checkList = p.test_checks || [];
+    const passedChecks = checkList.filter(c => c.ok).length;
+    const checkBadge = checkList.length ? ` ${passedChecks}/${checkList.length}` : '';
+    ['改动说明','验证详情' + checkBadge,'查看代码改动','操作记录'].forEach((name,i)=>{
+      const b=button(name,()=>{
+        pane=i;
+        renderProposals(data, true);
+        if (i===2&&!openProposalDiffs.has(p.proposal_id)) toggleProposalDiff(p);
+      });
+      b.setAttribute('aria-pressed',String(i===pane));tabs.append(b);
+    });
+    if (pane===0) {
+      for (const [k,v] of [['改了什么',p.plain_what],['为什么',p.plain_why],['上线影响',p.plain_impact]]) {
+        const line=el('div','rsi-plain-line');
+        line.append(el('span','rsi-plain-key',k),el('span','rsi-plain-val',v||'暂无说明'));body.append(line);
+      }
+      for (const quote of p.feedback_quotes||[]) body.append(el('p','review-meta','关联建议 · '+quote));
+    } else if (pane===1) body.append(reportPanel(p));
+    else if (pane===2) {
+      if (openProposalDiffs.has(selection)) {
+        body.append(renderDiffPre(openProposalDiffs.get(selection)));
+      } else {
+        body.append(el('div', 'empty-state', '正在读取代码改动…'));
+      }
+    } else {
+      for (const [label,at] of [['生成提案',p.created_at],['最近一次对照测试通过',p.verification?.at],['写入源码',p.deployed_at],['撤回',p.rolled_back_at],['最后状态更新',p.updated_at]]) {
+        if (at) body.append(el('p','',fmtTs(at)+' · '+label));
+      }
+      if (p.test_summary) body.append(el('p','muted','当前验证摘要：'+p.test_summary));
+    }
+    card.append(alert,tabs,body,actions);
+    box.append(queue,card);
+  }
+
+  const APPROVAL = new Set(['pending_review','test_failed']);
+  function stateLabel(p) {
+    if (p.status==='pending_review' || p.status==='test_failed') {
+      if (p.stale) return '补丁已过时';
+      if (p.verification_expired) return '验证已过期';
+      if (p.verification?.id) return '测试通过，等待确认';
+      if (p.status==='pending_review') return '待测试';
+    }
+    return STATUS_META[p.status]?.[0] || p.status;
   }
 
   function renderCandidates(data) {
@@ -560,13 +682,13 @@ window.FishRsiLab = (() => {
     }
   }
 
-  function render(data) {
+  function render(data, forceForm = false) {
     snapshot = data;
     updateNavBadge(data);
     renderModeCards(data);
     renderStatusPanel(data);
-    syncForm(data);
-    renderProposals(data);
+    syncForm(data, forceForm);
+    renderProposals(data, forceForm);
     renderFeedback(data);
     renderCandidates(data);
     renderLedgerAndFindings(data);
@@ -593,11 +715,12 @@ window.FishRsiLab = (() => {
         method: 'POST',
         body: JSON.stringify(patch),
       });
-      if (res.status) render(res.status);
+      formDirty = false;
+      if (res.status) render(res.status, true);
       showToast(message, 'ok');
     } catch (err) {
       showToast('保存设置失败：' + err.message, 'err');
-      if (snapshot) syncForm(snapshot);
+      if (snapshot) syncForm(snapshot, true);
     } finally {
       saving = false;
     }
@@ -612,6 +735,7 @@ window.FishRsiLab = (() => {
         body: JSON.stringify({ max_proposals: 3 }),
       });
       if (res.status) render(res.status);
+      selection='';proposalFilter='pending';listOnly=false;switchPage('review');
       showToast(`已启动本轮改进（模型 ${res.active_task?.model_id || 'Neon-High'}），完成后会自动展示待确认方案`, 'ok');
     } catch (err) {
       showToast('启动改进失败：' + err.message, 'err');
@@ -638,7 +762,7 @@ window.FishRsiLab = (() => {
       });
       if (input) input.value = '';
       if (res.status) render(res.status);
-      showToast('已记入建议与问题箱，点「立即进行改进」会优先为你处理', 'ok');
+      showToast('已记入建议与问题箱，点「生成提案」会优先为你处理', 'ok');
     } catch (err) {
       showToast('提交建议失败：' + err.message, 'err');
     } finally {
@@ -659,10 +783,10 @@ window.FishRsiLab = (() => {
     }
   }
 
-  async function changeProposal(p, rollback) {
+  async function changeProposal(p, rollback, preview = false) {
     if (busyProposalId || snapshot?.running) return;
-    const title = rollback ? '撤回并回滚' : '同意并测试上线';
-    const ok = await askConfirm({
+    const title = rollback ? '撤回并回滚' : preview ? '仅运行测试' : '确认上线';
+    const ok = preview || await askConfirm({
       title, okText: title,
       desc: rollback
         ? `撤回「${p.plain_title}」？将先核对备份和当前文件，发现后续修改时停止撤回。`
@@ -673,16 +797,24 @@ window.FishRsiLab = (() => {
     ++reqSeq;
     if (snapshot) render(snapshot);
     try {
-      const action = rollback ? 'rollback' : 'approve';
+      const action = rollback ? 'rollback' : preview ? 'test' : 'approve';
       const res = await api(`/api/rsi/proposals/${encodeURIComponent(p.proposal_id)}/${action}`, {
         method: 'POST', body: '{}',
+        headers: preview || rollback ? {} : {'X-RSI-Verification':p.verification.id},
       });
-      proposalFilter = 'deployed';
+      proposalFilter = preview ? 'pending' : 'deployed';
+      pane = preview ? 1 : 3;
+      if (preview) {
+        if (res.status) snapshot=res.status;
+        showToast('测试通过，尚未上线','ok');
+        return;
+      }
       if (res.status) snapshot = res.status;
       const result = rollback ? '已还原并复核备份' : '测试通过，已备份并写入文件';
       showToast(result + (res.restarting ? '，正在等待重启验证' : '，请确认服务已加载变更'), 'ok');
     } catch (err) {
-      showToast((rollback ? '撤回失败：' : '测试上线失败：') + err.message, 'err');
+      if (preview) pane=1;
+      showToast((rollback ? '撤回失败：' : preview ? '测试未通过：' : '测试上线失败：') + err.message, 'err');
       await load(true);
     } finally {
       busyProposalId = '';
@@ -699,13 +831,13 @@ window.FishRsiLab = (() => {
     }
     if (typeof p.diff_text === 'string' && p.diff_text.length > 0) {
       openProposalDiffs.set(pid, p.diff_text);
-      if (snapshot) renderProposals(snapshot);
+      if (snapshot) renderProposals(snapshot, true);
       return;
     }
     try {
       const res = await api(`/api/rsi/proposals/${encodeURIComponent(pid)}/diff`);
       openProposalDiffs.set(pid, res.diff_text || '(无 Diff 文本)');
-      if (snapshot) renderProposals(snapshot);
+      if (snapshot) renderProposals(snapshot, true);
     } catch (err) {
       showToast('读取提案代码改动失败：' + err.message, 'err');
     }
@@ -813,6 +945,7 @@ window.FishRsiLab = (() => {
 
   function bindEvents() {
     if (bound) return;
+    setupWorkbench();
     bound = true;
 
     $('rsi-enabled')?.addEventListener('change', e => {
@@ -829,8 +962,12 @@ window.FishRsiLab = (() => {
       const btn = e.target.closest('[data-rsi-filter]');
       if (!btn) return;
       proposalFilter = btn.dataset.rsiFilter || 'pending';
-      if (snapshot) renderProposals(snapshot);
+      if (snapshot) renderProposals(snapshot, true);
     });
+
+    const markDirty = () => { formDirty = true; };
+    $('rsi-form')?.addEventListener('input', markDirty);
+    $('rsi-form')?.addEventListener('change', markDirty);
 
     $('rsi-form')?.addEventListener('submit', e => {
       e.preventDefault();
@@ -848,7 +985,8 @@ window.FishRsiLab = (() => {
     });
 
     $('rsi-cancel')?.addEventListener('click', () => {
-      if (snapshot) syncForm(snapshot);
+      formDirty = false;
+      if (snapshot) syncForm(snapshot, true);
     });
   }
 

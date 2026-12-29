@@ -73,6 +73,10 @@ async def exercise(browser, base, svc):
     await page.route("**/*", local_only)
     await page.goto(base + "#rsi")
     await page.wait_for_selector("#btn-rsi-propose:enabled")
+    async def section(name):
+        await page.locator("#review-nav").get_by_role("button", name=name, exact=True).click()
+
+    await section("建议箱")
     await page.fill("#rsi-feedback-input", "提醒解析的离线样本需要修一下")
     await page.click("#btn-rsi-feedback-add")
     await page.locator("#rsi-feedback-list .rsi-fb-card").wait_for()
@@ -88,6 +92,7 @@ async def exercise(browser, base, svc):
     (folder / "fixture.json").write_text(json.dumps({"candidate_id": "fixture", "ticket_id": "Demo"}))
     (folder / "fixture.diff").write_text("offline fixture")
     await page.click("#btn-rsi-refresh")
+    await section("实验室")
     await page.locator("summary", has_text="已验证候选补丁与实验账本").click()
     await page.locator("#rsi-candidates-list article").wait_for()
 
@@ -95,6 +100,7 @@ async def exercise(browser, base, svc):
         await page.set_viewport_size({"width": width, "height": 900})
         assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth+1"), width
     await page.set_viewport_size({"width": 1420, "height": 940})
+    await section("提案")
     target = svc.repo_root / "dafeiyu_lite/reminder_text.py"
     original = target.read_bytes()
 
@@ -115,11 +121,17 @@ async def exercise(browser, base, svc):
         assert (await response.value).status == expected
         assert len([item for item in calls if item[0] != "GET"]) == len(before) + 1
 
-    await action("同意并测试上线", "/approve")
-    assert target.read_bytes() == original
-    await action("同意并测试上线", "/approve", 422)
+    async def preview(label, expected):
+        async with page.expect_response(lambda r: r.url.endswith("/test")) as response:
+            await button(label).click()
+        result = await response.value
+        assert result.status == expected, await result.text()
+        assert target.read_bytes() == original
+        assert svc.get_status()["ledger"]["activations_24h"] == 0
+
+    await preview("仅运行测试", 422)
     await page.get_by_text("未找到覆盖每个目标文件的回归测试", exact=False).last.wait_for()
-    retry = button("重试测试并上线")
+    retry = button("仅重试测试")
     await retry.wait_for()
     assert target.read_bytes() == original
 
@@ -136,9 +148,12 @@ async def exercise(browser, base, svc):
     tests.mkdir()
     (tests / "test_reminders.py").write_text(
         "import unittest\nfrom dafeiyu_lite.reminder_text import sample\n"
-        "class TestReminder(unittest.TestCase):\n    def test_sample(self): self.assertEqual(sample(), 1)\n",
+        "class TestReminder(unittest.TestCase):\n    def test_sample(self): self.assertIn(sample(), (0, 1))\n",
         encoding="utf-8")
-    await action("重试测试并上线", "/approve", 200)
+    await preview("仅重试测试", 200)
+    await action("确认上线", "/approve")
+    assert target.read_bytes() == original
+    await action("确认上线", "/approve", 200)
     await button("撤回并回滚").wait_for()
     assert b"return 1" in target.read_bytes()
     assert svc.get_status()["ledger"]["activations_24h"] == 1
@@ -149,6 +164,7 @@ async def exercise(browser, base, svc):
     assert target.read_bytes() == original
     assert svc.get_status()["ledger"]["activations_24h"] == 1
 
+    await section("实验室")
     await action("清理", "/candidates/fixture")
     assert (folder / "fixture.diff").exists()
     await action("清理", "/candidates/fixture", 200)
