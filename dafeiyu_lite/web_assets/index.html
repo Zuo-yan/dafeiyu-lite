@@ -1006,7 +1006,8 @@
       <!-- ==================== 2. 认知与印象（大肥鱼眼中的你 · 统一住址 · 调教面板） ==================== -->
       <section id="tab-cognition" class="tab-panel">
         <!-- 顶部大舞台主卡：左侧大号活体大肥鱼舞台 + 右侧状态/双地气象/手账印象 -->
-        <div class="card cognition-stage-card">
+        <div class="section-tabs" role="group" aria-label="认知与印象"><button type="button" data-section="today">今日生活</button><button type="button" data-section="impression">我的印象</button><button type="button" data-section="address">住址与天气</button><button type="button" data-section="tuning">性格与互动</button></div>
+        <div class="card cognition-stage-card" data-panel="impression">
           <div class="washi-tape" aria-hidden="true"></div>
           <div class="cognition-stage-grid">
             <!-- 左侧：大号大肥鱼中央互动舞台 -->
@@ -1098,7 +1099,7 @@
         </div>
 
         <!-- 中部：大肥鱼的此刻生活（随驻地当地时间 · 今日趣事时间轴 · 动态心境 · 互动投喂） -->
-        <div class="card life-card" id="cog-life-card">
+        <div class="card life-card" data-panel="today" id="cog-life-card">
           <div class="card-header">
             <div>
               <h2 class="card-title">
@@ -1290,9 +1291,10 @@
                 <strong id="life-tl-heading" class="life-tl-heading">今日生活时间轴</strong>
                 <span id="life-day-tag" class="badge tabular">--</span>
               </div>
-              <ol id="life-timeline-list" class="life-timeline-list">
+              <ol id="life-timeline-list" class="life-timeline-list" tabindex="0" aria-label="今日生活时间轴">
                 <li class="empty-state">正在加载今日时间轴…</li>
               </ol>
+            <button type="button" class="btn btn-ghost timeline-expand" id="timeline-expand" aria-controls="life-timeline-list" aria-expanded="false">查看全天安排</button>
             </div>
           </div>
         </div>
@@ -1300,7 +1302,7 @@
         <!-- 下方双栏配置区：左栏主人档案/住址/地图 API，右栏性格与互动调教 -->
         <div class="cognition-workbench">
           <!-- 左栏：统一住址、双地天气与双渠道地图 API -->
-          <div class="card">
+          <div class="card" data-panel="address">
             <div class="card-header">
               <div>
                 <h2 class="card-title">住址、天气与地图</h2>
@@ -1439,7 +1441,7 @@
           </div>
 
           <!-- 右栏：大肥鱼性格与互动面板 -->
-          <div class="card">
+          <div class="card" data-panel="tuning">
             <div class="card-header">
               <div>
                 <h2 class="card-title">性格与互动</h2>
@@ -1532,11 +1534,12 @@
 
               <div class="row-between" style="margin-top:6px; gap:10px; flex-wrap:wrap;">
                 <button id="btn-cog-tune-reset" class="btn btn-secondary btn-sm" type="button">全部恢复跟随人设卡</button>
-                <button id="btn-cog-save-all" class="btn btn-primary" type="button">保存档案、印象与微调</button>
+
               </div>
             </div>
           </div>
         </div>
+        <div class="profile-save" data-panel="address tuning"><button id="btn-cog-save-all" class="btn btn-primary" type="button">保存档案、印象与微调</button></div>
       </section>
 
       <!-- ==================== 私聊手账 ==================== -->
@@ -1733,17 +1736,35 @@
 
       <!-- ==================== 4. 记忆与上下文 ==================== -->
       <section id="tab-memories" class="tab-panel">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">作用域隔离与记忆检索</h2>
-              <div class="card-desc">私聊和群聊分开保存。可在「认知与印象」设置允许分享的方向。</div>
+        <div class="section-tabs" role="group" aria-label="记忆与聊天"><button type="button" data-section="chat" aria-label="聊天记录"><span>聊天记录</span><span class="short-label" aria-hidden="true">聊天</span></button><button type="button" data-section="saved" aria-label="长期记忆"><span>长期记忆</span><span class="short-label" aria-hidden="true">记忆</span></button><button type="button" data-section="context">上下文</button><button type="button" data-section="graph" aria-label="记忆图谱"><span>记忆图谱</span><span class="short-label" aria-hidden="true">图谱</span></button><button type="button" data-section="backup" aria-label="备份与恢复"><span>备份与恢复</span><span class="short-label" aria-hidden="true">备份</span></button></div>
+        <div id="scope-pills" class="scope-pills" aria-label="选择会话"></div>
+        <div class="card conversation" data-panel="chat">
+          <div id="reader-slot">
+            <div id="turn-reader">
+              <form id="chat-find" role="search">
+                <input type="search" id="hist-search" class="input" aria-label="搜索当前会话" placeholder="搜索消息、发送人或表情包" maxlength="200">
+                <select class="select" id="chat-media" aria-label="消息类型">
+                  <option value="all">全部消息</option><option value="user_image">图片</option>
+                  <option value="sticker">表情包</option><option value="any">图片和表情</option>
+                </select>
+                <button class="btn btn-primary" id="btn-hist-search" type="submit">搜索</button>
+                <button type="button" class="btn btn-ghost" id="btn-open-history">全屏查看</button>
+              </form>
+              <div class="reader-tools">
+                <span id="hist-foot-info" class="muted" role="status">正在读取聊天记录…</span>
+                <button id="chat-reset" type="button" class="btn btn-ghost btn-sm" hidden>清除筛选</button>
+                <button id="btn-hist-more" type="button" class="btn btn-secondary btn-sm" hidden>加载更早记录</button>
+                <button id="chat-latest" type="button" class="btn btn-ghost btn-sm">回到最新 ↓</button>
+              </div>
+              <div id="turn-list" class="turn-list" tabindex="0" aria-label="聊天记录，按时间正序"></div>
             </div>
-            <button id="btn-clear-turns" class="btn btn-danger btn-sm" type="button">清空当前作用域短期对话</button>
           </div>
-
-          <div id="scope-pills" class="scope-pills"></div>
-
+          <details class="chat-manage"><summary>记录管理</summary>
+            <p class="card-desc">历史记录可在此查阅。清空会重置这个会话的模型窗口，保留长期记忆。</p>
+            <button id="btn-clear-turns" class="btn btn-danger btn-sm" type="button">清空当前会话记录</button>
+          </details>
+        </div>
+        <div class="card" data-panel="saved">
           <div class="grid-2">
             <div class="row">
               <input id="mem-search" class="input" type="text" placeholder="输入关键词或语义描述检索记忆（支持混合向量检索，留空看全部）..." style="flex:1;" />
@@ -1775,9 +1796,30 @@
             </div>
             <div id="mem-similar-list" class="mem-similar-list"></div>
           </div>
-        </div>
 
-        <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">持久化记忆 <span id="mem-count-badge" class="badge tabular">0</span></h2>
+                <span class="card-desc">按最近更新倒序排列 · 点击「编辑」可原地修改</span>
+              </div>
+              <button id="btn-mem-refresh" class="btn btn-secondary btn-sm" type="button">刷新</button>
+            </div>
+            <div id="mem-source-pills" class="filter-pills mem-source-pills">
+              <button class="filter-pill active" data-mem-source="all" type="button">全部 <span id="mem-src-cnt-all" class="tabular">0</span></button>
+              <button class="filter-pill tier-pill-mythos" data-mem-source="mythos" type="button">Mythos 核心 <span id="mem-tier-cnt-mythos" class="tabular">0</span></button>
+              <button id="pill-mem-pending-mythos" class="filter-pill tier-pill-pending" data-mem-source="pending_mythos" type="button" hidden>待升 Mythos <span id="mem-tier-cnt-pending" class="tabular">0</span></button>
+              <button class="filter-pill tier-pill-opus" data-mem-source="opus" type="button">Opus 长期 <span id="mem-tier-cnt-opus" class="tabular">0</span></button>
+              <button class="filter-pill tier-pill-sonnet" data-mem-source="sonnet" type="button">Sonnet 细节 <span id="mem-tier-cnt-sonnet" class="tabular">0</span></button>
+              <button class="filter-pill" data-mem-source="learned" type="button">自主学习 <span id="mem-src-cnt-learned" class="tabular">0</span></button>
+              <button class="filter-pill" data-mem-source="manual" type="button">手动添加 <span id="mem-src-cnt-manual" class="tabular">0</span></button>
+              <button class="filter-pill" data-mem-source="legacy" type="button">历史导入 <span id="mem-src-cnt-legacy" class="tabular">0</span></button>
+              <button class="filter-pill" data-mem-source="superseded" type="button">已替换 <span id="mem-inactive-cnt-superseded" class="tabular">0</span></button>
+              <button class="filter-pill" data-mem-source="archived" type="button">已归档 <span id="mem-inactive-cnt-archived" class="tabular">0</span></button>
+            </div>
+            <div id="memory-list" class="mem-list"></div>
+          </div>
+
+        <div class="card" data-panel="context">
           <div class="card-header">
             <div>
               <div class="row" style="gap:8px; flex-wrap:wrap;">
@@ -1813,7 +1855,7 @@
           </details>
         </div>
 
-        <div class="card">
+        <div class="card" data-panel="graph">
           <div class="card-header">
             <div>
               <div class="row" style="gap:8px; flex-wrap:wrap;">
@@ -1868,7 +1910,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" data-panel="backup">
           <div class="card-header">
             <div>
               <div class="row" style="gap:8px; flex-wrap:wrap;">
@@ -1937,41 +1979,6 @@
           </details>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">持久化记忆 <span id="mem-count-badge" class="badge tabular">0</span></h2>
-                <span class="card-desc">按最近更新倒序排列 · 点击「编辑」可原地修改</span>
-              </div>
-              <button id="btn-mem-refresh" class="btn btn-secondary btn-sm" type="button">刷新</button>
-            </div>
-            <div id="mem-source-pills" class="filter-pills mem-source-pills">
-              <button class="filter-pill active" data-mem-source="all" type="button">全部 <span id="mem-src-cnt-all" class="tabular">0</span></button>
-              <button class="filter-pill tier-pill-mythos" data-mem-source="mythos" type="button">Mythos 核心 <span id="mem-tier-cnt-mythos" class="tabular">0</span></button>
-              <button id="pill-mem-pending-mythos" class="filter-pill tier-pill-pending" data-mem-source="pending_mythos" type="button" hidden>待升 Mythos <span id="mem-tier-cnt-pending" class="tabular">0</span></button>
-              <button class="filter-pill tier-pill-opus" data-mem-source="opus" type="button">Opus 长期 <span id="mem-tier-cnt-opus" class="tabular">0</span></button>
-              <button class="filter-pill tier-pill-sonnet" data-mem-source="sonnet" type="button">Sonnet 细节 <span id="mem-tier-cnt-sonnet" class="tabular">0</span></button>
-              <button class="filter-pill" data-mem-source="learned" type="button">自主学习 <span id="mem-src-cnt-learned" class="tabular">0</span></button>
-              <button class="filter-pill" data-mem-source="manual" type="button">手动添加 <span id="mem-src-cnt-manual" class="tabular">0</span></button>
-              <button class="filter-pill" data-mem-source="legacy" type="button">历史导入 <span id="mem-src-cnt-legacy" class="tabular">0</span></button>
-              <button class="filter-pill" data-mem-source="superseded" type="button">已替换 <span id="mem-inactive-cnt-superseded" class="tabular">0</span></button>
-              <button class="filter-pill" data-mem-source="archived" type="button">已归档 <span id="mem-inactive-cnt-archived" class="tabular">0</span></button>
-            </div>
-            <div id="memory-list" class="mem-list"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">最近短期对话轮次 <span id="turn-count-badge" class="badge tabular">0</span></h2>
-                <span id="turn-preview-desc" class="card-desc">展示最近 35 条 · 历史归档不进入模型上下文</span>
-              </div>
-              <button id="btn-open-history" class="btn btn-secondary btn-sm" type="button">历史聊天记录</button>
-            </div>
-            <div id="turn-list" class="turn-list"></div>
-          </div>
-        </div>
       </section>
 
       <!-- ==================== 5. 合规与护栏 ==================== -->
@@ -2800,41 +2807,7 @@
       </div>
       <button id="btn-close-history" class="btn btn-secondary btn-sm" type="button">关闭</button>
     </div>
-    <div class="history-workbench">
-      <aside class="history-aside">
-        <div class="history-aside-section">
-          <label class="field-label" for="hist-search">检索历史记录</label>
-          <div class="history-search-box">
-            <input id="hist-search" class="input" type="text" placeholder="搜索消息、发送人或表情包..." />
-            <button id="btn-hist-search" class="btn btn-primary btn-sm" type="button">搜索</button>
-          </div>
-        </div>
-        <div class="history-kpi-grid">
-          <div class="history-kpi">
-            <span class="history-kpi-label">归档总消息</span>
-            <strong id="hist-kpi-total" class="history-kpi-val tabular">0</strong>
-          </div>
-          <div class="history-kpi">
-            <span class="history-kpi-label">用户发图</span>
-            <strong id="hist-kpi-images" class="history-kpi-val tabular">0</strong>
-          </div>
-          <div class="history-kpi">
-            <span class="history-kpi-label">肥鱼表情包</span>
-            <strong id="hist-kpi-stickers" class="history-kpi-val tabular">0</strong>
-          </div>
-        </div>
-        <div class="history-banner">全量只读归档 · 仅用于查阅历史消息、用户发图与表情包，不输入模型上下文，不影响推理速度</div>
-        <div class="history-aside-foot">
-          <span id="hist-foot-info" class="muted tabular">—</span>
-          <button id="btn-hist-more" class="btn btn-secondary btn-sm" type="button" hidden>加载更早记录</button>
-        </div>
-      </aside>
-      <div class="history-main">
-        <div id="history-list" class="history-list">
-          <div class="empty-state">点击打开后自动加载历史聊天记录</div>
-        </div>
-      </div>
-    </div>
+    <div id="reader-fullscreen"></div>
   </div>
 </div>
 
@@ -3030,6 +3003,7 @@
 <script src="/assets/reminders.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/notebook.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/rsi.js?v=__ASSET_VERSION__"></script>
+<script src="/assets/sections.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/app.js?v=__ASSET_VERSION__"></script>
 <script src="/assets/navigation.js?v=__ASSET_VERSION__"></script>
 </body>

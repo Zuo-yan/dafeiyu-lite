@@ -17,7 +17,7 @@ const COVER_COPY = {
   sandbox: ['试聊沙箱', '在这里测试新设定，不会向 QQ 发消息。'],
   guardrails: ['合规与护栏', '管理访问边界、请求频率和回复策略。'],
   changelog: ['系统更新', '管理 GitHub 同步、恢复备份和查看版本记录。'],
-  rsi: ['递归自我改进', '按设定间隔生成改进方案。逐条确认后，先在隔离副本验证，通过再备份和应用。'],
+  rsi: ['递归自我改进', '先在沙箱对照测试，通过后由你确认上线。'],
 };
 
 const state = {
@@ -2589,15 +2589,17 @@ function renderScopes(scopes) {
   if (!state.selectedScope || !list.some((s) => s.scope_key === state.selectedScope)) {
     state.selectedScope = list[0].scope_key;
   }
+  conversationReader.syncScope();
   const box = $('scope-pills');
   box.innerHTML = list.map((s) => {
     const isPriv = s.scope_key.startsWith('private:');
-    const label = isPriv ? `私聊 · ${s.scope_key.slice(-8)}` : `群聊 · ${s.scope_key.slice(-8)}`;
+    const multiple = list.filter(x => x.scope_key.startsWith('private:') === isPriv).length > 1;
+    const label = (isPriv ? '私聊' : '群聊') + (multiple ? ' · ' + s.scope_key.slice(-6) : '');
     const learnedPart = s.learned_memories ? `（含 ${s.learned_memories} 新学）` : '';
     return `
       <button type="button" class="scope-pill ${s.scope_key === state.selectedScope ? 'active' : ''}" data-scope="${esc(s.scope_key)}" title="${esc(s.scope_key)}">
         <span>${esc(label)}</span>
-        <span class="badge tabular">${s.memories} 记忆${learnedPart} / ${s.turns} 轮</span>
+        <span class="badge tabular">${s.turns} 条<span class="scope-extra"> · ${s.memories} 记忆${learnedPart}</span></span>
       </button>
     `;
   }).join('');
@@ -2646,7 +2648,14 @@ function updateSandboxPersistence() {
 
 async function loadScopeData() {
   if (!state.selectedScope) return;
-  await Promise.all([loadMemories(), loadTurns(), loadMemoryLifecycle(), loadMemoryBackups()]);
+  conversationReader.syncScope();
+  switch ($('tab-memories').dataset.section) {
+    case 'saved': return loadMemories();
+    case 'backup': return loadMemoryBackups();
+    case 'graph':
+    case 'context': return loadMemoryLifecycle();
+    default: return conversationReader.read();
+  }
 }
 
 function renderReconcileStatus(info) {
@@ -3927,7 +3936,7 @@ function renderTurnBubble(t, { scopeKey = '' } = {}) {
   return `
     <div class="turn-bubble ${t.role === 'assistant' ? 'assistant' : 'user'}" data-turn-id="${esc(String(t.id || ''))}" data-msg-id="${esc(t.msg_id || '')}">
       <div class="row-between turn-meta-row">
-        <strong class="turn-sender">${esc(t.sender_label || t.role)}</strong>
+        <strong class="turn-sender">${esc(t.sender_label || (t.role === 'assistant' ? '大肥鱼' : '用户'))}</strong>
         <div class="row" style="gap:6px;">
           ${t.image_note && mediaFiles.length ? `<span class="badge">${esc(t.image_note)}</span>` : ''}
           ${timeStr ? `<span class="muted turn-time tabular">${esc(timeStr)}</span>` : ''}
@@ -3978,7 +3987,7 @@ function jumpToQuotedTurn(containerEl, turnId, msgId) {
     target = containerEl.querySelector(`[data-msg-id="${CSS.escape(String(msgId))}"]`);
   }
   if (!target) {
-    showToast('被引用的原消息不在当前加载范围，可点击加载更多或打开完整历史查看', 'info');
+    showToast('原消息不在当前结果中，请清除筛选或加载更早记录', 'info');
     return;
   }
   target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -3986,57 +3995,6 @@ function jumpToQuotedTurn(containerEl, turnId, msgId) {
   void target.offsetWidth;
   target.classList.add('is-jump-highlight');
   setTimeout(() => target.classList.remove('is-jump-highlight'), 1800);
-}
-
-async function loadTurns() {
-  try {
-    const scope = state.selectedScope;
-    const d = await api(`/api/turns?scope=${encodeURIComponent(scope)}&limit=35`);
-    if (state.selectedScope !== scope) return;
-    const items = d.items || [];
-    const totalCount = d.total_count ?? items.length;
-    const previewLimit = d.preview_limit || 35;
-    const ctxMax = d.context_max_turns ?? 12;
-    $('turn-count-badge').textContent = items.length;
-    if ($('turn-preview-desc')) {
-      $('turn-preview-desc').textContent = `最近 ${previewLimit} 条预览 · 历史共 ${totalCount} 条（不进入模型上下文，模型窗口 ${ctxMax} 轮）`;
-    }
-    if ($('btn-open-history')) {
-      $('btn-open-history').textContent = `历史聊天记录 (${totalCount})`;
-    }
-    const box = $('turn-list');
-    if (!items.length) {
-      box.innerHTML = '<div class="empty-state">当前作用域暂无短期对话记录</div>';
-      return;
-    }
-    box.innerHTML = renderTurnListHtml(items, { scopeKey: scope });
-    box.scrollTop = box.scrollHeight;
-  } catch (e) {
-    showToast(`加载对话失败：${e.message}`, 'err');
-  }
-}
-
-function openHistoryModal() {
-  if (!state.selectedScope) {
-    showToast('请先选择一个会话作用域', 'err');
-    return;
-  }
-  const modal = $('history-modal');
-  if (!modal) return;
-  modal.removeAttribute('inert');
-  modal.setAttribute('aria-hidden', 'false');
-  modal.classList.add('open');
-  if ($('hist-scope-badge')) $('hist-scope-badge').textContent = state.selectedScope;
-  loadHistoryTurns({ reset: true });
-  setTimeout(() => $('hist-search')?.focus(), 60);
-}
-
-function closeHistoryModal() {
-  const modal = $('history-modal');
-  if (!modal) return;
-  modal.classList.remove('open');
-  modal.setAttribute('aria-hidden', 'true');
-  modal.setAttribute('inert', '');
 }
 
 function openMediaLightbox(src, caption = '') {
@@ -4062,69 +4020,8 @@ function closeMediaLightbox() {
   if (img) img.removeAttribute('src');
 }
 
-function renderHistoryList() {
-  const box = $('history-list');
-  if (!box) return;
-  const items = state.historyItems || [];
-  if (!items.length) {
-    box.innerHTML = '<div class="empty-state">当前筛选条件下暂无历史聊天记录</div>';
-    return;
-  }
-  box.innerHTML = renderTurnListHtml(items, { scopeKey: state.selectedScope });
-}
-
-async function loadHistoryTurns({ reset = true } = {}) {
-  if (!state.selectedScope) return;
-  if (!reset && state.historyLoading) return;
-  const scope = state.selectedScope;
-  const q = $('hist-search')?.value.trim() || '';
-  const reqId = ++state.historyRequestId;
-  if (reset) {
-    state.historyBeforeId = null;
-    state.historyHasMore = false;
-    state.historyItems = [];
-    if ($('history-list')) $('history-list').innerHTML = '<div class="empty-state">正在读取历史记录…</div>';
-  }
-  state.historyLoading = true;
-  if ($('btn-hist-more')) $('btn-hist-more').disabled = true;
-  try {
-    const params = new URLSearchParams({ scope, media: 'all', limit: '50' });
-    if (q) params.set('q', q);
-    if (!reset && state.historyBeforeId) params.set('before_id', String(state.historyBeforeId));
-    const d = await api(`/api/turns/history?${params.toString()}`);
-    if (reqId !== state.historyRequestId || state.selectedScope !== scope) return;
-    const batch = d.items || [];
-    state.historyItems = reset ? batch : state.historyItems.concat(batch);
-    state.historyHasMore = !!d.has_more;
-    state.historyBeforeId = d.next_before_id ?? null;
-    renderHistoryList();
-    if ($('hist-stats-badge')) {
-      $('hist-stats-badge').textContent = `共 ${d.total_count ?? 0} 条 · 图 ${d.image_turn_count ?? 0} · 表情 ${d.sticker_turn_count ?? 0}`;
-    }
-    if ($('hist-kpi-total')) $('hist-kpi-total').textContent = d.total_count ?? 0;
-    if ($('hist-kpi-images')) $('hist-kpi-images').textContent = d.image_turn_count ?? 0;
-    if ($('hist-kpi-stickers')) $('hist-kpi-stickers').textContent = d.sticker_turn_count ?? 0;
-    if ($('hist-foot-info')) {
-      $('hist-foot-info').textContent = `已加载 ${state.historyItems.length} / 匹配 ${d.filtered_count ?? state.historyItems.length} 条（最新在上）`;
-    }
-    if ($('btn-hist-more')) {
-      $('btn-hist-more').hidden = !state.historyHasMore;
-    }
-  } catch (e) {
-    if (reqId !== state.historyRequestId) return;
-    showToast(`加载历史记录失败：${e.message}`, 'err');
-    if (reset && $('history-list')) {
-      $('history-list').innerHTML = '<div class="empty-state">历史记录加载失败</div>';
-    }
-  } finally {
-    if (reqId === state.historyRequestId) {
-      state.historyLoading = false;
-      if ($('btn-hist-more')) $('btn-hist-more').disabled = false;
-    }
-  }
-}
-
 async function clearTurns() {
+  const scope = state.selectedScope;
   if (!state.selectedScope) return;
   const ok = await askConfirm({
     title: '清空该作用域短期对话？',
@@ -4134,9 +4031,11 @@ async function clearTurns() {
   });
   if (!ok) return;
   try {
-    await api(`/api/turns?scope=${encodeURIComponent(state.selectedScope)}`, { method: 'DELETE' });
+    if (scope !== state.selectedScope) return;
+    await api(`/api/turns?scope=${encodeURIComponent(scope)}`, { method: 'DELETE' });
+    if (scope !== state.selectedScope) return;
     showToast('已清空当前作用域短期对话', 'ok');
-    await loadTurns();
+    await conversationReader.reset();
     await refreshAll({ silent: true });
     petReact('memory_deleted', { targetEl: $('turn-list'), text: '短期对话画布清空啦，重新开始聊吧！' });
   } catch (e) {
@@ -5340,7 +5239,7 @@ function bindEvents() {
     if (!pill) return;
     if (state.selectedScope === pill.dataset.scope) return;
     $('memory-list').textContent = $('turn-list').textContent = '正在读取…';
-    $('mem-count-badge').textContent = $('turn-count-badge').textContent = '—';
+    $('mem-count-badge').textContent = '—';
     state.selectedScope = pill.dataset.scope;
     renderScopes(state.status?.scopes || []);
     loadScopeData();
@@ -5408,16 +5307,14 @@ function bindEvents() {
   $('mem-new-content').addEventListener('keydown', (e) => { if (e.key === 'Enter') addMemory(); });
   $('mem-new-content').addEventListener('input', hideSimilarBanner);
   $('btn-clear-turns').addEventListener('click', clearTurns);
-  $('btn-open-history')?.addEventListener('click', openHistoryModal);
-  $('btn-close-history')?.addEventListener('click', closeHistoryModal);
-  $('history-modal')?.addEventListener('click', (e) => {
-    if (e.target === $('history-modal')) closeHistoryModal();
+  $('timeline-expand').addEventListener('click', e => {
+    const expanded = $('life-timeline-list').classList.toggle('expanded');
+    e.currentTarget.textContent = expanded ? '收起全天安排' : '查看全天安排';
+    e.currentTarget.setAttribute('aria-expanded', String(expanded));
+    if (!expanded) $('life-tl-heading').scrollIntoView({block:'center'});
   });
-  $('btn-hist-search')?.addEventListener('click', () => loadHistoryTurns({ reset: true }));
-  $('hist-search')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') loadHistoryTurns({ reset: true });
-  });
-  $('btn-hist-more')?.addEventListener('click', () => loadHistoryTurns({ reset: false }));
+  workspaceSections.bind();
+  conversationReader.bind();
   $('btn-close-lightbox')?.addEventListener('click', closeMediaLightbox);
   $('media-lightbox')?.addEventListener('click', (e) => {
     if (e.target === $('media-lightbox')) closeMediaLightbox();
@@ -5432,7 +5329,7 @@ function bindEvents() {
     if (btn) openMediaLightbox(btn.dataset.lightboxSrc, btn.dataset.lightboxCaption || '');
   };
   $('turn-list')?.addEventListener('click', handleTurnListClick);
-  $('history-list')?.addEventListener('click', handleTurnListClick);
+
 
   $('memory-list').addEventListener('click', (e) => {
     const act = e.target.closest('[data-mem-action]');
@@ -5749,7 +5646,7 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     if ($('quick-nav').open) return;
     if (e.key === 'Tab') {
-      const layer = [$('confirm-modal'), $('model-picker-modal'), $('integration-drawer'), $('sticker-drawer'), $('sidebar')].find((el) => el?.classList.contains('open'));
+      const layer = [$('media-lightbox'), $('history-modal'), $('confirm-modal'), $('model-picker-modal'), $('integration-drawer'), $('sticker-drawer'), $('sidebar')].find((el) => el?.classList.contains('open'));
       if (layer) {
         const controls = [...layer.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')].filter((el) => el.getClientRects().length);
         const first = controls[0], last = controls[controls.length - 1];
@@ -5761,7 +5658,7 @@ function bindEvents() {
       if ($('media-lightbox')?.classList.contains('open')) closeMediaLightbox();
       else if ($('confirm-modal').classList.contains('open')) closeConfirm(false);
       else if ($('model-picker-modal')?.classList.contains('open')) closeModelPicker();
-      else if ($('history-modal')?.classList.contains('open')) closeHistoryModal();
+      else if ($('history-modal')?.classList.contains('open')) { e.preventDefault(); conversationReader.close(); }
       else if ($('integration-drawer')?.classList.contains('open')) closeIntegrationDrawer();
       else if ($('sticker-drawer').classList.contains('open')) closeStickerDrawer();
       else setMobileSidebar(false);
@@ -8090,6 +7987,7 @@ function renderLifePanel(life, liveOnly = false) {
   const tlEl = $('life-timeline-list');
   if (tlEl) {
     const tl = Array.isArray(life.timeline) ? life.timeline : [];
+    $('timeline-expand').hidden = !tl.some(item => item.phase === 'now') || tl.length <= 2;
     if (!tl.length) {
       tlEl.innerHTML = '<li class="empty-state">今日时间轴正在初始化…</li>';
     } else {

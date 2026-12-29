@@ -31,6 +31,8 @@
     ['cognition', '生活与互动', 'life-interact-bar', '投喂 心情 精力 饱腹感 陪伴 冷却'],
     ['cognition', '地址与位置', 'cog-maps-ready-badge', '地图 驻地 经纬度 天气'],
     ['cognition', '回复风格', 'cog-tune-reply-len', '语气 长度 话痨'],
+    ['memories', '聊天记录', 'hist-search', '对话 历史 搜索消息'],
+    ['cognition', '大肥鱼眼中的你', 'btn-cog-save-imp', '印象 手账'],
     ['memories', '上下文与记忆整理', 'mem-rolling-summary', '长窗口 摘要 自动整理'],
     ['memories', '记忆图谱', 'mem-graph-summary-badge', '海马体 实体档案'],
     ['memories', '记忆备份', 'mem-bak-summary-badge', '导出 导入 恢复'],
@@ -116,6 +118,7 @@
     }
 
     const el = $(target || 'page-title');
+    workspaceSections.reveal(el);
     for (let p = el; p; p = p.parentElement) {
       if (p.tagName === 'DETAILS') p.open = true;
     }
