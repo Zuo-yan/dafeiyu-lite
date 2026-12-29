@@ -117,7 +117,8 @@ def _check_candidate(
         max_changed_files=MAX_LIMITED_CHANGED_FILES, max_diff_lines=MAX_LIMITED_DIFF_LINES,
         require_baseline_fail=False,
     )
-    started = time.perf_counter()
+    deadline = time.perf_counter() + evaluator.test_timeout_sec
+    evaluator.regression_deadline = deadline
     contract = evaluator.contract_for(root, ticket, model_id=prop.model_id, policy_id="limited")
     report, baseline, applied = evaluator.evaluate_candidate(
         source_root=root, ticket=ticket, contract=contract, edits=edits,
@@ -136,7 +137,7 @@ def _check_candidate(
         baseline_ok = True
         if compare:
             # 提案版与原版对照严格共享同一界面时限，避免总耗时翻倍
-            remaining = evaluator.test_timeout_sec - (time.perf_counter() - started)
+            remaining = deadline - time.perf_counter()
             if remaining <= 0.5:
                 baseline_ok = False
                 check["baseline"] = [not_run(m, "对照测试总时限已到，未运行原版对照") for m in tests]
@@ -146,6 +147,7 @@ def _check_candidate(
                         python_executable=evaluator.python_executable,
                         test_timeout_sec=remaining,
                     )
+                    baseline_runner.regression_deadline = deadline
                     baseline_ok, _, _ = baseline_runner.run_regression_suite(clean, regression_tests=tests)
                     check["baseline"] = baseline_runner.regression_checks
         comparison = compare_runs(check["baseline"], check["candidate"])
@@ -182,6 +184,12 @@ def _failure_message(error: Exception) -> str:
 
 
 def _save_status(store: RsiProposalStore, prop: LimitedProposal, status: str, message: str) -> None:
+    if prop.status == "testing" and status in {"test_failed", "pending_review", "recovery_failed"}:
+        # Keep bounded milestones without copying diagnostics, file contents or runner output.
+        last = next((c for c in prop.test_checks if not c.get("ok")), {})
+        summary = (last.get("comparison") or {}).get("headline") or last.get("name")
+        event = {"at": time.time(), "status": status, "stage": summary or ""}
+        prop.review_history = [*prop.review_history[-11:], event]
     prop.status = status
     prop.test_summary = message
     prop.updated_at = time.time()
@@ -213,6 +221,7 @@ def test_and_deploy_proposal(
                     # 源码漂移或报告过期时立即作废旧验证，避免界面继续展示失效的上线入口
                     if prop.verification and ("变化" in token_reason or "过期" in token_reason):
                         prop.verification = {}
+                        prop.test_summary = token_reason
                         prop.updated_at = time.time()
                         store.upsert(prop)
                     raise ValueError(token_reason)

@@ -93,6 +93,7 @@ class CodeEvaluator:
         test_timeout_sec: float = 90.0,
         benchmark_trials: int = 7,
     ) -> None:
+        self.regression_deadline: float | None = None
         self.regression_checks = []
         self.python_executable = python_executable or sys.executable
         self.test_timeout_sec = float(test_timeout_sec)
@@ -168,7 +169,10 @@ class CodeEvaluator:
         # 分模块验证，避免一个非空套件掩盖其他文件的空测试。全部模块共用同一超时预算。
         ordered_modules = list(dict.fromkeys(regression_tests))
         for idx, module in enumerate(ordered_modules):
-            remaining = self.test_timeout_sec - (time.perf_counter() - started)
+            now = time.perf_counter()
+            remaining = self.test_timeout_sec - (now - started)
+            if self.regression_deadline is not None:
+                remaining = min(remaining, self.regression_deadline - now)
             if remaining <= 0:
                 self.regression_checks.append(describe(module, 124, "", 0, False))
                 for skipped_mod in ordered_modules[idx + 1:]:

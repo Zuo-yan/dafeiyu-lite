@@ -95,6 +95,9 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(check["candidate"][0]["cases"], ["test_range"])
         self.assertEqual(check["comparison"]["kind"], "new_failure")
         self.assertNotIn("PRIVATE_MARKER", json.dumps(result))
+        history = self.open_service().proposal_store.get(pid).review_history
+        self.assertEqual(history[-1]["status"], "test_failed")
+        self.assertEqual(history[-1]["stage"], "仅提案版新增失败")
         self.assertEqual(self.ledger.count_activations_last_24h(), 0)
 
     async def test_tampered_and_expired_verification_rejected_and_cleared(self):
@@ -144,6 +147,23 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compare_runs([ok_run], [empty])["kind"], "empty_or_skipped")
         self.assertEqual(compare_runs([not_run("tests.test_a")], [ok_run])["kind"], "not_run")
         self.assertEqual(compare_runs([], [])["kind"], "missing_report")
+
+    def test_incomplete_report_and_invalid_verification(self):
+        from dafeiyu_lite.rsi.test_report import compare_runs, describe, not_run, verify_preview_token
+        bad = describe("tests.test_a", 1, "", 5, False)
+        self.assertEqual(compare_runs([bad], [bad])["kind"], "missing_report")
+        self.assertEqual(compare_runs([not_run("tests.test_a")], [bad])["kind"], "not_run")
+        for ts, token in ((float("nan"), "a"), (10, "非 ASCII")):
+            ok, _ = verify_preview_token({"at": ts, "id": "a", "binding": "b"},
+                                         verification_id=token, expected_binding="b", now=10)
+            self.assertFalse(ok)
+
+    def test_shared_deadline_includes_sandbox_setup(self):
+        evaluator = CodeEvaluator()
+        evaluator.regression_deadline = 0
+        ok, _, _ = evaluator.run_regression_suite(self.repo, regression_tests=("tests.test_calc",))
+        self.assertFalse(ok)
+        self.assertEqual(evaluator.regression_checks[0]["kind"], "timeout")
 
     async def test_rolling_cap_and_out_of_order_rollback(self):
         original = self.target.read_bytes()

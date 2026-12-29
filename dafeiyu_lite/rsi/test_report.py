@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
 import sys
 import time
@@ -128,13 +129,20 @@ def compare_runs(
             "headline": "未执行有效测试用例",
             "guidance": "目标回归模块为空或用例全部跳过，不能放行上线。",
         }
-    if baseline and any(r.get("status") == "not_run" for r in baseline) and not cand_failed:
+    if baseline and all(r.get("status") == "not_run" for r in baseline):
         return {
             "kind": "not_run",
             "headline": "原版对照未完整运行",
             "guidance": "共享测试时限不足以完成原版对照，请调大测试时限后重试。",
         }
 
+    # A skipped tail after another module failed is not a second failure.
+    if any(r.get("kind") in {"missing_report", "process_error"} for r in all_runs):
+        return {
+            "kind": "missing_report",
+            "headline": "测试进程未返回可核实的报告",
+            "guidance": "请检查退出码与运行环境，不能据此判断补丁是否引入错误。",
+        }
     if not cand_failed and baseline and not base_failed:
         return {
             "kind": "passed",
@@ -164,7 +172,7 @@ def compare_runs(
     if baseline:
         cand_sig = _failure_signature(candidate)
         base_sig = _failure_signature(baseline)
-        if cand_sig and cand_sig == base_sig and any(c[1] or c[2] for c in cand_sig):
+        if cand_sig and cand_sig == base_sig and all(c[1] for c in cand_sig):
             return {
                 "kind": "shared_failure",
                 "headline": "原版与提案版出现相同失败",
@@ -209,7 +217,7 @@ def verification_is_expired(verification: Mapping[str, Any] | None, *, now: floa
     except (TypeError, ValueError):
         return True
     current = time.time() if now is None else float(now)
-    return ts <= 0 or (current - ts) > float(ttl_sec) or (ts - current) > 300.0
+    return not math.isfinite(ts) or ts <= 0 or (current - ts) > float(ttl_sec) or (ts - current) > 300.0
 
 
 def verify_preview_token(
@@ -225,10 +233,11 @@ def verify_preview_token(
         return False, "缺少有效验证报告，请先运行仅测试"
     saved_id = str(verification.get("id") or "")
     saved_binding = str(verification.get("binding") or "")
-    if not verification_id or not hmac.compare_digest(saved_id, str(verification_id)):
+    if not (saved_id.isascii() and str(verification_id).isascii() and verification_id
+            and hmac.compare_digest(saved_id, str(verification_id))):
         return False, "验证标识不匹配，请刷新后重新测试"
     if verification_is_expired(verification, now=now, ttl_sec=ttl_sec):
         return False, "验证报告已过期，请重新运行仅测试"
-    if not saved_binding or not hmac.compare_digest(saved_binding, str(expected_binding)):
+    if not saved_binding.isascii() or not saved_binding or not hmac.compare_digest(saved_binding, str(expected_binding)):
         return False, "验证后源码或测试已变化，请重新运行仅测试"
     return True, ""
