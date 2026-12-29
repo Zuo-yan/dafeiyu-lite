@@ -5500,6 +5500,7 @@ function bindEvents() {
   $('btn-int-refresh')?.addEventListener('click', () => loadIntegrations());
   $('btn-watch-refresh')?.addEventListener('click', () => loadWatchTasks(true));
   $('btn-watch-mark-read')?.addEventListener('click', () => markAllWatchEventsRead());
+  $('watch-proactive-enabled')?.addEventListener('change', (e) => saveWatchProactiveSetting(e.target));
   $('watch-tasks-list')?.addEventListener('click', (e) => {
     const toggleBtn = e.target.closest('[data-watch-toggle]');
     if (toggleBtn) { toggleWatchTask(Number(toggleBtn.dataset.watchToggle)); return; }
@@ -7214,6 +7215,26 @@ function renderWatchTasks(data, background = false) {
   if (markBtn) markBtn.hidden = unread <= 0;
   if (!background && card && unread > 0 && !card.open) card.open = true;
 
+  const pushEl = $('watch-proactive-enabled');
+  const hintEl = $('watch-proactive-hint');
+  if (data && ('qq_push_authorized' in data || 'proactive_watch_enabled' in data)) {
+    const authorized = !!data.qq_push_authorized;
+    const enabled = authorized && !!data.proactive_watch_enabled;
+    if (pushEl && !pushEl._saving) {
+      pushEl.disabled = !authorized;
+      pushEl.checked = enabled;
+    }
+    if (hintEl) {
+      if (!authorized) {
+        hintEl.textContent = '当前部署未开启 QQ 主动消息权限，仅在聊天合适时顺口提一嘴。';
+      } else if (enabled) {
+        hintEl.textContent = '已开启：抓到未读盯梢动态后将立即主动私聊推送（不限免打扰时段）；失败时自动降级为聊天顺口提一嘴。';
+      } else {
+        hintEl.textContent = '默认关闭：抓到新动态后仅在下次聊天顺口提一嘴；开启后抓到即主动私聊推送。';
+      }
+    }
+  }
+
   if (listEl) {
     if (!tasks.length) {
       listEl.innerHTML = '<div class="empty-state">暂无盯梢任务，安装并配置「X 账号盯梢」后可在主人私聊直接吩咐大肥鱼（例如「帮我盯着 @OpenAI」）。</div>';
@@ -7328,6 +7349,28 @@ async function markAllWatchEventsRead() {
     showToast(`已将 ${res.marked || 0} 条动态标为已汇报`, 'ok');
   } catch (e) {
     showToast(`操作失败：${e.message}`, 'err');
+  }
+}
+
+async function saveWatchProactiveSetting(el) {
+  if (!el) return;
+  const next = !!el.checked;
+  el._saving = true;
+  el.disabled = true;
+  try {
+    const res = await api('/api/watch-tasks/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proactive_watch_enabled: next }),
+    });
+    el._saving = false;
+    renderWatchTasks(res);
+    showToast(next ? '已开启盯梢新动态主动 QQ 私聊推送' : '已关闭主动推送，改为聊天顺口提一嘴', 'ok');
+  } catch (e) {
+    el._saving = false;
+    el.checked = !next;
+    el.disabled = false;
+    showToast(`保存失败：${e.message}`, 'err');
   }
 }
 

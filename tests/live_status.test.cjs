@@ -140,3 +140,24 @@ test('印象单独保存不提交地址或天气，刷新和延迟响应都保�
   assert.equal(nodes['cog-detail-address'].value, '新地址');
   assert.equal(nodes['btn-cog-save-imp'].disabled, false);
 });
+
+test('盯梢主动推送开关按授权与开关状态准确渲染', () => {
+  const { ctx, nodes } = setup('integrations');
+  nodes['watch-proactive-enabled'] = { checked: true, disabled: false };
+  nodes['watch-proactive-hint'] = { textContent: '' };
+
+  ctx.renderWatchTasks({ tasks: [], events: [], unread_count: 0, qq_push_authorized: false, proactive_watch_enabled: true });
+  assert.equal(nodes['watch-proactive-enabled'].disabled, true);
+  assert.equal(nodes['watch-proactive-enabled'].checked, false);
+  assert.match(nodes['watch-proactive-hint'].textContent, /未开启 QQ 主动消息权限/);
+
+  ctx.renderWatchTasks({ tasks: [], events: [], unread_count: 0, qq_push_authorized: true, proactive_watch_enabled: false });
+  assert.equal(nodes['watch-proactive-enabled'].disabled, false);
+  assert.equal(nodes['watch-proactive-enabled'].checked, false);
+  assert.match(nodes['watch-proactive-hint'].textContent, /默认关闭/);
+
+  ctx.renderWatchTasks({ tasks: [], events: [], unread_count: 0, qq_push_authorized: true, proactive_watch_enabled: true });
+  assert.equal(nodes['watch-proactive-enabled'].disabled, false);
+  assert.equal(nodes['watch-proactive-enabled'].checked, true);
+  assert.match(nodes['watch-proactive-hint'].textContent, /已开启/);
+});

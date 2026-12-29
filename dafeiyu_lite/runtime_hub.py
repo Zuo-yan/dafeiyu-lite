@@ -1763,6 +1763,11 @@ class RuntimeHub:
             self.config.proactive_festival_enabled = bool(payload["proactive_festival_enabled"])
         if "proactive_festival_hour" in payload:
             self.config.proactive_festival_hour = clamp_setting("proactive_festival_hour", int(payload["proactive_festival_hour"]))
+        if "proactive_watch_enabled" in payload:
+            want_watch_push = bool(payload["proactive_watch_enabled"])
+            if want_watch_push and not qq_push_authorized():
+                raise ValueError("当前部署未开启 QQ 主动消息权限（QQ_PROACTIVE_AUTHORIZED）")
+            self.config.proactive_watch_enabled = want_watch_push
         for key, value in qq_settings.items():
             setattr(self.config, key, value)
         self.config.save_persisted_settings()
@@ -2507,6 +2512,7 @@ class RuntimeHub:
             "qq_push_authorized": qq_push_authorized(),
             "proactive_festival_enabled": self.config.proactive_festival_enabled,
             "proactive_festival_hour": self.config.proactive_festival_hour,
+            "proactive_watch_enabled": self.config.proactive_watch_enabled,
         }
 
     # ---------- 双渠道 Gemini API 凭据管理（AI Studio / Vertex AI，严格脱敏） ----------
