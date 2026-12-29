@@ -1,15 +1,13 @@
 """离线私聊手账端到端检查。用临时 SQLite 和回环 HTTP，浏览器禁止访问外网。"""
-import asyncio
 import os
 from pathlib import Path
 import sys
-import tempfile
 from unittest.mock import patch
 
 from aiohttp.test_utils import TestServer
 from playwright.async_api import async_playwright
 
-from console_browser import chromium_path, fixture_env
+from console_browser import chromium_path, fixture_env, run_console_check
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dafeiyu_lite.config import AppConfig
@@ -139,18 +137,18 @@ async def exercise(browser, server, hub, output=None):
     await page.close()
 
 
-async def main(output=None, *, exercise=exercise):
+async def main(tmp, output=None, *, exercise=exercise):
     # 先让 Playwright 创建一次性浏览器配置，再单独隔离应用的环境变量。
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(executable_path=chromium_path())
         try:
-            await exercise_fixture(browser, exercise, output)
+            await exercise_fixture(tmp, browser, exercise, output)
         finally:
             await browser.close()
 
 
-async def exercise_fixture(browser, exercise, output):
-    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, fixture_env(tmp), clear=True):
+async def exercise_fixture(tmp, browser, exercise, output):
+    with patch.dict(os.environ, fixture_env(tmp), clear=True):
         root = Path(tmp)
         (root / "persona_v2.example.md").write_bytes(
             (Path(__file__).resolve().parents[1] / "data/persona_v2.example.md").read_bytes()
@@ -178,4 +176,4 @@ async def exercise_fixture(browser, exercise, output):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(Path(sys.argv[1]) if len(sys.argv) > 1 else None))
+    run_console_check(main, Path(sys.argv[1]) if len(sys.argv) > 1 else None)

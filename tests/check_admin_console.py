@@ -1,7 +1,6 @@
 """管理控制台的本地浏览器回归检查，复用私聊手账的临时数据库与隔离服务器。"""
-import asyncio
-
 from check_private_console import main
+from console_browser import run_console_check
 
 
 async def check_palette(page, mode, selectors):
@@ -221,5 +220,5 @@ async def exercise(browser, server, hub, output):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(exercise=exercise))
+    run_console_check(main, exercise=exercise)
     print("Admin console checks passed")

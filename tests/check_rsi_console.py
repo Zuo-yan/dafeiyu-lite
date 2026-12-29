@@ -1,17 +1,15 @@
 """Local-only browser check. Real app, temporary fixture, fake completion, no live actions."""
-import asyncio
 import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestServer
 from playwright.async_api import async_playwright
 
-from console_browser import chromium_path
+from console_browser import chromium_path, run_console_check
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -162,22 +160,21 @@ async def exercise(browser, base, svc):
     print("RSI console OK: feedback, generation, diff, cancel x3, refusal, pause, retry, apply, ledger, rollback, cleanup, widths")
 
 
-async def main():
+async def main(tmp):
     browser_path = chromium_path()
-    with tempfile.TemporaryDirectory() as tmp:
-        hub, app = setup(tmp)
-        try:
-            async with TestServer(app.app, host="127.0.0.1") as server, async_playwright() as pw:
-                browser = await pw.chromium.launch(executable_path=browser_path, args=["--disable-background-networking"])
-                try:
-                    await exercise(browser, str(server.make_url("/")), app.rsi_service)
-                finally:
-                    await browser.close()
-        finally:
-            await app.stop()
-            await hub.close()
+    hub, app = setup(tmp)
+    try:
+        async with TestServer(app.app, host="127.0.0.1") as server, async_playwright() as pw:
+            browser = await pw.chromium.launch(executable_path=browser_path, args=["--disable-background-networking"])
+            try:
+                await exercise(browser, str(server.make_url("/")), app.rsi_service)
+            finally:
+                await browser.close()
+    finally:
+        await app.stop()
+        await hub.close()
 
 
 if __name__ == "__main__":
     os.environ.pop("DAFEIYU_MANAGED_UPDATES", None)
-    asyncio.run(main())
+    run_console_check(main)

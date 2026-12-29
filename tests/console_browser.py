@@ -1,7 +1,15 @@
 """离线控制台检查共用的浏览器和临时用户环境。"""
-from pathlib import Path
+import asyncio
 import os
+from pathlib import Path
 import shutil
+import tempfile
+
+
+def run_console_check(check, *args, **kwargs) -> None:
+    """先让 asyncio.run 等待后台 SQLite 读取线程退出，再删除临时数据库。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        asyncio.run(check(tmp, *args, **kwargs))
 
 
 def chromium_path() -> str | None:
