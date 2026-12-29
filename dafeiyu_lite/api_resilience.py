@@ -6,7 +6,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 import math
 import time
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from .api_secrets import GeminiApiCredentials, VALID_GEMINI_PROVIDERS
 
@@ -14,6 +14,78 @@ if TYPE_CHECKING:
     from .config import AppConfig
 
 DEFAULT_COOLDOWN_STEPS: tuple[int, ...] = (60, 300, 900, 1800)
+
+
+class DeadlineBudget:
+    """单调时钟共享截止时间预算：约束多渠道热备、重试与可选语义召回总耗时。"""
+
+    def __init__(
+        self,
+        budget_sec: float,
+        *,
+        deadline: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._clock = clock
+        self.started_at = float(clock())
+        self.budget_sec = max(0.0, float(budget_sec))
+        computed = self.started_at + self.budget_sec
+        self.deadline = computed if deadline is None else min(computed, float(deadline))
+
+    def remaining(self) -> float:
+        """返回距离共享截止时间剩余的秒数（到期后为 0.0）。"""
+        return max(0.0, self.deadline - float(self._clock()))
+
+    def elapsed(self) -> float:
+        """返回自预算创建以来已消耗的秒数。"""
+        return max(0.0, float(self._clock()) - self.started_at)
+
+    def expired(self, *, min_useful_sec: float = 0.0) -> bool:
+        """判断剩余预算是否已耗尽或不足以发起新的有效子步骤。"""
+        return self.remaining() <= max(0.0, float(min_useful_sec))
+
+    def slice_timeout(self, cap_sec: float, *, min_sec: float = 0.05) -> float | None:
+        """在共享截止时间与单步上限之间取较小值；不足 min_sec 时返回 None。"""
+        rem = self.remaining()
+        if rem <= max(0.0, float(min_sec)):
+            return None
+        return min(max(float(min_sec), float(cap_sec)), rem)
+
+    def channel_timeout(
+        self,
+        remaining_channels: int,
+        *,
+        cap_sec: float | None = None,
+        min_sec: float = 0.05,
+        primary_share: float = 0.65,
+    ) -> float | None:
+        """为当前渠道分配超时：多渠道热备时为备选渠道预留部分共享预算，避免主渠道吃光全部预算。"""
+        rem = self.remaining()
+        if rem <= max(0.0, float(min_sec)):
+            return None
+        budget = rem if cap_sec is None else min(rem, max(float(min_sec), float(cap_sec)))
+        if remaining_channels > 1 and budget > max(0.35, float(min_sec) * 3.0):
+            # 主渠道挂起时留出 ~35% 共享预算给备用渠道热备，仍严格受同一 deadline 约束。
+            reserve_min = min(0.15, budget * 0.35)
+            budget = max(float(min_sec), min(budget - reserve_min, budget * primary_share))
+        return budget
+
+
+def resolve_timeout_from_deadline(
+    timeout_sec: float,
+    deadline: float | None = None,
+    *,
+    min_sec: float = 0.05,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[float | None, float]:
+    """根据单次 timeout_sec 与可选共享 deadline 计算有效截止时刻及当前剩余秒数。"""
+    now = float(clock())
+    local_deadline = now + max(float(min_sec), float(timeout_sec))
+    effective_deadline = local_deadline if deadline is None else min(local_deadline, float(deadline))
+    rem = effective_deadline - now
+    if rem <= max(0.0, float(min_sec)):
+        return None, effective_deadline
+    return rem, effective_deadline
 
 
 def is_retriable_quota_status(status: int) -> bool:

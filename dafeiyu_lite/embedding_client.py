@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import base64
 import hashlib
 import math
@@ -18,6 +19,7 @@ from .inference_metrics import measure_call, token_counts
 from .context_budget import head_tail
 from .api_resilience import (
     ApiCircuitBreaker,
+    DeadlineBudget,
     gemini_error,
     ordered_gemini_credentials,
     parse_retry_after,
@@ -123,6 +125,7 @@ class EmbeddingResult:
     failed_over: bool = False
     skipped_by_breaker: bool = False
     error: str = ""
+    timed_out: bool = False
 
 
 class GeminiEmbeddingClient:
@@ -228,9 +231,10 @@ class GeminiEmbeddingClient:
         image_paths: Sequence[Path] = (),
         task_type: str = "RETRIEVAL_QUERY",
         timeout_sec: float = 8.0,
+        deadline: float | None = None,
         credentials: GeminiApiCredentials | None = None,
     ) -> EmbeddingResult:
-        """生成文本或图文联合归一化向量；冷却期 0ms 跳过，失败安全返回 vector=None。"""
+        """生成文本或图文联合归一化向量；严格遵守共享单调截止时间，冷却期 0ms 跳过，失败安全返回 vector=None。"""
         parts, has_image = self._build_parts(text=text, image_paths=image_paths)
         if not parts:
             return EmbeddingResult(vector=None, used=False, error="空输入")
@@ -249,15 +253,28 @@ class GeminiEmbeddingClient:
         if not creds_list:
             return EmbeddingResult(vector=None, used=False, error="未配置可用 Gemini API Key")
 
+        budget = DeadlineBudget(max(0.05, float(timeout_sec)), deadline=deadline)
+        if budget.expired(min_useful_sec=0.05):
+            # 进入网络调用前预算已耗尽：不触发外部请求，也不误判远端通道故障触发熔断。
+            self.last_error = "TimeoutError"
+            return EmbeddingResult(vector=None, used=False, error="TimeoutError", timed_out=True)
+
         include_task_type = not has_image
         t0 = time.perf_counter()
         last_err = ""
         retry_after: float | None = None
         should_trip_breaker = False
+        timed_out = False
+        attempted_network = False
 
-        timeout = aiohttp.ClientTimeout(total=max(1.5, float(timeout_sec)))
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=not self.endpoint_override) as session:
+        async with aiohttp.ClientSession(trust_env=not self.endpoint_override) as session:
             for idx, creds in enumerate(creds_list):
+                remaining_channels = len(creds_list) - idx
+                attempt_timeout = budget.channel_timeout(remaining_channels, min_sec=0.05)
+                if attempt_timeout is None:
+                    timed_out = True
+                    last_err = last_err or "TimeoutError"
+                    break
                 url = self.endpoint_override or _embed_endpoint(creds, self.model, batch=False)
                 headers = {
                     "x-goog-api-key": creds.api_key,
@@ -269,53 +286,68 @@ class GeminiEmbeddingClient:
                     task_type=task_type,
                     include_task_type=include_task_type,
                 )
+                req_timeout = aiohttp.ClientTimeout(
+                    total=attempt_timeout,
+                    connect=min(attempt_timeout, 1.5),
+                )
+                attempted_network = True
                 try:
                     with measure_call("query" if task_type == "RETRIEVAL_QUERY" else "document") as call:
-                        async with session.post(url, json=payload, headers=headers) as resp:
-                            call["status"] = resp.status
-                            if resp.status == 200:
-                                data = await resp.json()
-                                if isinstance(data, dict):
-                                    call["input"] = token_counts(data.get("usageMetadata", {}))["input"]
-                                vec = self._validated_vector(data.get("embedding") if isinstance(data, dict) else None)
-                                if not vec:
-                                    last_err = f"响应向量无效或与请求的 {self.dim} 维不一致"
-                                    should_trip_breaker = True
-                                    continue
-                                failed_over = idx > 0
-                                if credentials is None:
-                                    self.breaker.record_success(creds.provider, failed_over=failed_over)
-                                self.last_error = ""
-                                return EmbeddingResult(
-                                    vector=vec,
-                                    used=True,
-                                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                                    provider=creds.provider,
-                                    failed_over=failed_over,
-                                )
-                            body = await resp.text()
-                            ra = parse_retry_after(resp.headers)
-                            if ra is not None:
-                                retry_after = max(retry_after or 0.0, ra)
-                            last_err, cooldown = gemini_error(resp.status, body)
-                            should_trip_breaker |= cooldown
-                            # 仅当存在备用渠道时继续热备尝试，否则立即结束
-                            if idx + 1 >= len(creds_list):
-                                break
+                        async with asyncio.timeout(attempt_timeout):
+                            async with session.post(url, json=payload, headers=headers, timeout=req_timeout) as resp:
+                                call["status"] = resp.status
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    if isinstance(data, dict):
+                                        call["input"] = token_counts(data.get("usageMetadata", {}))["input"]
+                                    vec = self._validated_vector(data.get("embedding") if isinstance(data, dict) else None)
+                                    if not vec:
+                                        last_err = f"响应向量无效或与请求的 {self.dim} 维不一致"
+                                        should_trip_breaker = True
+                                        continue
+                                    failed_over = idx > 0
+                                    if credentials is None:
+                                        self.breaker.record_success(creds.provider, failed_over=failed_over)
+                                    self.last_error = ""
+                                    return EmbeddingResult(
+                                        vector=vec,
+                                        used=True,
+                                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                                        provider=creds.provider,
+                                        failed_over=failed_over,
+                                    )
+                                body = await resp.text()
+                                ra = parse_retry_after(resp.headers)
+                                if ra is not None:
+                                    retry_after = max(retry_after or 0.0, ra)
+                                last_err, cooldown = gemini_error(resp.status, body)
+                                should_trip_breaker |= cooldown
+                                # 仅当存在备用渠道且共享预算仍有余量时继续热备尝试，否则立即结束
+                                if idx + 1 >= len(creds_list) or budget.expired(min_useful_sec=0.05):
+                                    if budget.expired(min_useful_sec=0.05):
+                                        timed_out = True
+                                    break
+                except TimeoutError:
+                    last_err = "TimeoutError"
+                    should_trip_breaker = True
+                    timed_out = True
+                    if idx + 1 >= len(creds_list) or budget.expired(min_useful_sec=0.05):
+                        break
                 except Exception as err:
                     last_err = type(err).__name__
                     should_trip_breaker = True
-                    if idx + 1 >= len(creds_list):
+                    if idx + 1 >= len(creds_list) or budget.expired(min_useful_sec=0.05):
                         break
 
         self.last_error = last_err or "向量请求失败"
-        if credentials is None and should_trip_breaker:
+        if credentials is None and attempted_network and should_trip_breaker:
             self.breaker.record_failure(self.last_error, retry_after_sec=retry_after)
         return EmbeddingResult(
             vector=None,
             used=False,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             error=self.last_error,
+            timed_out=timed_out,
         )
 
     async def embed_texts_batch(
@@ -325,8 +357,9 @@ class GeminiEmbeddingClient:
         task_type: str = "RETRIEVAL_DOCUMENT",
         batch_size: int = 20,
         timeout_sec: float = 15.0,
+        deadline: float | None = None,
     ) -> list[array.array | None]:
-        """批量文本向量化：优先 AI Studio batchEmbedContents，失败或 Vertex 自动回退单条（受熔断保护）。"""
+        """批量文本向量化：优先 AI Studio batchEmbedContents，失败或 Vertex 自动回退单条（受熔断与共享截止时间保护）。"""
         total = len(texts)
         if total == 0:
             return []
@@ -334,13 +367,16 @@ class GeminiEmbeddingClient:
         if not self.is_available() or not self.breaker.allow_request():
             return out
 
+        budget = DeadlineBudget(max(0.05, float(timeout_sec)), deadline=deadline)
+        if budget.expired(min_useful_sec=0.05):
+            return out
+
         step = max(1, min(100, int(batch_size)))
         creds_list = ordered_gemini_credentials(self.config)
-        timeout = aiohttp.ClientTimeout(total=max(3.0, float(timeout_sec)))
 
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=not self.endpoint_override) as session:
+        async with aiohttp.ClientSession(trust_env=not self.endpoint_override) as session:
             for start in range(0, total, step):
-                if not self.breaker.allow_request():
+                if not self.breaker.allow_request() or budget.expired(min_useful_sec=0.05):
                     break
                 chunk = texts[start : start + step]
                 chunk_done = False
@@ -350,6 +386,9 @@ class GeminiEmbeddingClient:
                     for idx, creds in enumerate(creds_list):
                         if creds.provider != "ai_studio":
                             continue
+                        attempt_timeout = budget.slice_timeout(float(timeout_sec), min_sec=0.05)
+                        if attempt_timeout is None:
+                            break
                         url = _embed_endpoint(creds, self.model, batch=True)
                         headers = {
                             "x-goog-api-key": creds.api_key,
@@ -365,27 +404,32 @@ class GeminiEmbeddingClient:
                                 for t in chunk
                             ]
                         }
+                        req_timeout = aiohttp.ClientTimeout(
+                            total=attempt_timeout,
+                            connect=min(attempt_timeout, 1.5),
+                        )
                         try:
-                            async with session.post(url, json=payload, headers=headers) as resp:
-                                if resp.status == 200:
-                                    data = await resp.json()
-                                    embs = data.get("embeddings") or []
-                                    if isinstance(embs, list) and len(embs) == len(chunk):
-                                        vectors = [self._validated_vector(item) for item in embs]
-                                        if all(vectors):
-                                            out[start:start + len(chunk)] = vectors
-                                            self.breaker.record_success(creds.provider, failed_over=(idx > 0))
-                                            self.last_error = ""
-                                            chunk_done = True
-                                            break
-                                else:
-                                    body = await resp.text()
-                                    ra = parse_retry_after(resp.headers)
-                                    self.last_error, cooldown = gemini_error(resp.status, body)
-                                    # 凭据失效也可能返回 400，避免将整个批次拆成数十次无效请求。
-                                    if idx + 1 >= len(creds_list) and cooldown:
-                                        self.breaker.record_failure(self.last_error, retry_after_sec=ra)
-                                    continue
+                            async with asyncio.timeout(attempt_timeout):
+                                async with session.post(url, json=payload, headers=headers, timeout=req_timeout) as resp:
+                                    if resp.status == 200:
+                                        data = await resp.json()
+                                        embs = data.get("embeddings") or []
+                                        if isinstance(embs, list) and len(embs) == len(chunk):
+                                            vectors = [self._validated_vector(item) for item in embs]
+                                            if all(vectors):
+                                                out[start:start + len(chunk)] = vectors
+                                                self.breaker.record_success(creds.provider, failed_over=(idx > 0))
+                                                self.last_error = ""
+                                                chunk_done = True
+                                                break
+                                    else:
+                                        body = await resp.text()
+                                        ra = parse_retry_after(resp.headers)
+                                        self.last_error, cooldown = gemini_error(resp.status, body)
+                                        # 凭据失效也可能返回 400，避免将整个批次拆成数十次无效请求。
+                                        if idx + 1 >= len(creds_list) and cooldown:
+                                            self.breaker.record_failure(self.last_error, retry_after_sec=ra)
+                                        continue
                         except Exception as err:
                             self.last_error = type(err).__name__
                             if idx + 1 >= len(creds_list):
@@ -393,21 +437,25 @@ class GeminiEmbeddingClient:
 
                 if chunk_done:
                     continue
-                if not self.breaker.allow_request():
+                if not self.breaker.allow_request() or budget.expired(min_useful_sec=0.05):
                     break
 
                 # 回退逐条调用（兼容 Vertex AI 与测试 endpoint_override）
                 for offset, txt in enumerate(chunk):
                     if not (txt or "").strip():
                         continue
+                    rem = budget.slice_timeout(min(10.0, float(timeout_sec)), min_sec=0.05)
+                    if rem is None:
+                        return out
                     res = await self.embed_content(
                         text=txt,
                         task_type=task_type,
-                        timeout_sec=min(10.0, float(timeout_sec)),
+                        timeout_sec=rem,
+                        deadline=budget.deadline,
                     )
                     if res.vector is not None:
                         out[start + offset] = res.vector
-                    elif res.skipped_by_breaker or not self.breaker.allow_request():
+                    elif res.skipped_by_breaker or res.timed_out or not self.breaker.allow_request():
                         return out
         return out
 

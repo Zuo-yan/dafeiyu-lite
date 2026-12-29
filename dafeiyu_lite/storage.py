@@ -7,11 +7,12 @@ import heapq
 import json
 import re
 import sqlite3
+import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 from .context_budget import MAX_INPUT_CHARS, excerpt
 from .embedding_client import content_sha1, cosine_dot, pack_vector, unpack_vector
@@ -263,19 +264,126 @@ class LiteStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.media_window_sec = media_window_sec
         self._pending_media: dict[tuple[str, str], PendingMediaEntry] = {}
+        self._thread_local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._active_conns: dict[int, set[sqlite3.Connection]] = {}
         self._init_schema()
         self.backfill_turn_details()
         self.backfill_memory_graph()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        if readonly:
+            conn.execute("PRAGMA query_only=ON;")
         return conn
+
+    def _register_conn(self, conn: sqlite3.Connection) -> int:
+        tid = threading.get_ident()
+        with self._conn_lock:
+            self._active_conns.setdefault(tid, set()).add(conn)
+        return tid
+
+    def _unregister_conn(self, tid: int, conn: sqlite3.Connection) -> None:
+        with self._conn_lock:
+            bucket = self._active_conns.get(tid)
+            if bucket is not None:
+                bucket.discard(conn)
+                if not bucket:
+                    self._active_conns.pop(tid, None)
+
+    @contextmanager
+    def thread_session(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+        """在当前工作线程内复用一条隔离的 SQLite 连接，并在退出时确定性关闭，避免反复建连与遗留锁。"""
+        depth = int(getattr(self._thread_local, "depth", 0))
+        existing = getattr(self._thread_local, "conn", None)
+        if depth > 0 and existing is not None:
+            self._thread_local.depth = depth + 1
+            try:
+                yield existing
+            finally:
+                self._thread_local.depth = depth
+            return
+        conn = self._connect(readonly=readonly)
+        tid = self._register_conn(conn)
+        self._thread_local.conn = conn
+        self._thread_local.depth = 1
+        try:
+            yield conn
+        finally:
+            self._thread_local.depth = 0
+            self._thread_local.conn = None
+            self._unregister_conn(tid, conn)
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    @contextmanager
+    def _connection(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+        """在工作线程会话内复用隔离连接；普通同步调用则按需打开并在退出时立即关闭。"""
+        existing = getattr(self._thread_local, "conn", None)
+        if existing is not None and int(getattr(self._thread_local, "depth", 0)) > 0:
+            yield existing
+            return
+        conn = self._connect(readonly=readonly)
+        tid = self._register_conn(conn)
+        try:
+            yield conn
+        finally:
+            self._unregister_conn(tid, conn)
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def interrupt_thread(self, thread_id: int | None) -> int:
+        """线程安全地中断指定工作线程上正在执行的 SQLite 查询（用于超时/取消止损）。"""
+        if thread_id is None:
+            return 0
+        with self._conn_lock:
+            conns = tuple(self._active_conns.get(int(thread_id), ()))
+        interrupted = 0
+        for conn in conns:
+            try:
+                conn.interrupt()
+                interrupted += 1
+            except sqlite3.Error:
+                pass
+        return interrupted
+
+    def interrupt_all_connections(self) -> int:
+        """线程安全地中断所有活跃登记连接上的在途 SQLite 查询（用于关闭清理）。"""
+        with self._conn_lock:
+            conns = [c for bucket in self._active_conns.values() for c in bucket]
+        interrupted = 0
+        for conn in conns:
+            try:
+                conn.interrupt()
+                interrupted += 1
+            except sqlite3.Error:
+                pass
+        return interrupted
+
+    def close(self) -> None:
+        """确定性中断并清理已登记的线程连接（在线程池关闭后调用，确保测试清理无残留文件锁）。"""
+        self.interrupt_all_connections()
+        existing = getattr(self._thread_local, "conn", None)
+        if existing is not None:
+            self._thread_local.depth = 0
+            self._thread_local.conn = None
+            try:
+                existing.close()
+            except sqlite3.Error:
+                pass
+        with self._conn_lock:
+            self._active_conns.clear()
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL;")
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS binding (
@@ -652,7 +760,7 @@ class LiteStore:
             db.execute("INSERT OR REPLACE INTO binding VALUES (1, ?, ?)", (group_id, sender))
 
     def get_kv(self, key: str) -> str | None:
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             row = db.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
             return row["value"] if row else None
 
@@ -703,7 +811,7 @@ class LiteStore:
         if not terms:
             return []
         match = " OR ".join(f'"{t}"' for t in cues[:32])
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             # 固定 FTS 在外层，避免 SQLite 先遍历整段会话，再对每个历史 ID 重跑全文查询。
             rows = db.execute(
                 """SELECT t.id,t.content,t.created_at,f.tokens FROM turn_details_fts f
@@ -797,7 +905,7 @@ class LiteStore:
                 )
 
     def recent_turns(self, scope_key: str, limit: int = 12, *, through_id: int | None = None) -> list[TurnRecord]:
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             rows = db.execute(
                 """
                 SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
@@ -835,7 +943,7 @@ class LiteStore:
 
     def count_assistant_turns_since(self, scope_key: str, since_ts: float) -> int:
         """统计某作用域在指定时间戳之后助手回复的次数（用于当天节日祝福自然控频）。"""
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             row = db.execute(
                 "SELECT COUNT(*) AS cnt FROM turns WHERE scope_key = ? AND role = 'assistant' AND created_at >= ?",
                 (scope_key, float(since_ts)),
@@ -927,7 +1035,7 @@ class LiteStore:
         include_disabled: bool = True,
     ) -> list[SpecialDayRecord]:
         """列出特殊日子记录（scope_key=None 返回全部，指定 scope_key 返回全局+该作用域）。"""
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             conds: list[str] = []
             params: list[object] = []
             if scope_key is not None:
@@ -1123,7 +1231,7 @@ class LiteStore:
 
     def turns_since_last_sticker(self, scope_key: str, *, scan_limit: int = 20) -> int | None:
         """统计该作用域最近连续多少次助手回复未发送表情包（从未发过返回 None）。"""
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             rows = db.execute(
                 """
                 SELECT sticker
@@ -1143,7 +1251,7 @@ class LiteStore:
 
     def consecutive_sticker_turns(self, scope_key: str, *, scan_limit: int = 10) -> int:
         """统计该作用域最近连续多少次助手回复都发送了表情包，用于防连续刷屏硬保险。"""
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             rows = db.execute(
                 """
                 SELECT sticker
@@ -1215,7 +1323,7 @@ class LiteStore:
     def lookup_ref(self, scope_key: str, msg_id: str) -> RefEntry | None:
         if not msg_id:
             return None
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             row = db.execute(
                 """
                 SELECT scope_key, msg_id, sender_label, content, image_note, created_at
@@ -1672,7 +1780,7 @@ class LiteStore:
 
     def list_pinned_memories(self, scope_key: str, *, limit: int = 12) -> list[MemoryRecord]:
         """列出指定作用域的 Mythos 核心常驻记忆（tier = 1 / pinned = 1）。"""
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             rows = db.execute(
                 """
                 SELECT * FROM memories
@@ -1683,6 +1791,42 @@ class LiteStore:
                 (scope_key, limit),
             ).fetchall()
         return [self._row_to_memory(r) for r in rows]
+
+    def list_non_pinned_active_memories(
+        self,
+        scope_key: str,
+        *,
+        exclude_ids: Iterable[int] = (),
+        limit: int = 40,
+        now_ts: float | None = None,
+    ) -> list[MemoryRecord]:
+        """有界按索引列出未过期、非置顶活跃记忆，避免每轮无命中时全表扫描 memories。"""
+        if limit <= 0:
+            return []
+        exclude_set = {int(x) for x in exclude_ids if int(x) > 0}
+        ts = time.time() if now_ts is None else float(now_ts)
+        fetch_limit = max(1, int(limit)) + len(exclude_set)
+        with self._connection(readonly=True) as db:
+            rows = db.execute(
+                """
+                SELECT * FROM memories
+                WHERE scope_key = ? AND status = 'active'
+                  AND pinned = 0 AND tier != 1
+                  AND (expires_at <= 0 OR expires_at > ?)
+                ORDER BY tier ASC, importance DESC, updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (scope_key, ts, fetch_limit),
+            ).fetchall()
+        out: list[MemoryRecord] = []
+        for r in rows:
+            rec = self._row_to_memory(r)
+            if rec.id in exclude_set:
+                continue
+            out.append(rec)
+            if len(out) >= limit:
+                break
+        return out
 
     def count_pinned_memories(self, scope_key: str, *, status: str = "active") -> int:
         """统计指定作用域 Mythos 核心记忆条数。"""
@@ -1865,14 +2009,15 @@ class LiteStore:
         limit: int = 8,
         exclude_ids: Iterable[int] = (),
     ) -> list[MemoryRecord]:
-        """严格按 scope_key 检索相关性最高的活跃记忆，支持去重与最新记忆保底。"""
+        """严格按 scope_key 检索相关性最高的未过期活跃记忆，支持去重与最新记忆保底。"""
         exclude_set = set(exclude_ids)
         terms = _extract_query_terms(query_text)
         picked_ids: list[int] = []
         records_by_id: dict[int, MemoryRecord] = {}
         fetch_limit = limit + len(exclude_set)
+        now_ts = time.time()
 
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             # 1) FTS5 召回（OR 组合 2-gram 与英文词，按 bm25 排序）
             if terms:
                 fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
@@ -1883,11 +2028,12 @@ class LiteStore:
                         FROM memories_fts f
                         CROSS JOIN memories m ON m.id = f.memory_id
                         WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                          AND (m.expires_at <= 0 OR m.expires_at > ?)
                           AND memories_fts MATCH ?
                         ORDER BY bm25(memories_fts), m.id DESC
                         LIMIT ?
                         """,
-                        (scope_key, scope_key, fts_query, fetch_limit),
+                        (scope_key, scope_key, now_ts, fts_query, fetch_limit),
                     ).fetchall()
                     for r in fts_rows:
                         rec = self._row_to_memory(r)
@@ -1904,10 +2050,11 @@ class LiteStore:
                 """
                 SELECT * FROM memories
                 WHERE scope_key = ? AND status = 'active' AND source IN ('learned', 'manual')
+                  AND (expires_at <= 0 OR expires_at > ?)
                 ORDER BY updated_at DESC, id DESC
                 LIMIT ?
                 """,
-                (scope_key, 3 + len(exclude_set)),
+                (scope_key, now_ts, 3 + len(exclude_set)),
             ).fetchall()
             added_learned = 0
             for r in learned_rows:
@@ -1927,10 +2074,11 @@ class LiteStore:
                     """
                     SELECT * FROM memories
                     WHERE scope_key = ? AND status = 'active'
+                      AND (expires_at <= 0 OR expires_at > ?)
                     ORDER BY id DESC
                     LIMIT ?
                     """,
-                    (scope_key, min(3, limit) + len(exclude_set)),
+                    (scope_key, now_ts, min(3, limit) + len(exclude_set)),
                 ).fetchall()
                 for r in recent_rows:
                     rec = self._row_to_memory(r)
@@ -1951,7 +2099,7 @@ class LiteStore:
         limit: int = 6,
     ) -> list[MemoryRecord]:
         """仅基于草稿文本做严格 FTS5 匹配（不保底补位），用于精准探测主轮漏召回记忆。"""
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             return self._lexical_candidates(db, scope_key, draft_text, set(exclude_ids), limit)
 
     def _lexical_candidates(self, db: sqlite3.Connection, scope_key: str, query: str,
@@ -2056,7 +2204,7 @@ class LiteStore:
         if not versions:
             return True
         ids = tuple(versions)
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             for start in range(0, len(ids), 500):
                 batch = ids[start:start + 500]
                 placeholders = ",".join("?" for _ in batch)
@@ -2514,7 +2662,7 @@ class LiteStore:
 
     def recent_stickers(self, scope_key: str, *, limit: int = 3) -> list[str]:
         """按最近的回复轮数计算冷却，期间没有发表情也应让旧图恢复可选。"""
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             rows = db.execute(
                 """
                 SELECT sticker FROM turns
@@ -2688,7 +2836,7 @@ class LiteStore:
         terms = _extract_query_terms(query_text)
         picked: dict[int, StickerRecord] = {}
 
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             if terms:
                 fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms[:24])
                 try:
@@ -2709,12 +2857,15 @@ class LiteStore:
                 except sqlite3.OperationalError:
                     pass
 
+            fallback_limit = max(limit + len(recent_set) + 4, 16)
             all_enabled = db.execute(
                 """
                 SELECT * FROM stickers
                 WHERE enabled = 1
                 ORDER BY is_exclusive DESC, usage_count DESC, id ASC
-                """
+                LIMIT ?
+                """,
+                (fallback_limit,),
             ).fetchall()
             for r in all_enabled:
                 rec = self._row_to_sticker(r)
@@ -3088,29 +3239,104 @@ class LiteStore:
         seed_memory_ids: Sequence[int] = (),
         exclude_ids: Iterable[int] = (),
         limit: int = 12,
+        deadline: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> list[tuple[MemoryRecord, float]]:
-        """基于 SQLite memory_graph_edges 执行 <5ms 的 1~2 跳海马体多跳联想召回。"""
+        """基于 SQLite memory_graph_edges 索引执行有界 1~2 跳海马体多跳联想，避免每轮全表扫描整张边表。"""
+        if (cancel_check and cancel_check()) or (deadline is not None and time.monotonic() >= deadline):
+            return []
         q_ents = extract_query_entities(query_text)
-        seeds = [int(x) for x in seed_memory_ids if int(x) > 0]
+        seeds = [int(x) for x in seed_memory_ids if int(x) > 0][:8]
         if not q_ents and not seeds:
             return []
-        with closing(self._connect()) as db:
-            edge_rows = db.execute(
-                """
-                SELECT g.memory_id, g.entity, g.weight
-                FROM memory_graph_edges g
-                JOIN memories m ON m.id = g.memory_id
-                WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
-                  AND (m.expires_at <= 0 OR m.expires_at > ?)
-                """,
-                (scope_key, scope_key, time.time()),
-            ).fetchall()
-            if not edge_rows:
+        now_ts = time.time()
+        edge_set: dict[tuple[int, str], float] = {}
+        fetched_entities: set[str] = set()
+        hop1_mids: list[int] = []
+        with self._connection(readonly=True) as db:
+            # 1) 索引一跳：仅拉取命中查询实体的边（走 idx_memory_graph_scope_entity）
+            if q_ents:
+                q_ph = ",".join("?" for _ in q_ents)
+                rows_h1 = db.execute(
+                    f"""
+                    SELECT g.memory_id, g.entity, g.weight
+                    FROM memory_graph_edges g
+                    JOIN memories m ON m.id = g.memory_id
+                    WHERE g.scope_key = ? AND g.entity IN ({q_ph})
+                      AND m.scope_key = ? AND m.status = 'active'
+                      AND (m.expires_at <= 0 OR m.expires_at > ?)
+                    ORDER BY g.weight DESC, g.memory_id DESC
+                    LIMIT 400
+                    """,
+                    (scope_key, *q_ents, scope_key, now_ts),
+                ).fetchall()
+                fetched_entities.update(q_ents)
+                for r in rows_h1:
+                    mid = int(r["memory_id"])
+                    ent = str(r["entity"])
+                    w = float(r["weight"])
+                    edge_set[(mid, ent)] = max(edge_set.get((mid, ent), 0.0), w)
+                    if mid not in hop1_mids and len(hop1_mids) < 16:
+                        hop1_mids.append(mid)
+
+            if (cancel_check and cancel_check()) or (deadline is not None and time.monotonic() >= deadline):
+                return []
+
+            # 2) 拉取种子记忆（向量/FTS 种子 + 一跳命中记忆）所关联的实体（走主键 memory_id）
+            seed_pool = list(dict.fromkeys([*seeds, *hop1_mids]))[:16]
+            hop2_entities: list[str] = []
+            if seed_pool:
+                m_ph = ",".join("?" for _ in seed_pool)
+                rows_seed = db.execute(
+                    f"""
+                    SELECT g.memory_id, g.entity, g.weight
+                    FROM memory_graph_edges g
+                    JOIN memories m ON m.id = g.memory_id
+                    WHERE g.scope_key = ? AND g.memory_id IN ({m_ph})
+                      AND m.scope_key = ? AND m.status = 'active'
+                      AND (m.expires_at <= 0 OR m.expires_at > ?)
+                    """,
+                    (scope_key, *seed_pool, scope_key, now_ts),
+                ).fetchall()
+                for r in rows_seed:
+                    mid = int(r["memory_id"])
+                    ent = str(r["entity"])
+                    w = float(r["weight"])
+                    edge_set[(mid, ent)] = max(edge_set.get((mid, ent), 0.0), w)
+                    if ent not in fetched_entities and ent not in hop2_entities and len(hop2_entities) < 24:
+                        hop2_entities.append(ent)
+
+            if (cancel_check and cancel_check()) or (deadline is not None and time.monotonic() >= deadline):
+                return []
+
+            # 3) 索引二跳：仅拉取共享实体扩展出的相邻记忆边
+            if hop2_entities:
+                e_ph = ",".join("?" for _ in hop2_entities)
+                rows_h2 = db.execute(
+                    f"""
+                    SELECT g.memory_id, g.entity, g.weight
+                    FROM memory_graph_edges g
+                    JOIN memories m ON m.id = g.memory_id
+                    WHERE g.scope_key = ? AND g.entity IN ({e_ph})
+                      AND m.scope_key = ? AND m.status = 'active'
+                      AND (m.expires_at <= 0 OR m.expires_at > ?)
+                    ORDER BY g.weight DESC, g.memory_id DESC
+                    LIMIT 600
+                    """,
+                    (scope_key, *hop2_entities, scope_key, now_ts),
+                ).fetchall()
+                for r in rows_h2:
+                    mid = int(r["memory_id"])
+                    ent = str(r["entity"])
+                    w = float(r["weight"])
+                    edge_set[(mid, ent)] = max(edge_set.get((mid, ent), 0.0), w)
+
+            if not edge_set:
                 return []
             ranked = expand_graph_ppr(
                 query_entities=q_ents,
                 seed_memory_ids=seeds,
-                edges=((int(r["memory_id"]), str(r["entity"]), float(r["weight"])) for r in edge_rows),
+                edges=((mid, ent, w) for (mid, ent), w in edge_set.items()),
                 exclude_ids=exclude_ids,
                 max_results=max(1, int(limit)),
             )
@@ -3121,8 +3347,9 @@ class LiteStore:
             rec_map = {
                 int(row["id"]): self._row_to_memory(row)
                 for row in db.execute(
-                    f"SELECT * FROM memories WHERE scope_key=? AND status='active' AND id IN ({placeholders})",
-                    (scope_key, *ids),
+                    f"""SELECT * FROM memories WHERE scope_key=? AND status='active'
+                        AND (expires_at <= 0 OR expires_at > ?) AND id IN ({placeholders})""",
+                    (scope_key, now_ts, *ids),
                 )
             }
             return [(rec_map[mid], sc) for mid, sc in ranked if mid in rec_map]
@@ -3133,6 +3360,19 @@ class LiteStore:
         return tuple(m.id for m in self.search_memories_for_draft(
             scope_key, cues, exclude_ids=exclude_ids, limit=limit,
         ))
+
+    def resolve_live_memory_ids(
+        self,
+        scope_key: str,
+        ids: Sequence[int],
+        *,
+        exclude_ids: Iterable[int] = (),
+    ) -> list[MemoryRecord]:
+        """按主键批量复核预取候选编号的实时有效性（同作用域、active 且未过期），绝不复活已归档或跨会话条目。"""
+        if not ids:
+            return []
+        with self._connection(readonly=True) as db:
+            return self._live_candidates(db, scope_key, ids, set(exclude_ids))
 
     @staticmethod
     def _live_candidates(db: sqlite3.Connection, scope_key: str, ids: Sequence[int],
@@ -3163,18 +3403,24 @@ class LiteStore:
         sender_label: str = "",
         is_owner: bool = False,
         prefetched_ids: tuple[int, ...] | None = None,
+        deadline: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        max_vector_scan: int = 800,
     ) -> tuple[list[MemoryRecord], dict[int, float]]:
         """三路 RRF 融合：向量语义检索 + FTS5 字面检索 + SQLite 海马体 2 跳图谱联想 + 重要度/说话人加权。"""
+        def _timed_out() -> bool:
+            return bool((cancel_check and cancel_check()) or (deadline is not None and time.monotonic() >= deadline))
+
         exclude_set = set(exclude_ids)
         if not query_vec:
             if include_fallback:
                 base_recs = self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_set)
             elif prefetched_ids is not None:
-                with closing(self._connect()) as db:
+                with self._connection(readonly=True) as db:
                     base_recs = self._live_candidates(db, scope_key, prefetched_ids[:limit], exclude_set)
             else:
                 base_recs = self.search_memories_for_draft(scope_key, query_text, exclude_ids=exclude_set, limit=limit)
-            if not query_text.strip():
+            if not query_text.strip() or _timed_out():
                 return base_recs, {}
             # 无向量降级路径也启用本地 2 跳海马体图谱扩展（补齐多跳隐式关联，零网络耗时）
             seed_ids = [m.id for m in base_recs[:6]]
@@ -3184,6 +3430,8 @@ class LiteStore:
                 seed_memory_ids=seed_ids,
                 exclude_ids=exclude_set,
                 limit=max(6, limit // 2),
+                deadline=deadline,
+                cancel_check=cancel_check,
             )
             if not graph_hits:
                 return base_recs, {}
@@ -3202,8 +3450,8 @@ class LiteStore:
         learned_fallback: list[int] = []
         now_ts = time.time()
 
-        with closing(self._connect()) as db:
-            # 1) 全作用域活跃记忆向量粗排（突破 40 条窗口限制）
+        with self._connection(readonly=True) as db:
+            # 1) 有界作用域活跃记忆向量粗排（走 idx_memories_scope_tier，避免超大库全表扫描）
             v_rows = db.execute(
                 """
                 SELECT m.id, v.vec AS v_vec
@@ -3211,10 +3459,14 @@ class LiteStore:
                 JOIN memory_vectors v ON v.memory_id = m.id
                 WHERE m.scope_key = ? AND m.status = 'active'
                   AND (m.expires_at <= 0 OR m.expires_at > ?) AND v.model = ? AND v.dim = ?
+                ORDER BY m.tier ASC, m.importance DESC, m.updated_at DESC, m.id DESC
+                LIMIT ?
                 """,
-                (scope_key, now_ts, model, int(dim)),
+                (scope_key, now_ts, model, int(dim), max(50, int(max_vector_scan))),
             )
-            for r in v_rows:
+            for idx_row, r in enumerate(v_rows):
+                if idx_row & 63 == 0 and _timed_out():
+                    break
                 mid = int(r["id"])
                 if mid in exclude_set:
                     continue
@@ -3225,8 +3477,9 @@ class LiteStore:
             if candidates:
                 ids = ",".join("?" for _ in candidates)
                 for row in db.execute(
-                    f"SELECT * FROM memories WHERE scope_key=? AND status='active' AND id IN ({ids})",
-                    (scope_key, *candidates),
+                    f"""SELECT * FROM memories WHERE scope_key=? AND status='active'
+                        AND (expires_at <= 0 OR expires_at > ?) AND id IN ({ids})""",
+                    (scope_key, now_ts, *candidates),
                 ):
                     records_by_id[row["id"]] = self._row_to_memory(row)
                 vec_ranked = [mid for mid in candidates if mid in records_by_id]
@@ -3241,15 +3494,16 @@ class LiteStore:
                 fts_ranked.append(rec.id)
 
             # 3) 可选：最新 3 条 learned/manual 保底（防止刚教的新梗短问句漏召回）
-            if include_fallback:
+            if include_fallback and not _timed_out():
                 l_rows = db.execute(
                     """
                     SELECT * FROM memories
                     WHERE scope_key = ? AND status = 'active' AND source IN ('learned', 'manual')
+                      AND (expires_at <= 0 OR expires_at > ?)
                     ORDER BY updated_at DESC, id DESC
                     LIMIT ?
                     """,
-                    (scope_key, 3 + len(exclude_set)),
+                    (scope_key, now_ts, 3 + len(exclude_set)),
                 ).fetchall()
                 for r in l_rows:
                     mid = int(r["id"])
@@ -3262,7 +3516,7 @@ class LiteStore:
 
         # 3.5) 海马体 2 跳图谱联想（从向量与 FTS 种子顺藤摸瓜补齐多跳隐藏关联记忆）
         graph_ranked: list[int] = []
-        if query_text.strip() or vec_ranked or fts_ranked:
+        if (query_text.strip() or vec_ranked or fts_ranked) and not _timed_out():
             seed_for_graph = list(dict.fromkeys([*vec_ranked[:4], *fts_ranked[:4]]))
             for rec, _gsc in self.graph_expand_memories(
                 scope_key,
@@ -3270,6 +3524,8 @@ class LiteStore:
                 seed_memory_ids=seed_for_graph,
                 exclude_ids=exclude_set,
                 limit=10,
+                deadline=deadline,
+                cancel_check=cancel_check,
             ):
                 records_by_id.setdefault(rec.id, rec)
                 graph_ranked.append(rec.id)
@@ -3514,9 +3770,14 @@ class LiteStore:
         exclude_after_turn_id: int | None = None,
         min_score: float = 0.65,
         limit: int = 2,
+        deadline: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        max_scan: int = 400,
     ) -> list[EpisodeRecord]:
-        """严格按 scope_key 召回高相似历史情景切片，并排除近期对话边界防止重复。"""
+        """严格按 scope_key 有界召回高相似历史情景切片，并排除近期对话边界防止重复。"""
         if not query_vec or limit <= 0:
+            return []
+        if (cancel_check and cancel_check()) or (deadline is not None and time.monotonic() >= deadline):
             return []
         sql = (
             "SELECT id,start_turn_id,end_turn_id,vec FROM turn_episodes "
@@ -3526,11 +3787,18 @@ class LiteStore:
         if exclude_after_turn_id is not None:
             sql += " AND end_turn_id < ?"
             params.append(int(exclude_after_turn_id))
-        with closing(self._connect()) as db:
+        sql += " ORDER BY end_turn_id DESC LIMIT ?"
+        params.append(max(20, int(max_scan)))
+        with self._connection(readonly=True) as db:
             rows = db.execute(sql, params)
             # 粗排只保留分数和区间。命中很多相似对话时也不在内存里复制所有历史正文。
             hits: list[tuple[float, int, int, int]] = []
-            for r in rows:
+            for idx_row, r in enumerate(rows):
+                if idx_row & 63 == 0 and (
+                    (cancel_check and cancel_check())
+                    or (deadline is not None and time.monotonic() >= deadline)
+                ):
+                    break
                 sim = cosine_dot(query_vec, unpack_vector(r["vec"]))
                 if sim >= min_score:
                     hits.append((sim, r["end_turn_id"], r["start_turn_id"], r["id"]))
@@ -3623,7 +3891,7 @@ class LiteStore:
         vec_ranked: list[int] = []
         fts_ranked: list[int] = []
 
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             v_rows = db.execute(
                 """
                 SELECT s.*, v.vec AS v_vec
@@ -3670,7 +3938,9 @@ class LiteStore:
                     SELECT * FROM stickers
                     WHERE enabled = 1
                     ORDER BY is_exclusive DESC, usage_count DESC, id ASC
-                    """
+                    LIMIT ?
+                    """,
+                    (max(limit + len(recent_set) + 4, 16),),
                 ).fetchall()
                 for r in all_enabled:
                     rec = self._row_to_sticker(r)
@@ -3744,7 +4014,7 @@ class LiteStore:
     # ---------- 长寿命窗口滚动摘要与增量轮次 ----------
 
     def get_session_summary(self, scope_key: str) -> SessionSummaryRecord | None:
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             r = db.execute("SELECT * FROM session_summaries WHERE scope_key = ?", (scope_key,)).fetchone()
         if not r:
             return None
@@ -3819,7 +4089,7 @@ class LiteStore:
         return int(r[0] or 0) if r else 0
 
     def latest_turn_time(self, scope_key: str) -> float:
-        with closing(self._connect()) as db:
+        with self._connection(readonly=True) as db:
             r = db.execute("SELECT MAX(created_at) FROM turns WHERE scope_key = ?", (scope_key,)).fetchone()
         return float(r[0] or 0.0) if r else 0.0
 

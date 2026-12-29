@@ -79,6 +79,7 @@ from .post_review import PostReviewGateway, VALID_REVIEW_MODES
 from .notebook_learner import NotebookLearner
 from .private_notebook import PrivateNotebook, Vocabulary, diary_material
 from .qq_health import QQHealth
+from .recall_runtime import RecallCoordinator, RecallJobToken
 from .reminders import Reminders
 from .qq_media import image_extension
 from .integrations.plugins import BUILTIN_UPDATER_ID
@@ -140,6 +141,12 @@ class RuntimeHub:
         except Exception as err:
             logger.warning("启动导入表情包种子失败（已忽略，继续启动）: %s", err)
         self.limiter = RateLimiter(max_per_hour=self.config.max_requests_per_hour)
+        self.recall_coordinator = RecallCoordinator(
+            self.config,
+            self.store,
+            is_chat_busy=self.limiter.lock.locked,
+        )
+        self.background_pressure_coordinator = self.recall_coordinator.background
         self.schema = load_reply_schema(self.config.schema_path)
         self.backend: LLMBackend = self._build_backend(self.config.backend)
         self.post_reviewer = PostReviewGateway()
@@ -192,7 +199,7 @@ class RuntimeHub:
             webui_host=self.config.webui_host,
             webui_port=self.config.webui_port,
             llm_complete=self._run_self_update_llm,
-            chat_busy=self.limiter.lock.locked,
+            chat_busy=lambda: self.is_background_busy_for_heavy_task("self_updater"),
         )
         self.watch_hub = WatchTaskHub(self.store)
         self.integrations = IntegrationManager(
@@ -221,6 +228,28 @@ class RuntimeHub:
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._compact_pending_tasks: dict[str, asyncio.Task[None]] = {}
         self._reconcile_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def register_inbox_busy_probe(self, probe) -> None:
+        self.recall_coordinator.background.register_inbox_busy_probe(probe)
+
+    def is_chat_busy(self) -> bool:
+        """判断当前是否有正在进行或排队等待的对话请求，供后台任务避让。"""
+        return bool(
+            self._active_chat_requests > 0
+            or self.limiter.lock.locked()
+            or self.recall_coordinator.background.is_chat_busy()
+        )
+
+    def is_background_busy_for_heavy_task(self, task_name: str = "generic") -> bool:
+        return self.recall_coordinator.background.is_busy_for_heavy_task(task_name)
+
+    @property
+    def recall_budget_sec(self) -> float:
+        return self.recall_coordinator.base_budget_sec
+
+    @recall_budget_sec.setter
+    def recall_budget_sec(self, value: float | None) -> None:
+        self.recall_coordinator.budget_override_sec = None if value is None else float(value)
 
     def _build_backend(self, name: str) -> LLMBackend:
         if name == "agy_acp":
@@ -257,10 +286,6 @@ class RuntimeHub:
                 "current_model": self.config.codex_effort,
             },
         }
-
-    def is_chat_busy(self) -> bool:
-        """判断当前是否有正在进行或排队等待的对话请求，供后台任务避让。"""
-        return bool(self._active_chat_requests > 0 or self.limiter.lock.locked())
 
     def is_model_usable(self) -> bool:
         """区分后端是否已完成必要初始化并处于可用状态（绝不提前伪造就绪）。"""
@@ -373,34 +398,44 @@ class RuntimeHub:
                         await asyncio.sleep(delay)
                     if self._startup_quota_gen != gen or not self._started or self.last_quota is not None:
                         return
-                    # 聊天忙碌时主动避让，不与推理并发抢占内存
+                    # 若此时正在处理对话、存在内存压力或其它重型后台任务运行中则避让，绝不与推理并发抢占内存
                     if self.is_chat_busy():
                         continue
                     guard = getattr(self.backend, "quota_guard", None)
                     if guard is not None and hasattr(guard, "in_failure_cooldown") and guard.in_failure_cooldown():
                         return
-                    try:
-                        if hasattr(self.backend, "start_background_quota_refresh"):
-                            task = self._trigger_idle_quota_refresh()
-                            if task is None:
-                                continue
-                            snap = await asyncio.shield(task)
-                        else:
-                            _, snap = await self.backend.check_quota(force=True)
-                        if self._startup_quota_gen != gen or not self._started:
+                    async with self.recall_coordinator.background.background_slot(
+                        "quota_refresh",
+                        heavy=True,
+                        ignore_startup_grace=True,
+                        ignore_post_chat_quiet=(delay < 1.0),
+                    ) as (acquired, _reason):
+                        if not acquired:
+                            continue
+                        try:
+                            if hasattr(self.backend, "start_background_quota_refresh"):
+                                task = self._trigger_idle_quota_refresh()
+                                if task is None:
+                                    continue
+                                snap = await asyncio.shield(task)
+                            else:
+                                _, snap = await self.backend.check_quota(force=True)
+                            if self._startup_quota_gen != gen or not self._started:
+                                return
+                            if snap is not None:
+                                self.last_quota = snap
+                                print(f"Startup quota retry ok: {snap.raw_summary}", flush=True)
+                                return
+                        except asyncio.CancelledError:
+                            if self._startup_quota_gen != gen or not self._started:
+                                raise
+                            # 被真实对话抢占让出时，交由对话结束后的延迟空闲刷新接管，不视为失败
                             return
-                        if snap is not None:
-                            self.last_quota = snap
-                            print(f"Startup quota retry ok: {snap.raw_summary}", flush=True)
-                            return
-                    except asyncio.CancelledError:
-                        # 被真实对话抢占让出时，交由对话结束后的延迟空闲刷新接管，不视为失败
-                        return
-                    except Exception as err:
-                        print(
-                            f"Startup quota retry deferred ({self.config.backend}): {type(err).__name__}: {err}",
-                            flush=True,
-                        )
+                        except Exception as err:
+                            print(
+                                f"Startup quota retry deferred ({self.config.backend}): {type(err).__name__}: {err}",
+                                flush=True,
+                            )
             except asyncio.CancelledError:
                 raise
             finally:
@@ -426,6 +461,7 @@ class RuntimeHub:
         except Exception as err:
             logger.warning("启动同步记忆特殊日子跳过: %s", err)
         if warmup_backend:
+            self.recall_coordinator.background.arm_startup_grace(20.0)
             try:
                 await self.backend.start()
                 self._backend_ready = True
@@ -467,22 +503,32 @@ class RuntimeHub:
         self._startup_complete = False
         self._backend_ready = False
         self.qq_health.stop()
+        pending_bg: list[asyncio.Task] = []
+        if self._startup_quota_retry_task is not None and not self._startup_quota_retry_task.done():
+            pending_bg.append(self._startup_quota_retry_task)
         self._cancel_startup_quota_retry()
         if self._vector_sync_task is not None and not self._vector_sync_task.done():
             self._vector_sync_task.cancel()
+            pending_bg.append(self._vector_sync_task)
             self._vector_sync_task = None
         if self._lifecycle_task is not None and not self._lifecycle_task.done():
             self._lifecycle_task.cancel()
+            pending_bg.append(self._lifecycle_task)
             self._lifecycle_task = None
         for task in list(self._compact_pending_tasks.values()):
             if not task.done():
                 task.cancel()
+                pending_bg.append(task)
         self._compact_pending_tasks.clear()
-        await self.self_updater.close()
         for task in list(self._reconcile_tasks.values()):
             if not task.done():
                 task.cancel()
+                pending_bg.append(task)
         self._reconcile_tasks.clear()
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
+        await self.self_updater.close()
+        await self.recall_coordinator.close()
         await self.backend.close()
 
     # ---------- 长寿命窗口生命周期、自动压缩与定期记忆整理 ----------
@@ -499,7 +545,10 @@ class RuntimeHub:
             try:
                 while self._started:
                     await asyncio.sleep(120.0)
-                    if not self._started or self.limiter.lock.locked() or self._lifecycle_lock.locked():
+                    deferred, _reason = self.recall_coordinator.background.should_defer_background(
+                        "lifecycle_maintenance", heavy=True
+                    )
+                    if not self._started or deferred or self._lifecycle_lock.locked():
                         continue
                     try:
                         await self._run_lifecycle_tick()
@@ -514,87 +563,95 @@ class RuntimeHub:
         self._lifecycle_task = loop.create_task(_watcher())
 
     async def _run_lifecycle_tick(self, *, now: float | None = None) -> None:
-        """巡检各作用域：48h 空闲大换窗 -> 闲时热压缩提炼 -> 容量触发整理归纳 -> 72h 自动三级分级（全程避让聊天锁）。"""
+        """巡检各作用域：48h 空闲大换窗 -> 闲时热压缩提炼 -> 容量触发整理归纳 -> 72h 自动三级分级（全程避让聊天锁与内存压力）。"""
         ts = time.time() if now is None else float(now)
-        if (ts - self._last_integration_refresh) >= 900.0:
-            self._last_integration_refresh = ts
-            try:
-                await self.integrations.refresh_ambient_caches()
-            except Exception as err:
-                logger.warning("后台刷新第三方集成缓存跳过: %s", err)
-        try:
-            await self.watch_hub.poll_due_tasks(self.integrations, now=ts)
-        except Exception as err:
-            logger.warning("后台巡检聊天派发盯梢任务跳过: %s", err)
-        if (ts - self._last_catalog_refresh) >= 21600.0 and isinstance(self.backend, AgyAcpBackend):
-            if self._started and not self.is_chat_busy():
-                self._last_catalog_refresh = ts
-                try:
-                    refreshed = await self.backend.refresh_catalog()
-                    if refreshed:
-                        self.agy_model_catalog = filter_and_sort_models(refreshed)
-                except Exception as err:
-                    logger.debug("后台刷新 ACP 模型目录跳过: %s", err)
-        if self._started and not self.is_chat_busy() and isinstance(self.backend, AgyAcpBackend):
-            q_st = self.backend.quota_guard.status()
-            if (not q_st["known"] or q_st["stale"]) and not q_st["in_cooldown"] and not q_st["refreshing"]:
-                self._trigger_idle_quota_refresh()
-        async with self._lifecycle_lock:
-            if not self._started or self.limiter.lock.locked():
+        async with self.recall_coordinator.background.background_slot(
+            "lifecycle_maintenance",
+            heavy=True,
+            ignore_startup_grace=True,
+            ignore_post_chat_quiet=True,
+        ) as (acquired, _defer_reason):
+            if not acquired:
                 return
-            await asyncio.to_thread(self.store.backfill_turn_details)
-            expired = await asyncio.to_thread(self.store.sweep_expired_memories, now=ts)
-            for item in expired:
-                self._prompt_scopes.pop(item["scope_key"], None)
-            await self._drain_memory_reconciles(now=ts)
-            # 两种后端均支持独立的文本补全。仅 ACP 的长窗口需要到期换窗。
-            for sc in self.store.list_scopes():
-                if not self._started or self.limiter.lock.locked():
-                    break
-                await self._memory_maintenance.run_scope(self, sc, ts)
-
-            # 补齐重启或连发打断的向量任务。空闲补算不触发表情包图片上传。
-            if (self._started and not self.limiter.lock.locked() and ts - self._last_memory_vector_check >= 900
-                    and self.embedding_client.is_available() and self.embedding_breaker.allow_request()):
-                if self.schedule_vector_sync(delay_sec=1.0, memory_only=True):
-                    self._last_memory_vector_check = ts
-
-            # 5) 定期空闲自动刷新「大肥鱼对你的印象」手账
-            if self._started and not self.limiter.lock.locked():
-                await self._maybe_refresh_impression(ts)
-
-            # 6) 推进驻地生活时钟并在空闲期每日轻量润色一次今日趣事与梦境
-            if self._started:
+            if (ts - self._last_integration_refresh) >= 900.0:
+                self._last_integration_refresh = ts
                 try:
-                    lkw = self._life_context_kwargs()
-                    self.life.tick(**lkw)
-                    if not self.limiter.lock.locked() and self.life.claim_daily_enrichment(bot_tz=lkw["bot_tz"]):
-                        await self._enrich_life_schedule_unlocked()
+                    await self.integrations.refresh_ambient_caches()
                 except Exception as err:
-                    logger.warning("后台推进大肥鱼生活日程跳过: %s", err)
+                    logger.warning("后台刷新第三方集成缓存跳过: %s", err)
+            try:
+                await self.watch_hub.poll_due_tasks(self.integrations, now=ts)
+            except Exception as err:
+                logger.warning("后台巡检聊天派发盯梢任务跳过: %s", err)
+            if (ts - self._last_catalog_refresh) >= 21600.0 and isinstance(self.backend, AgyAcpBackend):
+                if self._started and not self.is_chat_busy():
+                    self._last_catalog_refresh = ts
+                    try:
+                        refreshed = await self.backend.refresh_catalog()
+                        if refreshed:
+                            self.agy_model_catalog = filter_and_sort_models(refreshed)
+                    except Exception as err:
+                        logger.debug("后台刷新 ACP 模型目录跳过: %s", err)
+            if self._started and not self.is_chat_busy() and isinstance(self.backend, AgyAcpBackend):
+                q_st = self.backend.quota_guard.status()
+                if (not q_st["known"] or q_st["stale"]) and not q_st["in_cooldown"] and not q_st["refreshing"]:
+                    self._trigger_idle_quota_refresh()
+            async with self._lifecycle_lock:
+                if not self._started or self.is_chat_busy():
+                    return
+                await asyncio.to_thread(self.store.backfill_turn_details)
+                expired = await asyncio.to_thread(self.store.sweep_expired_memories, now=ts)
+                for item in expired:
+                    self._prompt_scopes.pop(item["scope_key"], None)
+                await self._drain_memory_reconciles(now=ts)
+                # 两种后端均支持独立的文本补全。仅 ACP 的长窗口需要到期换窗。
+                for sc in self.store.list_scopes():
+                    if not self._started or self.is_chat_busy():
+                        break
+                    await self._memory_maintenance.run_scope(self, sc, ts)
 
-            # 7) 每日自动备份 1 份紧凑记忆快照（默认仅保留最近 1~2 份，绝不挤占磁盘）
-            if (
-                self._started
-                and self.config.memory_auto_backup_enabled
-                and self.memory_backup.is_daily_auto_backup_due(tz_name=self.config.user_timezone)
-            ):
-                try:
-                    self.memory_backup.set_max_auto_keep(int(self.config.memory_auto_backup_keep))
-                    await asyncio.to_thread(
-                        self.memory_backup.create_snapshot, self.store, kind="auto",
-                        include_turns=False,
-                        tz_name=self.config.user_timezone,
-                    )
-                except Exception as err:
-                    logger.warning("后台每日自动备份记忆跳过: %s", err)
+                # 补齐重启或连发打断的向量任务。空闲补算不触发表情包图片上传。
+                if (self._started and not self.is_chat_busy() and ts - self._last_memory_vector_check >= 900
+                        and self.embedding_client.is_available() and self.embedding_breaker.allow_request()):
+                    if self.schedule_vector_sync(delay_sec=0.5, memory_only=True):
+                        self._last_memory_vector_check = ts
 
-            # 8) 内置仓库同步，自动任务只在聊天空闲时启动
-            if self._started and not self.limiter.lock.locked():
-                try:
-                    await self._maybe_auto_check_repo_update(now_ts=ts)
-                except Exception as err:
-                    logger.warning("后台检查 GitHub 仓库自更新跳过: %s", err)
+                # 5) 定期空闲自动刷新「大肥鱼对你的印象」手账
+                if self._started and not self.is_chat_busy():
+                    await self._maybe_refresh_impression(ts)
+
+                # 6) 推进驻地生活时钟并在空闲期每日轻量润色一次今日趣事与梦境
+                if self._started:
+                    try:
+                        lkw = self._life_context_kwargs()
+                        self.life.tick(**lkw)
+                        if not self.is_chat_busy() and self.life.claim_daily_enrichment(bot_tz=lkw["bot_tz"]):
+                            await self._enrich_life_schedule_unlocked()
+                    except Exception as err:
+                        logger.warning("后台推进大肥鱼生活日程跳过: %s", err)
+
+                # 7) 每日自动备份 1 份紧凑记忆快照（默认仅保留最近 1~2 份，绝不挤占磁盘）
+                if (
+                    self._started
+                    and self.config.memory_auto_backup_enabled
+                    and self.memory_backup.is_daily_auto_backup_due(tz_name=self.config.user_timezone)
+                ):
+                    try:
+                        self.memory_backup.set_max_auto_keep(int(self.config.memory_auto_backup_keep))
+                        await asyncio.to_thread(
+                            self.memory_backup.create_snapshot, self.store, kind="auto",
+                            include_turns=False,
+                            tz_name=self.config.user_timezone,
+                        )
+                    except Exception as err:
+                        logger.warning("后台每日自动备份记忆跳过: %s", err)
+
+                # 8) 内置仓库同步，自动任务只在聊天空闲时启动
+                if self._started and not self.is_chat_busy():
+                    try:
+                        await self._maybe_auto_check_repo_update(now_ts=ts)
+                    except Exception as err:
+                        logger.warning("后台检查 GitHub 仓库自更新跳过: %s", err)
 
     async def _run_self_update_llm(self, prompt: str, purpose: str) -> tuple[str, str]:
         """复用现有主模型通道执行冲突融合、报错自修或更新摘要（零额外进程）。"""
@@ -791,17 +848,27 @@ class RuntimeHub:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return False
+        effective_delay = self.recall_coordinator.background.recommended_delay("scope_compaction", delay_sec, heavy=True)
+        fast_test = delay_sec < 1.0
 
         async def _runner() -> None:
             try:
-                if delay_sec > 0:
-                    await asyncio.sleep(delay_sec)
-                if not self._started or self.limiter.lock.locked() or self._lifecycle_lock.locked():
+                if effective_delay > 0:
+                    await asyncio.sleep(effective_delay)
+                if not self._started or self._lifecycle_lock.locked():
                     return
-                async with self._lifecycle_lock:
-                    if isinstance(self.backend, WindowBackend):
-                        self.backend.note_switch_reason(scope_key, WindowSwitchReason.MAINTENANCE_COMPACTION)
-                    await self.compactor.compact_scope(self, scope_key, force=True, reason=reason)
+                async with self.recall_coordinator.background.background_slot(
+                    "scope_compaction",
+                    heavy=True,
+                    ignore_startup_grace=fast_test,
+                    ignore_post_chat_quiet=fast_test,
+                ) as (acquired, _defer_reason):
+                    if not acquired:
+                        return
+                    async with self._lifecycle_lock:
+                        if isinstance(self.backend, WindowBackend):
+                            self.backend.note_switch_reason(scope_key, WindowSwitchReason.MAINTENANCE_COMPACTION)
+                        await self.compactor.compact_scope(self, scope_key, force=True, reason=reason)
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -1098,14 +1165,25 @@ class RuntimeHub:
         except RuntimeError:
             return True  # 已入库，稍后由巡检接手
 
+        effective_delay = self.recall_coordinator.background.recommended_delay("memory_reconcile", delay_sec, heavy=True)
+        fast_test = delay_sec < 1.0
+
         async def _runner() -> None:
             try:
-                if delay_sec > 0:
-                    await asyncio.sleep(delay_sec)
-                if self.limiter.lock.locked() or self._lifecycle_lock.locked():
+                if effective_delay > 0:
+                    await asyncio.sleep(effective_delay)
+                if self._lifecycle_lock.locked():
                     return
-                async with self._lifecycle_lock:
-                    await self._drain_memory_reconciles(scope_key, now=time.time())
+                async with self.recall_coordinator.background.background_slot(
+                    "memory_reconcile",
+                    heavy=True,
+                    ignore_startup_grace=fast_test,
+                    ignore_post_chat_quiet=fast_test,
+                ) as (acquired, _defer_reason):
+                    if not acquired:
+                        return
+                    async with self._lifecycle_lock:
+                        await self._drain_memory_reconciles(scope_key, now=time.time())
             except Exception as err:
                 logger.warning("后台记忆对账跳过: %s", type(err).__name__)
             finally:
@@ -1346,22 +1424,34 @@ class RuntimeHub:
             }
 
     def schedule_vector_sync(self, *, delay_sec: float = 3.0, memory_only: bool = False) -> bool:
-        """在推理空档期防抖调度后台向量补算，绝不阻塞当前对话回复。"""
+        """在推理空档期错峰防抖调度后台向量补算，避让聊天与高内存压力，绝不阻塞当前对话回复。"""
         if self._vector_sync_task is not None and not self._vector_sync_task.done():
             return False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return False
+        effective_delay = self.recall_coordinator.background.recommended_delay("vector_sync", delay_sec, heavy=True)
+        fast_test = delay_sec < 1.0
 
         async def _runner() -> None:
             try:
-                if delay_sec > 0:
-                    await asyncio.sleep(delay_sec)
-                if self.limiter.lock.locked():
-                    return
-                await self.sync_vectors_once(force=False, max_memories=40, max_episodes=40,
-                                             max_stickers=0 if memory_only else 15)
+                if effective_delay > 0:
+                    await asyncio.sleep(effective_delay)
+                async with self.recall_coordinator.background.background_slot(
+                    "vector_sync",
+                    heavy=True,
+                    ignore_startup_grace=fast_test,
+                    ignore_post_chat_quiet=fast_test,
+                ) as (acquired, _defer_reason):
+                    if not acquired:
+                        return
+                    await self.sync_vectors_once(
+                        force=False,
+                        max_memories=40,
+                        max_episodes=40,
+                        max_stickers=0 if memory_only else 15,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -2973,12 +3063,18 @@ class RuntimeHub:
         late_failure = None
         backend_scope = None
         self._active_chat_requests += 1
+        self.recall_coordinator.background.mark_chat_start()
         self.yield_background_quota_refresh()
         try:
             async with self.limiter.lock, capture_calls(trace):
-                queue_ms = round((time.perf_counter() - started) * 1000, 1)
-                trace["queue_ms"] = queue_ms
-                record_stage_ms("chat_lock", queue_ms, replace=True)
+                lock_acquired = time.perf_counter()
+                hub_lock_wait_ms = round((lock_acquired - started) * 1000, 1)
+                inbox_queue_wait_ms = float(trace.get("inbox_queue_wait_ms") or 0.0)
+                total_queue_wait_ms = round(inbox_queue_wait_ms + hub_lock_wait_ms, 1)
+                trace["queue_ms"] = hub_lock_wait_ms
+                trace["hub_lock_wait_ms"] = hub_lock_wait_ms
+                trace["queue_wait_ms"] = total_queue_wait_ms
+                record_stage_ms("chat_lock", hub_lock_wait_ms, replace=True)
                 def _record_failure(err: Exception) -> None:
                     trace["usage_totals"] = summarize_calls(trace["calls"])
                     finalize_trace_stages(trace)
@@ -3049,29 +3145,41 @@ class RuntimeHub:
                     backend_scope = "sandbox:preview" if preview else scope_key
                     memory_started = time.perf_counter()
                     source_quoted = bool(ref_msg_id or ref_raw_text)
+                    user_dt_now, day_start_ts = self.get_user_now()
+                    today_str = user_dt_now.date().isoformat()
+                    greet_kv_key = f"festival_greet:{scope_key}:{today_str}"
+                    personal_text = bool(
+                        verified_owner and scope_type == "private" and not indirect_input
+                        and not (source_quoted or images or image_status != "none")
+                        and safe_detail(text)
+                    )
                     with measure_stage("sqlite_read"):
-                        quoted_ref = self.store.lookup_ref(scope_key, ref_msg_id) if ref_msg_id else None
-                        # 被要求不记的消息仅保留空引用以拦截重复投递。QQ 附带的引用原文也不能重新带回它。
-                        if quoted_ref and (not quoted_ref.content and not quoted_ref.image_note
-                                           or quoted_ref.content and not safe_detail(quoted_ref.content)):
-                            quoted_ref = None
-                            ref_raw_text = ""
-                        elif ref_raw_text and not safe_detail(ref_raw_text):
-                            ref_raw_text = ""
-                        recent_turns = [t for t in self.store.recent_turns(scope_key, limit=self.config.max_turns)
-                                        if not t.exclude_recall]
-                        quote = quoted_ref.content if quoted_ref else ref_raw_text
-                        search_query = head_tail(text, 3000) + (" " + head_tail(quote, 900) if quote else "")
-                        pinned_memories = self.store.list_pinned_memories(scope_key, limit=12)
-                        pinned_ids = {m.id for m in pinned_memories}
-
-                        personal_text = bool(
-                            verified_owner and scope_type == "private" and not indirect_input
-                            and not (source_quoted or images or image_status != "none")
-                            and safe_detail(text)
+                        mandatory_ctx = await self.recall_coordinator.load_mandatory_turn_context(
+                            scope_key=scope_key,
+                            scope_type=scope_type,
+                            ref_msg_id=ref_msg_id,
+                            ref_raw_text=ref_raw_text,
+                            text=text,
+                            verified_owner=verified_owner,
+                            personal_text=personal_text,
+                            notebook=self.notebook,
+                            user_date=user_dt_now.date(),
+                            day_start_ts=day_start_ts,
+                            greet_kv_key=greet_kv_key,
                         )
-                        vocabulary = (self.notebook.vocabulary(scope_key, text if personal_text else "")
-                                      if verified_owner and scope_type == "private" else Vocabulary())
+                    quoted_ref = mandatory_ctx.quoted_ref
+                    ref_raw_text = mandatory_ctx.ref_raw_text
+                    recent_turns = mandatory_ctx.recent_turns
+                    pinned_memories = mandatory_ctx.pinned_memories
+                    pinned_ids = mandatory_ctx.pinned_ids
+                    vocabulary = mandatory_ctx.vocabulary
+                    custom_special_days = mandatory_ctx.custom_special_days
+                    today_special_days = mandatory_ctx.today_special_days
+                    greeted_today = mandatory_ctx.greeted_today
+                    assistant_turns_today = mandatory_ctx.assistant_turns_today
+
+                    quote = quoted_ref.content if quoted_ref else ref_raw_text
+                    search_query = head_tail(text, 3000) + (" " + head_tail(quote, 900) if quote else "")
 
                     # 先判定是否命中闲聊零延迟快路径（避免纯寒暄白烧向量与记忆检索）
                     memory_fast_path = bool(
@@ -3084,85 +3192,55 @@ class RuntimeHub:
                     local_query = search_query + (" " + vocabulary.hints if vocabulary.hints else "")
                     cues = "" if memory_fast_path else detail_query(local_query)
 
-                    # 单次多模态查询向量（gemini-embedding-2）：仅在需要记忆/情景/表情包向量检索时调用
-                    query_vec = None
-                    vec_latency_ms = 0.0
-                    vec_provider = ""
-                    vec_failed_over = False
-                    vec_skipped = False
-                    need_query_vec = bool(
-                        not memory_fast_path
-                        and (bool(cues) or bool(images) or self.config.sticker_vector_enabled)
+                    # 单一共享单调截止时间控制整个可选语义召回阶段（多渠道向量 + 混合检索 + 情景召回）
+                    recall_out = await self.recall_coordinator.run_optional_recall(
+                        scope_key=scope_key,
+                        search_query=search_query,
+                        cues=cues,
+                        images=images,
+                        pinned_ids=pinned_ids,
+                        sender_label=sender_label,
+                        is_owner=is_owner,
+                        oldest_recent_id=recent_turns[0].id if recent_turns else None,
+                        embedding_client=self.embedding_client,
+                        memory_fast_path=memory_fast_path,
+                        queue_wait_ms=total_queue_wait_ms,
                     )
-                    prefetched_ids = None
-                    if need_query_vec and self.embedding_client.is_available():
-                        # 仅并行本地只读 FTS。模型调用留在当前任务，保留请求计时与取消语义。
-                        lexical = None
-                        if cues:
-                            lexical = asyncio.create_task(asyncio.to_thread(
-                                self.store.prefetch_memory_ids, scope_key, cues, exclude_ids=pinned_ids,
-                            ))
-                        try:
-                            with measure_stage("vector_call"):
-                                emb_res = await self.embedding_client.embed_content(
-                                    text=search_query,
-                                    image_paths=images[:1],
-                                    task_type="RETRIEVAL_QUERY",
-                                    timeout_sec=5.0,
-                                )
-                        except BaseException:
-                            if lexical is not None:
-                                lexical.cancel()
-                                await asyncio.gather(lexical, return_exceptions=True)
-                            raise
-                        if lexical is not None:
-                            prefetched_ids = await lexical
-                            trace["parallel_fts"] = True
-                        vec_latency_ms = emb_res.latency_ms
-                        vec_provider = emb_res.provider
-                        vec_failed_over = emb_res.failed_over
-                        vec_skipped = emb_res.skipped_by_breaker
-                        if emb_res.used and emb_res.vector is not None:
-                            query_vec = emb_res.vector
+                    query_vec = recall_out.query_vec
+                    vec_latency_ms = recall_out.vec_latency_ms
+                    vec_provider = recall_out.vec_provider
+                    vec_failed_over = recall_out.vec_failed_over
+                    vec_skipped = recall_out.vec_skipped
+                    if recall_out.parallel_fts:
+                        trace["parallel_fts"] = True
 
                     emb_model = self.embedding_client.model
                     emb_dim = self.embedding_client.dim
-                    if memory_fast_path:
-                        hybrid_cands, recalled_episodes = [], []
-                    else:
-                        with measure_stage("fts_search"):
-                            hybrid_cands, _vec_scores = await asyncio.to_thread(
-                                self.store.hybrid_search_memories,
-                                scope_key, cues, query_vec if cues or images else None, model=emb_model, dim=emb_dim,
-                                limit=24, exclude_ids=pinned_ids, sender_label=sender_label, is_owner=is_owner,
-                                include_fallback=False, prefetched_ids=prefetched_ids,
-                            )
-                        with measure_stage("episode_recall"):
-                            recalled_episodes = await asyncio.to_thread(
-                                self._recall_episodes,
-                                scope_key, search_query, query_vec, model=emb_model, dim=emb_dim,
-                                oldest_recent_id=recent_turns[0].id if recent_turns else None,
-                            )
+                    hybrid_cands = recall_out.hybrid_cands
+                    recalled_episodes = recall_out.recalled_episodes
+                    if not memory_fast_path:
+                        if recall_out.embedding_ms > 0 or recall_out.vec_provider or recall_out.vec_skipped or recall_out.query_vec is not None:
+                            record_stage_ms("vector_call", recall_out.embedding_ms)
+                        record_stage_ms("fts_search", recall_out.sqlite_recall_ms)
+                        record_stage_ms("episode_recall", recall_out.episode_ms)
 
                     # 清理任务可能尚未执行，过期记录不进入决策或最终提示。
                     now_ts = time.time()
-                    hybrid_cands = [m for m in hybrid_cands if not m.expires_at or m.expires_at > now_ts]
+                    hybrid_cands = [
+                        m for m in hybrid_cands
+                        if m.scope_key == scope_key and m.status == "active"
+                        and (not m.expires_at or m.expires_at > now_ts)
+                    ]
                     fts_recalled = hybrid_cands[:self.config.top_k_memories]
                     trace["recall_ms"] = round((time.perf_counter() - memory_started) * 1000, 1)
+                    trace["recall_budget_ms"] = recall_out.budget_ms
+                    trace["recall_degraded"] = recall_out.degraded
+                    if recall_out.degrade_reason:
+                        trace["recall_degrade_reason"] = recall_out.degrade_reason
+                    trace["sqlite_read_ms"] = round(mandatory_ctx.sqlite_read_ms + recall_out.sqlite_recall_ms, 1)
+                    trace["embedding_ms"] = recall_out.embedding_ms
+                    trace["episode_recall_ms"] = recall_out.episode_ms
                     primary_model = self.config.agy_model if self.config.backend == "agy_acp" else self.current_model_label()
-                    user_dt_now, day_start_ts = self.get_user_now()
-                    today_str = user_dt_now.date().isoformat()
-                    custom_special_days = self.store.list_special_days(scope_key=scope_key, include_disabled=False)
-                    today_special_days = resolve_today_special_days(
-                        user_dt_now.date(), custom_special_days, scope_key=scope_key
-                    )
-                    greet_kv_key = f"festival_greet:{scope_key}:{today_str}"
-                    greeted_today = self.store.get_kv(greet_kv_key) == "1"
-                    assistant_turns_today = (
-                        self.store.count_assistant_turns_since(scope_key, day_start_ts)
-                        if today_special_days and not greeted_today
-                        else 0
-                    )
                     spacetime_kwargs = dict(
                         now_utc=user_dt_now.astimezone(datetime.timezone.utc),
                         bot_location=self.config.bot_location_label,
@@ -3208,13 +3286,22 @@ class RuntimeHub:
                     ):
                         non_pinned_cands = []
                         if self.config.decision_memory_rerank and cues:
-                            # 仅限制交给决策模型的份数，不裁掉未评分的本地检索结果。
-                            candidates_for_review = hybrid_cands or [
-                                m for m in self.store.list_memories(scope_key, status="active")
-                                if m.id not in pinned_ids and not m.pinned and m.tier != 1
-                                and (not m.expires_at or m.expires_at > now_ts)
-                            ]
-                            non_pinned_cands = candidates_for_review[:self.config.decision_candidate_limit]
+                            # 有界按索引拉取候选记忆，禁止无命中时全表扫描整库 active memories。
+                            if hybrid_cands:
+                                non_pinned_cands = hybrid_cands[:self.config.decision_candidate_limit]
+                            else:
+                                ok_np, np_res, _np_err = await self.recall_coordinator.executor.run_optional(
+                                    lambda _tok: self.store.list_non_pinned_active_memories(
+                                        scope_key,
+                                        exclude_ids=pinned_ids,
+                                        limit=self.config.decision_candidate_limit,
+                                        now_ts=now_ts,
+                                    ),
+                                    timeout_sec=min(1.0, self.recall_budget_sec),
+                                    store=self.store,
+                                    readonly=True,
+                                )
+                                non_pinned_cands = np_res if ok_np and isinstance(np_res, list) else []
                         preflight_dec = await self.decision_client.preflight(
                             user_text=search_query,
                             recent_turns=recent_turns[-4:],
@@ -3312,40 +3399,42 @@ class RuntimeHub:
                         if dyn_plan.selected_model:
                             primary_model = dyn_plan.selected_model
 
-                    # 表情包智能三态节奏控制：
-                    # 1) 连续 2 轮已发表情包且开启了间隔限制 -> 第 3 轮硬休息（blocked），防连续刷屏
-                    # 2) 距上次发表情包未满 sticker_min_gap_turns -> 软冷却（soft_cooldown）：仍可见候选库，默认不发，绝佳梗点可破例
-                    # 3) 正常窗口 -> 自然克制（normal）
+                    # 表情包智能三态节奏控制（在隔离只读会话内批量执行，不阻塞事件循环）：
                     min_gap = self.config.sticker_min_gap_turns
-                    turns_gap = self.store.turns_since_last_sticker(scope_key)
-                    streak = self.store.consecutive_sticker_turns(scope_key)
-                    if min_gap > 0 and streak >= 2:
-                        sticker_mode = "blocked"
-                        allow_sticker = False
-                    elif min_gap > 0 and turns_gap is not None and turns_gap < min_gap:
-                        sticker_mode = "soft_cooldown"
-                        allow_sticker = True
-                    else:
-                        sticker_mode = "normal"
-                        allow_sticker = True
 
-                    sticker_vector_used = False
-                    if allow_sticker:
-                        recent_aliases = self.store.recent_stickers(
+                    def _load_sticker_plan(_tok: RecallJobToken):
+                        turns_gap_l = self.store.turns_since_last_sticker(scope_key)
+                        streak_l = self.store.consecutive_sticker_turns(scope_key)
+                        if min_gap > 0 and streak_l >= 2:
+                            return "blocked", False, [], [], False
+                        if min_gap > 0 and turns_gap_l is not None and turns_gap_l < min_gap:
+                            s_mode = "soft_cooldown"
+                        else:
+                            s_mode = "normal"
+                        recent_al = self.store.recent_stickers(
                             scope_key, limit=self.config.sticker_cooldown_turns
                         )
+                        vec_used = False
                         if query_vec is not None and self.config.sticker_vector_enabled:
-                            candidates = self.store.select_candidate_stickers_hybrid(
+                            cands_l = self.store.select_candidate_stickers_hybrid(
                                 search_query,
                                 query_vec,
                                 model=emb_model,
                                 dim=emb_dim,
-                                recent_aliases=recent_aliases,
+                                recent_aliases=recent_al,
                                 limit=self.config.max_sticker_candidates,
                             )
-                            sticker_vector_used = True
+                            vec_used = True
                         else:
-                            candidates, recent_aliases = self._select_stickers_for_turn(scope_key, search_query)
+                            cands_l, recent_al = self._select_stickers_for_turn(scope_key, search_query)
+                        return s_mode, True, cands_l, recent_al, vec_used
+
+                    sticker_mode, allow_sticker, candidates, recent_aliases, sticker_vector_used = (
+                        await self.recall_coordinator.executor.run_mandatory(
+                            _load_sticker_plan, store=self.store, readonly=True
+                        )
+                    )
+                    if allow_sticker:
                         # 主人私聊让同一张图真正休息几轮，群聊保留原来的软冷却。
                         if scope_type == "private" and recent_aliases:
                             candidates = [c for c in candidates
@@ -3419,12 +3508,18 @@ class RuntimeHub:
                         if scope_type == "private" and self.cognition.get_profile()["tuning"].get("life_influence") != "off":
                             hurt_note = self.life.private_hurt_note(pair, text, now_ts=now.timestamp())
                         if not hurt_note and not memory_fast_path:
-                            cross_note = await asyncio.to_thread(
-                                peer_context,
-                                self.store, peer.memory_scope, text, query_vec=query_vec, model=emb_model,
-                                dim=emb_dim, now_ts=now.timestamp(),
-                                last_local_ts=recent_turns[-1].created_at if recent_turns else 0,
+                            peer_timeout = min(1.5, self.recall_coordinator.allocate_recall_budget(queue_wait_ms=total_queue_wait_ms))
+                            ok_peer, peer_res, _peer_err = await self.recall_coordinator.executor.run_optional(
+                                lambda _tok: peer_context(
+                                    self.store, peer.memory_scope, text, query_vec=query_vec, model=emb_model,
+                                    dim=emb_dim, now_ts=now.timestamp(),
+                                    last_local_ts=recent_turns[-1].created_at if recent_turns else 0,
+                                ),
+                                timeout_sec=peer_timeout,
+                                store=self.store,
+                                readonly=True,
                             )
+                            cross_note = peer_res if ok_peer and isinstance(peer_res, str) else ""
                     # 生成时只借用这条情绪线索。实际发出完整答复后再消费，不能清掉等待期间的新事件。
                     hurt_at = self.life.pending_hurt_at() if await_delivery and hurt_note else None
                     dynamic_life_note = "\n".join(p for p in (dynamic_life_note, cross_note, hurt_note) if p)
@@ -3473,14 +3568,32 @@ class RuntimeHub:
                     prompt_scope_matched = (not preview) and (prev_prompt_hash == persona_hash)
                     reset_prompt = not prompt_scope_matched
                     memory_valid = True
-                    if not reset_prompt and isinstance(self.backend, WindowBackend):
-                        # 旧偏好可能在后台到期、被取代或在控制台撤回。全量重发也必须使用新会话。
-                        memory_valid = self.store.window_memories_current(
-                            scope_key, self.backend.memory_versions(backend_scope)
+                    mem_vers = (
+                        self.backend.memory_versions(backend_scope)
+                        if (not reset_prompt and isinstance(self.backend, WindowBackend))
+                        else None
+                    )
+
+                    def _load_window_state(_tok: RecallJobToken):
+                        mems_ok = (
+                            self.store.window_memories_current(scope_key, mem_vers)
+                            if mem_vers is not None
+                            else True
                         )
-                        reset_prompt = not memory_valid
-                    summary_rec = self.store.get_session_summary(scope_key)
-                    latest_turn_ts = self.store.latest_turn_time(scope_key)
+                        return (
+                            mems_ok,
+                            self.store.get_session_summary(scope_key),
+                            self.store.latest_turn_time(scope_key),
+                        )
+
+                    with measure_stage("sqlite_read"):
+                        mems_current, summary_rec, latest_turn_ts = await self.recall_coordinator.executor.run_mandatory(
+                            _load_window_state, store=self.store, readonly=True
+                        )
+                    if mem_vers is not None and not mems_current:
+                        # 旧偏好可能在后台到期、被取代或在控制台撤回。全量重发也必须使用新会话。
+                        memory_valid = False
+                        reset_prompt = True
                     active_summary = ""
                     if (
                         summary_rec is not None
@@ -3973,10 +4086,12 @@ class RuntimeHub:
                                 prior_tags = next((m.trigger_tags for m in [*pinned_memories, *recalled]
                                                    if act == "update" and m.id == op.get("target_id")), "")
                                 doc = memory_document(op_content, clean_tags(op.get("trigger_tags")) or prior_tags)
+                                mem_emb_budget = min(1.5, self.recall_budget_sec)
                                 mem_emb = await self.embedding_client.embed_content(
                                     text=doc,
                                     task_type="RETRIEVAL_DOCUMENT",
-                                    timeout_sec=5.0,
+                                    timeout_sec=mem_emb_budget,
+                                    deadline=time.monotonic() + mem_emb_budget,
                                 )
                                 if mem_emb.used and mem_emb.vector is not None:
                                     new_mem_vec = mem_emb.vector
@@ -4125,7 +4240,9 @@ class RuntimeHub:
                 if routed_reason:
                     note_parts.append(f"已路由({primary_model} -> {res.model_name}: {routed_reason})")
                 metric_note = " · ".join(note_parts)[:240]
-                total_latency_ms = round((time.perf_counter() - started) * 1000, 1)
+                now_done = time.perf_counter()
+                processing_ms = round((now_done - lock_acquired) * 1000, 1)
+                total_latency_ms = round((now_done - started) * 1000, 1)
                 trace.update(
                     usage_totals=summarize_calls(trace["calls"]),
                     prompt_chars=sent_prompt_chars,
@@ -4137,6 +4254,8 @@ class RuntimeHub:
                     episodes=len(recalled_episodes),
                     fast_path=memory_fast_path,
                     plugin_ms=round(plugin_ms, 1),
+                    processing_ms=processing_ms,
+                    total_ms=total_latency_ms,
                 )
                 finalize_trace_stages(trace)
                 self.qq_health.record_turn(trace, switch_reason=trace.get("window_switch_reason"), ok=True)
@@ -4171,6 +4290,8 @@ class RuntimeHub:
                     "memory_op": res.memory_op,
                     "memory_saved": memory_saved,
                     "latency_ms": total_latency_ms,
+                    "queue_wait_ms": total_queue_wait_ms,
+                    "processing_ms": processing_ms,
                     "backend": res.backend_name,
                     "model": res.model_name,
                     "routed_from": primary_model if routed_reason else "",
@@ -4205,6 +4326,9 @@ class RuntimeHub:
                         "skipped_by_breaker": vec_skipped,
                         "recalled_episodes": len(recalled_episodes),
                         "sticker_vector_used": sticker_vector_used,
+                        "budget_ms": recall_out.budget_ms,
+                        "degraded": recall_out.degraded,
+                        "degrade_reason": recall_out.degrade_reason,
                     },
                     "window": {
                         "mode": "delta" if used_delta_window else "full",
@@ -4247,10 +4371,12 @@ class RuntimeHub:
             raise
         finally:
             self._active_chat_requests = max(0, self._active_chat_requests - 1)
+            self.recall_coordinator.background.mark_chat_end()
             if isinstance(self.backend, AgyAcpBackend) and not self.is_chat_busy():
+                quota_delay = self.recall_coordinator.background.recommended_delay("quota_refresh", 4.0, heavy=True)
                 self.backend.schedule_deferred_quota_refresh(
-                    delay_sec=4.0,
-                    is_busy=self.is_chat_busy,
+                    delay_sec=quota_delay,
+                    is_busy=lambda: self.is_chat_busy() or self.is_background_busy_for_heavy_task("quota_refresh"),
                 )
             if persist_turns:
                 self.schedule_vector_sync(delay_sec=3.0)

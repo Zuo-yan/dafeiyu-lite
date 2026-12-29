@@ -141,6 +141,8 @@ class DafeiyuLiteClient(botpy.Client):
         self.webui = WebUIServer(hub)
         self._webui_started = False
         self._inbox = QQInbox(self._dispatch_batch, on_busy=self._busy_notice)
+        if hasattr(self.hub, "register_inbox_busy_probe"):
+            self.hub.register_inbox_busy_probe(self._inbox.is_busy)
         self._festival_task: asyncio.Task | None = None
         self._reminder_task: asyncio.Task | None = None
 
@@ -637,6 +639,8 @@ class DafeiyuLiteClient(botpy.Client):
         self.hub.yield_background_quota_refresh()
         if not hasattr(self, "_inbox"):
             self._inbox = QQInbox(self._dispatch_batch, on_busy=self._busy_notice)
+            if hasattr(self.hub, "register_inbox_busy_probe"):
+                self.hub.register_inbox_busy_probe(self._inbox.is_busy)
         cfg = self.hub.config
         self.hub.qq_health.record_stage("receive", (time.perf_counter() - recv_started) * 1000.0)
         task = self._inbox.submit(
@@ -669,18 +673,23 @@ class DafeiyuLiteClient(botpy.Client):
         refs = tuple((idx, part.content, f"附带{len(part.image_urls)}张图" if part.image_urls else "")
                      for part in batch.parts for idx in part.indexes)
         loop = asyncio.get_running_loop()
-        batch_wait_ms = round((loop.time() - batch.started) * 1000, 2)
+        processing_started = loop.time()
+        batch_wait_ms = round(max(0.0, processing_started - batch.started) * 1000, 2)
         trace = {
             "messages": len(batch.parts),
             "delivery": "pending",
             "inbox_ms": round(batch_wait_ms, 1),
+            "merge_wait_ms": batch.merge_wait_ms,
+            "inbox_queue_wait_ms": batch.scope_queue_wait_ms,
             "stages_ms": {"receive": 0.0, "batch_wait": batch_wait_ms},
             "stage_counts": {"receive": len(batch.parts), "batch_wait": 1},
         }
         await self._process_ready_message(
             item=item, merged_text=text, merged_urls=urls, qq_refs=refs, trace=trace,
         )
-        trace["qq_total_ms"] = round((loop.time() - batch.started) * 1000, 1)
+        now_done = loop.time()
+        trace["qq_processing_ms"] = round(max(0.0, now_done - processing_started) * 1000, 1)
+        trace["qq_total_ms"] = round(max(0.0, now_done - batch.started) * 1000, 1)
         finalize_trace_stages(trace)
 
     async def _quick_reply(self, item: Incoming, refs: tuple, *, text: str = "",

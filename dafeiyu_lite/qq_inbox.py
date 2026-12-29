@@ -114,6 +114,8 @@ class Batch:
     started: float
     parts: list[Incoming] = field(default_factory=list)
     timer: asyncio.TimerHandle | None = None
+    enqueued_at: float = 0.0
+    lock_acquired_at: float = 0.0
 
     @property
     def text(self) -> str:
@@ -122,6 +124,18 @@ class Batch:
     @property
     def urls(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys(url for part in self.parts for url in part.image_urls))
+
+    @property
+    def merge_wait_ms(self) -> float:
+        if self.enqueued_at <= 0.0:
+            return 0.0
+        return round(max(0.0, self.enqueued_at - self.started) * 1000.0, 1)
+
+    @property
+    def scope_queue_wait_ms(self) -> float:
+        if self.enqueued_at <= 0.0 or self.lock_acquired_at <= 0.0:
+            return 0.0
+        return round(max(0.0, self.lock_acquired_at - self.enqueued_at) * 1000.0, 1)
 
     def fits(self, item: Incoming) -> bool:
         return (len(self.parts) < MAX_PARTS and len(self.text) + 1 + len(item.content) <= MAX_TEXT
@@ -177,6 +191,9 @@ class QQInbox:
         batch.timer = loop.call_at(min(batch.started + MAX_WAIT_SEC, now + delay), self._flush, key)
         return None
 
+    def is_busy(self) -> bool:
+        return bool(self.pending or self.tasks)
+
     def _flush(self, key: tuple[str, str]) -> asyncio.Task | None:
         batch = self.pending.pop(key, None)
         if batch is None:
@@ -184,6 +201,8 @@ class QQInbox:
         if batch.timer:
             batch.timer.cancel()
             batch.timer = None
+        loop = asyncio.get_running_loop()
+        batch.enqueued_at = loop.time()
         scope = key[0]
         if sum(s == scope for s in self.tasks.values()) >= MAX_READY_PER_SCOPE:
             notice = self.on_busy(batch.parts[-1]) if self.on_busy else None
@@ -198,6 +217,7 @@ class QQInbox:
         async def run() -> None:
             try:
                 async with lock:
+                    batch.lock_acquired_at = asyncio.get_running_loop().time()
                     await self.deliver(batch)
             except Exception as err:
                 logger.warning("QQ 消息处理失败 (%s)", type(err).__name__)
