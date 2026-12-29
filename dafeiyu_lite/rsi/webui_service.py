@@ -41,6 +41,7 @@ from .proposals import (
     rollback_proposal,
     test_and_deploy_proposal,
 )
+from .test_report import verification_is_expired
 from .proposer import BUILTIN_META_POLICIES, CallablePatchProvider
 
 logger = logging.getLogger(__name__)
@@ -509,6 +510,8 @@ class RsiWebService:
         for p in raw_proposals:
             item = p.to_dict(include_diff=include_diffs)
             item.update(evaluate_proposal_applicability(self.repo_root, p))
+            ver = item.get("verification") if isinstance(item.get("verification"), dict) else {}
+            item["verification_expired"] = bool(ver.get("id")) and verification_is_expired(ver)
             proposals.append(item)
         feedback_items = [x.to_dict() for x in self.feedback_store.list_items()]
         cycle = self.proposal_store.load_cycle_state()
@@ -822,7 +825,8 @@ class RsiWebService:
         self.invalidate_status_cache()
         return {"ok": True, "item": item.to_dict(), "status": self.get_status(use_cache=False)}
 
-    async def _change(self, pid: str, *, rollback: bool, allow_restart: bool) -> dict[str, Any]:
+    async def _change(self, pid: str, *, rollback: bool, allow_restart: bool, preview: bool = False,
+                      verification_id: str | None = None) -> dict[str, Any]:
         # 审批、激活与回滚必须始终绕过缓存，重新核实真实磁盘与账本状态
         self.invalidate_status_cache()
         health = self._reconcile_restart()
@@ -836,8 +840,8 @@ class RsiWebService:
         if not rollback and not settings["enabled"]:
             raise ValueError("有限自我改进已暂停，不能批准上线")
         self._active_meta = {
-            "mode": "rollback" if rollback else "approve", "proposal_id": pid, "started_at": time.time(),
-            "label": "正在校验备份并安全撤回…" if rollback else "正在验证并应用已确认的提案…",
+            "mode": "rollback" if rollback else "test" if preview else "approve", "proposal_id": pid, "started_at": time.time(),
+            "label": "正在校验备份并安全撤回…" if rollback else "正在对照测试，不会上线…" if preview else "正在验证并应用已确认的提案…",
         }
         self._last_error = ""
 
@@ -848,6 +852,8 @@ class RsiWebService:
                 async with guard:
                     operation = rollback_proposal if rollback else test_and_deploy_proposal
                     options = {} if rollback else {"test_timeout_sec": settings["test_timeout_sec"]}
+                    if preview or verification_id is not None:
+                        options.update(preview=preview, verification_id=verification_id)
                     prop, _ = await asyncio.to_thread(
                         operation, repo_root=self.repo_root, store=self.proposal_store,
                         ledger=RsiLedger(self.db_path), proposal_id=pid, allow_restart=False, **options,
@@ -869,11 +875,15 @@ class RsiWebService:
         self._change_task = asyncio.create_task(worker(), name="rsi_code_change")
         prop, restarting = await asyncio.shield(self._change_task)
         self.invalidate_status_cache()
-        ok = prop.status == ("rolled_back" if rollback else "deployed")
+        ok = bool(prop.verification) if preview else prop.status == ("rolled_back" if rollback else "deployed")
         return {
             "ok": ok, "error": "" if ok else prop.test_summary, "restarting": restarting,
             "proposal": prop.to_dict(include_diff=True), "status": self.get_status(use_cache=False),
         }
+
+    async def review_proposal(self, pid: str, *, preview: bool, verification_id: str = "") -> dict:
+        return await self._change(pid, rollback=False, allow_restart=not preview,
+                                  preview=preview, verification_id=verification_id)
 
     async def approve_and_deploy_proposal(self, proposal_id: str, *, allow_restart: bool = True) -> dict[str, Any]:
         return await self._change(proposal_id, rollback=False, allow_restart=allow_restart)

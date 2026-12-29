@@ -775,7 +775,7 @@ class RsiEngineEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 r_full = await client.post("/api/rsi/settings", json={"mode": "full"})
                 self.assertEqual(r_full.status, 400)
                 self.assertEqual(st["resolved_model"], "gemini-4-neon-high")
-                self.assertIn("立即进行改进", html)
+                self.assertIn("生成提案", html)
 
                 # 6) 验证右侧建议与问题箱提交和忽略接口
                 r_fb = await client.post(

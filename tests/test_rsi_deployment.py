@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -67,6 +68,82 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
 
     async def rollback(self, pid):
         return await self.service.rollback_deployed_proposal(pid, allow_restart=False)
+
+    async def test_dry_run_never_writes_and_expires(self):
+        pid = await self.propose()
+        original = self.target.read_bytes()
+        with self.assertRaises(ValueError):
+            await self.service.review_proposal(pid, preview=False)
+        result = await self.service.review_proposal(pid, preview=True)
+        self.assertTrue(result["ok"], result["error"])
+        token = result["proposal"]["verification"]["id"]
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+        self.assertFalse((self.out / "deploy_backups").exists())
+        self.test_file.write_text(SMOKE + "# updated", encoding="utf8")
+        with self.assertRaises(ValueError):
+            await self.service.review_proposal(pid, preview=False, verification_id=token)
+        self.assertEqual(self.target.read_bytes(), original)
+
+    async def test_preview_diagnostic_is_safe(self):
+        pid = await self.propose(new=12)
+        self.test_file.write_text(SMOKE.replace("<= 10)", "<= 10, 'PRIVATE_MARKER')"), encoding="utf8")
+        result = await self.service.review_proposal(pid, preview=True)
+        self.assertFalse(result["ok"])
+        check = result["proposal"]["test_checks"][-1]
+        self.assertTrue(check["baseline"][0]["ok"])
+        self.assertEqual(check["candidate"][0]["cases"], ["test_range"])
+        self.assertEqual(check["comparison"]["kind"], "new_failure")
+        self.assertNotIn("PRIVATE_MARKER", json.dumps(result))
+        self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+
+    async def test_tampered_and_expired_verification_rejected_and_cleared(self):
+        pid = await self.propose()
+        original = self.target.read_bytes()
+        result = await self.service.review_proposal(pid, preview=True)
+        self.assertTrue(result["ok"], result["error"])
+        token = result["proposal"]["verification"]["id"]
+
+        # 篡改 verification_id 必须被拒绝且不改源码
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            await self.service.review_proposal(pid, preview=False, verification_id=token + "x")
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(self.ledger.count_activations_last_24h(), 0)
+
+        # 模拟超过 24h 有效期：状态接口标记 verification_expired，批准时拒绝并清空旧验证
+        prop = self.store.get(pid)
+        assert prop is not None
+        prop.verification["at"] = time.time() - 90_000
+        self.store.upsert(prop)
+        self.service.invalidate_status_cache()
+        st = self.service.get_status(use_cache=False)
+        item = next(p for p in st["proposals"] if p["proposal_id"] == pid)
+        self.assertTrue(item["verification_expired"])
+        with self.assertRaisesRegex(ValueError, "过期"):
+            await self.service.review_proposal(pid, preview=False, verification_id=token)
+        self.assertEqual(self.store.get(pid).verification, {})
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_compare_runs_classifies_all_failure_modes(self):
+        from dafeiyu_lite.rsi.test_report import compare_runs, describe, not_run
+
+        ok_run = describe("tests.test_a", 0, "Ran 3 tests in 0.01s\n\nOK\n", 10, True)
+        fail_a = describe("tests.test_a", 1, "FAIL: test_one (T)\nAssertionError: x\nRan 3 tests in 0.01s\n", 10, False)
+        fail_b = describe("tests.test_a", 1, "ERROR: test_two (T)\nValueError: y\nRan 3 tests in 0.01s\n", 10, False)
+        tout = describe("tests.test_a", 124, "", 90_000, False)
+        dep = describe("tests.test_a", 1, "ModuleNotFoundError: No module named 'foo'\n", 5, False)
+        empty = describe("tests.test_a", 0, "Ran 2 tests in 0.01s\n\nOK (skipped=2)\n", 5, False)
+
+        self.assertEqual(compare_runs([ok_run], [ok_run])["kind"], "passed")
+        self.assertEqual(compare_runs([ok_run], [fail_a])["kind"], "new_failure")
+        self.assertEqual(compare_runs([fail_a], [fail_a])["kind"], "shared_failure")
+        self.assertEqual(compare_runs([fail_a], [fail_b])["kind"], "different_failure")
+        self.assertEqual(compare_runs([fail_a], [ok_run])["kind"], "baseline_only_failure")
+        self.assertEqual(compare_runs([ok_run], [tout])["kind"], "timeout")
+        self.assertEqual(compare_runs([ok_run], [dep])["kind"], "missing_dependency")
+        self.assertEqual(compare_runs([ok_run], [empty])["kind"], "empty_or_skipped")
+        self.assertEqual(compare_runs([not_run("tests.test_a")], [ok_run])["kind"], "not_run")
+        self.assertEqual(compare_runs([], [])["kind"], "missing_report")
 
     async def test_rolling_cap_and_out_of_order_rollback(self):
         original = self.target.read_bytes()

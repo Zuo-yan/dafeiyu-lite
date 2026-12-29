@@ -239,6 +239,7 @@ class WebUIServer:
         app.router.add_post("/api/rsi/proposals/generate", self._handle_rsi_proposals_generate)
         app.router.add_get("/api/rsi/proposals/{pid}/diff", self._handle_rsi_proposal_diff)
         app.router.add_post("/api/rsi/proposals/{pid}/regenerate", self._handle_rsi_proposal_regenerate)
+        app.router.add_post("/api/rsi/proposals/{pid}/test", self._handle_rsi_proposal_approve)
         app.router.add_post("/api/rsi/proposals/{pid}/approve", self._handle_rsi_proposal_approve)
         app.router.add_post("/api/rsi/proposals/{pid}/dismiss", self._handle_rsi_proposal_dismiss)
         app.router.add_post("/api/rsi/proposals/{pid}/rollback", self._handle_rsi_proposal_rollback)
@@ -1307,7 +1308,10 @@ class WebUIServer:
     async def _handle_rsi_proposal_approve(self, request: web.Request) -> web.Response:
         pid = request.match_info.get("pid", "")
         try:
-            res = await self.rsi_service.approve_and_deploy_proposal(pid)
+            preview = request.path.endswith("/test")
+            res = await self.rsi_service.review_proposal(
+                pid, preview=preview, verification_id=request.headers.get("X-RSI-Verification", ""),
+            )
             return web.json_response(res, status=200 if res["ok"] else 422)
         except PatrolLockError as err:
             return web.json_response({"ok": False, "error": str(err)}, status=409)

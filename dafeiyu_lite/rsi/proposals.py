@@ -67,6 +67,7 @@ class LimitedProposal:
     source: str = "daily_24h"  # "daily_24h" | "manual"
     base_hashes: dict[str, str] = field(default_factory=dict)
     status: str = "pending_review"  # pending_review | testing | test_failed | deployed | dismissed | rolled_back
+    verification: dict[str, Any] = field(default_factory=dict)
     test_summary: str = ""
     test_checks: list[dict[str, Any]] = field(default_factory=list)
     feedback_ids: list[str] = field(default_factory=list)
@@ -96,6 +97,7 @@ class LimitedProposal:
             "model_id": self.model_id,
             "source": self.source,
             "status": self.status,
+            "verification": dict(self.verification),
             "test_summary": self.test_summary,
             "test_checks": list(self.test_checks),
             "feedback_ids": list(self.feedback_ids),
@@ -141,6 +143,7 @@ class LimitedProposal:
             source=str(raw.get("source") or "daily_24h"),
             base_hashes=dict(raw.get("base_hashes") or {}),
             status=str(raw.get("status") or "pending_review"),
+            verification=dict(raw["verification"]) if isinstance(raw.get("verification"), dict) else {},
             test_summary=str(raw.get("test_summary") or ""),
             test_checks=[dict(c) for c in (raw.get("test_checks") or []) if isinstance(c, dict)],
             feedback_ids=[str(x) for x in (raw.get("feedback_ids") or [])],

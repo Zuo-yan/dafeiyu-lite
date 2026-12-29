@@ -24,6 +24,7 @@ from .models import (
     ProblemTicket,
 )
 from .patcher import PatchApplicationError, apply_edits_to_tree
+from .test_report import describe, not_run
 from .sandbox import SandboxWorkspace, read_files_snapshot, resolve_git_head_sha, source_digest
 
 
@@ -92,6 +93,7 @@ class CodeEvaluator:
         test_timeout_sec: float = 90.0,
         benchmark_trials: int = 7,
     ) -> None:
+        self.regression_checks = []
         self.python_executable = python_executable or sys.executable
         self.test_timeout_sec = float(test_timeout_sec)
         self.benchmark_trials = max(3, int(benchmark_trials))
@@ -158,20 +160,29 @@ class CodeEvaluator:
         regression_tests: Sequence[str],
     ) -> tuple[bool, str, float]:
         """运行任务绑定的回归单元测试集合。"""
+        self.regression_checks = []
         if not regression_tests:
             return False, "没有匹配的回归测试", 0.0
         started = time.perf_counter()
         summaries = []
         # 分模块验证，避免一个非空套件掩盖其他文件的空测试。全部模块共用同一超时预算。
-        for module in dict.fromkeys(regression_tests):
+        ordered_modules = list(dict.fromkeys(regression_tests))
+        for idx, module in enumerate(ordered_modules):
             remaining = self.test_timeout_sec - (time.perf_counter() - started)
             if remaining <= 0:
+                self.regression_checks.append(describe(module, 124, "", 0, False))
+                for skipped_mod in ordered_modules[idx + 1:]:
+                    self.regression_checks.append(not_run(skipped_mod, "回归测试总时限已到，未运行"))
                 return False, "回归测试总时限已到", (time.perf_counter() - started) * 1000
-            rc, out, err, _ = _run_python_subprocess(
+            rc, out, err, ms = _run_python_subprocess(
                 python_exe=self.python_executable, args=["-m", "unittest", module],
                 cwd=sandbox_root, timeout_sec=remaining,
             )
-            if not _tests_passed(rc, err):
+            passed = _tests_passed(rc, err)
+            self.regression_checks.append(describe(module, rc, err, ms, passed))
+            if not passed:
+                for skipped_mod in ordered_modules[idx + 1:]:
+                    self.regression_checks.append(not_run(skipped_mod, "前序模块未通过，未运行"))
                 diagnostic = _tail_text(f"{err}\n{out}", max_chars=2000)
                 return False, f"{module} 未通过有效回归测试\n{diagnostic}", (time.perf_counter() - started) * 1000
             summaries.append(f"{module}: {_tail_text(err, max_lines=3)}")

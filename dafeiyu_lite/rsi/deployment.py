@@ -8,6 +8,8 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Sequence
 
+from .test_report import binding, compare_runs, not_run, verify_preview_token
+from .sandbox import SandboxWorkspace
 from .evaluator import CodeEvaluator
 from .ledger import RsiLedger
 from .models import CandidateRecord, CandidateState, PatchEdit, ProblemTicket, RollbackOperation
@@ -99,7 +101,7 @@ def _enabled(store: RsiProposalStore, *, testing_id: str = "") -> None:
 
 
 def _check_candidate(
-    root: Path, prop: LimitedProposal, evaluator: CodeEvaluator,
+    root: Path, prop: LimitedProposal, evaluator: CodeEvaluator, *, compare: bool = False,
 ) -> tuple[Revision, CandidateRecord]:
     before = read_sources(root, prop.target_files)
     if prop.base_hashes and fingerprints(before) != prop.base_hashes:
@@ -115,6 +117,7 @@ def _check_candidate(
         max_changed_files=MAX_LIMITED_CHANGED_FILES, max_diff_lines=MAX_LIMITED_DIFF_LINES,
         require_baseline_fail=False,
     )
+    started = time.perf_counter()
     contract = evaluator.contract_for(root, ticket, model_id=prop.model_id, policy_id="limited")
     report, baseline, applied = evaluator.evaluate_candidate(
         source_root=root, ticket=ticket, contract=contract, edits=edits,
@@ -126,8 +129,37 @@ def _check_candidate(
         detail = "、".join(tests) if gate.name == "regression_suite" else ""
         prop.test_checks.append({"name": labels.get(gate.name, gate.name), "ok": gate.passed,
                                  "detail": detail or ("通过" if gate.passed else "未通过")})
+    if evaluator.regression_checks:
+        check = prop.test_checks[-1]
+        check["candidate"] = evaluator.regression_checks
+        check["baseline"] = []
+        baseline_ok = True
+        if compare:
+            # 提案版与原版对照严格共享同一界面时限，避免总耗时翻倍
+            remaining = evaluator.test_timeout_sec - (time.perf_counter() - started)
+            if remaining <= 0.5:
+                baseline_ok = False
+                check["baseline"] = [not_run(m, "对照测试总时限已到，未运行原版对照") for m in tests]
+            else:
+                with SandboxWorkspace(root) as clean:
+                    baseline_runner = CodeEvaluator(
+                        python_executable=evaluator.python_executable,
+                        test_timeout_sec=remaining,
+                    )
+                    baseline_ok, _, _ = baseline_runner.run_regression_suite(clean, regression_tests=tests)
+                    check["baseline"] = baseline_runner.regression_checks
+        comparison = compare_runs(check["baseline"], check["candidate"])
+        check["comparison"] = comparison
+        if compare and not baseline_ok:
+            check["ok"] = False
+            raise ValueError(f"{comparison['headline']}：{comparison['guidance']}")
     if not report.accepted:
-        raise ValueError(f"沙箱检查未通过（{prop.test_checks[-1]['name']}），未改写源码")
+        stage = prop.test_checks[-1]["name"] if prop.test_checks else "评估"
+        comp = prop.test_checks[-1].get("comparison") if prop.test_checks else None
+        if isinstance(comp, dict) and comp.get("headline"):
+            raise ValueError(f"{comp['headline']}：{comp.get('guidance') or '未改写源码'}")
+        cause = evaluator.regression_checks[-1]["reason"] if evaluator.regression_checks else "请查看验证详情"
+        raise ValueError(f"{stage}未通过：{cause}，未改写源码")
     approved = {name: content.encode("utf-8") for name, content in applied.items()}
     if approved != revision.after or set(baseline) != set(before):
         raise ValueError("沙箱中的改动与审阅内容不一致，已取消上线")
@@ -159,7 +191,7 @@ def _save_status(store: RsiProposalStore, prop: LimitedProposal, status: str, me
 def test_and_deploy_proposal(
     *, repo_root: Path, store: RsiProposalStore, ledger: RsiLedger, proposal_id: str,
     python_executable: str | None = None, test_timeout_sec: float = 90.0,
-    allow_restart: bool = False,
+    allow_restart: bool = False, preview: bool = False, verification_id: str | None = None,
 ) -> tuple[LimitedProposal, bool]:
     """仅批准待审或测试失败的提案，异常必须离开 testing 状态。"""
     root = Path(repo_root).resolve()
@@ -168,17 +200,40 @@ def test_and_deploy_proposal(
         if ledger.unfinished_limited_rollbacks():
             raise ValueError("仍有未核实的撤回记录，已暂停审批")
         prop = _load(store, proposal_id, APPROVABLE)
+        key = ""
+        if preview or verification_id is not None:
+            key = binding(root, prop.patch_sha256, infer_regression_tests(prop.target_files, root))
+            if not preview:
+                ok_token, token_reason = verify_preview_token(
+                    prop.verification,
+                    verification_id=str(verification_id or ""),
+                    expected_binding=key,
+                )
+                if not ok_token:
+                    # 源码漂移或报告过期时立即作废旧验证，避免界面继续展示失效的上线入口
+                    if prop.verification and ("变化" in token_reason or "过期" in token_reason):
+                        prop.verification = {}
+                        prop.updated_at = time.time()
+                        store.upsert(prop)
+                    raise ValueError(token_reason)
+        prop.verification = {}
         prop.test_checks = []
         prop.backup_rel_dir = ""
         _save_status(store, prop, "testing", "正在隔离副本中验证补丁")
         try:
             evaluator = CodeEvaluator(python_executable=python_executable, test_timeout_sec=test_timeout_sec)
-            revision, record = _check_candidate(root, prop, evaluator)
+            revision, record = _check_candidate(root, prop, evaluator, compare=preview)
             _enabled(store, testing_id=proposal_id)
             current = _load(store, proposal_id, frozenset({"testing"}))
             if current.patch_sha256 != prop.patch_sha256 or current.edits != prop.edits:
                 raise ValueError("验证期间提案已变化")
             revision.check_base(root)
+            if key and binding(root, prop.patch_sha256, infer_regression_tests(prop.target_files, root)) != key:
+                raise ValueError("验证期间源码或测试已变化，请重新测试")
+            if preview:
+                prop.verification = {"id": secrets.token_hex(16), "binding": key, "at": time.time()}
+                _save_status(store, prop, "pending_review", "测试通过，等待确认上线。未改写源码")
+                return prop, False
             prop.backup_rel_dir = f"deploy_backups/{proposal_id}-{secrets.token_hex(6)}"
             revision.save(store.out_dir / prop.backup_rel_dir, proposal_id)
             store.upsert(prop)
