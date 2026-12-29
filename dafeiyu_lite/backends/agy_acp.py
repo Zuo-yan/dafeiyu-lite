@@ -9,7 +9,7 @@ import mimetypes
 import re
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .. import __version__
 from ..config import AppConfig
@@ -17,7 +17,7 @@ from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot, finite_quota_valu
 from ..inference_metrics import first_text, measure_call, measure_stage, token_counts
 from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import ReplyRequest, ReplyResult
-from .window import WindowBackend, SessionMeta as _SessionMeta
+from .window import PrewarmCandidate, WindowBackend, SessionMeta as _SessionMeta
 
 
 _POOL_META: dict[str, tuple[str, str]] = {
@@ -283,6 +283,14 @@ class _RpcTimeoutError(TimeoutError):
         super().__init__(f"agy acp {method} 超时（>{timeout_sec:g}s）")
 
 
+class _PrewarmPreemptedError(RuntimeError):
+    """真实用户消息到来时主动抢占静默预读。"""
+
+
+class _PrewarmToolAttemptError(RuntimeError):
+    """静默预读期间检测到工具或权限请求，立即中止并回退本地预备。"""
+
+
 class AgyAcpBackend(WindowBackend):
     """常驻未修改官方 `agy acp --stdio` 进程，通过 JSON-RPC 2.0 驱动对话。"""
 
@@ -304,6 +312,13 @@ class AgyAcpBackend(WindowBackend):
         self._session_models: dict[str, str] = {}
         self._session_tokens: dict[str, int] = {}
         self._session_meta: dict[str, _SessionMeta] = {}
+        self._prewarm_candidates: dict[str, PrewarmCandidate] = {}
+        self._proc_token: object = object()
+        self._prewarm_preempt_event = asyncio.Event()
+        self._prewarm_active_scope: str = ""
+        self._prewarm_active_sid: str = ""
+        self._real_chat_inflight: int = 0
+        self._clock: Callable[[], float] = time.time
         self.model_catalog: dict[str, str] = {}
 
     def is_usable(self) -> bool:
@@ -354,6 +369,8 @@ class AgyAcpBackend(WindowBackend):
         self._session_models.clear()
         self._session_tokens.clear()
         self._session_meta.clear()
+        self._prewarm_candidates.clear()
+        self._proc_token = object()
         self._proc = await asyncio.create_subprocess_exec(
             self.config.agy_bin,
             "acp",
@@ -396,6 +413,8 @@ class AgyAcpBackend(WindowBackend):
         self._session_models.clear()
         self._session_tokens.clear()
         self._session_meta.clear()
+        self._prewarm_candidates.clear()
+        self._proc_token = object()
         if proc is None:
             return
         if proc.returncode is None:
@@ -426,9 +445,13 @@ class AgyAcpBackend(WindowBackend):
         timeout: float = 45.0,
         expected_session_id: str | None = None,
         search_queries_out: list[str] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        forbid_tools: bool = False,
     ) -> tuple[dict, str]:
         """发送 JSON-RPC 请求并读取响应，同时收集流式文本与原生 search_web 调用记录，并拒绝所有工具权限申请。"""
         assert self._proc is not None and self._proc.stdout is not None
+        if cancel_event is not None and cancel_event.is_set():
+            raise _PrewarmPreemptedError("preempted_before_rpc")
         rid = self._alloc_id()
         await self._write_json({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
 
@@ -436,7 +459,28 @@ class AgyAcpBackend(WindowBackend):
         try:
             async with asyncio.timeout(timeout):
                 while True:
-                    raw = await self._proc.stdout.readline()
+                    if cancel_event is not None:
+                        if cancel_event.is_set():
+                            raise _PrewarmPreemptedError("preempted_during_rpc")
+                        read_task = asyncio.create_task(self._proc.stdout.readline())
+                        cancel_task = asyncio.create_task(cancel_event.wait())
+                        try:
+                            done, _pending = await asyncio.wait(
+                                (read_task, cancel_task),
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if cancel_task in done and cancel_event.is_set():
+                                if not read_task.done():
+                                    read_task.cancel()
+                                await asyncio.gather(read_task, return_exceptions=True)
+                                raise _PrewarmPreemptedError("preempted_during_wait")
+                            raw = read_task.result()
+                        finally:
+                            if not cancel_task.done():
+                                cancel_task.cancel()
+                            await asyncio.gather(cancel_task, return_exceptions=True)
+                    else:
+                        raw = await self._proc.stdout.readline()
                     if not raw:
                         raise RuntimeError(f"agy acp 进程在等待 {method} 响应时意外退出")
                     msg = json.loads(raw.decode("utf-8", errors="replace"))
@@ -450,12 +494,16 @@ class AgyAcpBackend(WindowBackend):
                                 "result": {"outcome": {"outcome": "cancelled"}},
                             }
                         )
+                        if forbid_tools:
+                            raise _PrewarmToolAttemptError("session/request_permission")
                         continue
                     if msg.get("method") and "id" in msg:
                         await self._write_json({
                             "jsonrpc": "2.0", "id": msg["id"],
                             "error": {"code": -32601, "message": "Client tools are disabled"},
                         })
+                        if forbid_tools:
+                            raise _PrewarmToolAttemptError(str(msg.get("method")))
                         continue
 
                     if msg.get("method") == "session/update":
@@ -468,22 +516,25 @@ class AgyAcpBackend(WindowBackend):
                         if su == "agent_message_chunk":
                             content = update.get("content") or {}
                             if content.get("type") == "text" and isinstance(content.get("text"), str):
-                                first_text(content["text"])
+                                if not forbid_tools:
+                                    first_text(content["text"])
                                 chunks.append(content["text"])
-                        elif (
-                            su == "tool_call"
-                            and search_queries_out is not None
-                            and str(update.get("name") or "").strip().lower() == "search_web"
-                        ):
-                            raw_in = update.get("args") or update.get("rawInput") or {}
-                            q = ""
-                            if isinstance(raw_in, dict):
-                                q = str(raw_in.get("query") or "").strip()
-                            if not q:
-                                q = str(update.get("title") or "search_web").strip()
-                            q = q[:80]
-                            if q and q not in search_queries_out:
-                                search_queries_out.append(q)
+                        elif su == "tool_call":
+                            if forbid_tools:
+                                raise _PrewarmToolAttemptError(str(update.get("name") or "tool_call"))
+                            if (
+                                search_queries_out is not None
+                                and str(update.get("name") or "").strip().lower() == "search_web"
+                            ):
+                                raw_in = update.get("args") or update.get("rawInput") or {}
+                                q = ""
+                                if isinstance(raw_in, dict):
+                                    q = str(raw_in.get("query") or "").strip()
+                                if not q:
+                                    q = str(update.get("title") or "search_web").strip()
+                                q = q[:80]
+                                if q and q not in search_queries_out:
+                                    search_queries_out.append(q)
                         continue
 
                     if msg.get("id") == rid:
@@ -511,13 +562,22 @@ class AgyAcpBackend(WindowBackend):
         except Exception:
             await self._terminate_proc()
 
-    async def _open_session(self, target_model: str | None = None) -> str:
+    async def _open_session(
+        self,
+        target_model: str | None = None,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        forbid_tools: bool = False,
+        timeout: float = 12.0,
+    ) -> str:
         chosen_model = (target_model or self.model_id).strip()
         with measure_stage("session_new"):
             res, _ = await self._rpc_call(
                 "session/new",
                 {"cwd": str(self.config.agy_sandbox_dir), "mcpServers": []},
-                timeout=12.0,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                forbid_tools=forbid_tools,
             )
         sid = res.get("sessionId")
         if not sid:
@@ -536,7 +596,9 @@ class AgyAcpBackend(WindowBackend):
             await self._rpc_call(
                 "session/set_model",
                 {"sessionId": sid, "modelId": chosen_model},
-                timeout=12.0,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                forbid_tools=forbid_tools,
             )
         return sid
 
@@ -550,7 +612,7 @@ class AgyAcpBackend(WindowBackend):
         max_turns: int,
         now_ts: float | None = None,
     ) -> bool:
-        ts = time.time() if now_ts is None else float(now_ts)
+        ts = self._clock() if now_ts is None else float(now_ts)
         token_cap = min(max_tokens, self.config.max_session_tokens) if max_tokens > 0 else self.config.max_session_tokens
         if tokens >= token_cap:
             return False
@@ -574,6 +636,7 @@ class AgyAcpBackend(WindowBackend):
         max_age_sec: float,
         max_tokens: int,
         max_turns: int,
+        now_ts: float | None = None,
     ) -> bool:
         if self._proc is None or self._proc.returncode is not None:
             return False
@@ -600,6 +663,7 @@ class AgyAcpBackend(WindowBackend):
             max_age_sec=max_age_sec,
             max_tokens=max_tokens,
             max_turns=max_turns,
+            now_ts=now_ts,
         )
 
     def get_session_snapshot(self, scope_key: str) -> dict:
@@ -607,7 +671,7 @@ class AgyAcpBackend(WindowBackend):
         meta = self._session_meta.get(scope_key)
         if not sid or meta is None:
             return {"warm": False, "turns_in_window": 0, "tokens": 0, "age_sec": 0.0, "in_image_grace": False}
-        now_ts = time.time()
+        now_ts = self._clock()
         return {
             "warm": bool(self._proc is not None and self._proc.returncode is None),
             "model_id": meta.model_id,
@@ -617,7 +681,189 @@ class AgyAcpBackend(WindowBackend):
             "last_used_at": meta.last_used_at,
             "age_sec": round(max(0.0, now_ts - meta.created_at), 1),
             "in_image_grace": bool(meta.last_image_at > 0 and (now_ts - meta.last_image_at) < 180.0),
+            "prewarmed": bool(meta.prewarmed),
         }
+
+    def supports_safe_silent_prewarm(self) -> bool:
+        """仅在常驻 ACP 进程存活且可强制禁工具时允许隔离候选预读。"""
+        return bool(self._proc is not None and self._proc.returncode is None)
+
+    def preempt_prewarm(self, scope_key: str = "") -> bool:
+        """真实消息到来时立即抢占进行中的静默预读（绝不干扰正常聊天推理）。"""
+        if not self._prewarm_active_scope:
+            return False
+        if scope_key and self._prewarm_active_scope != scope_key:
+            # 常驻 ACP 共享单条 stdio 管道，任意真实消息都需要立即释放管道锁
+            pass
+        self._prewarm_preempt_event.set()
+        return True
+
+    async def prewarm_candidate_session(
+        self,
+        *,
+        scope_key: str,
+        prompt_text: str,
+        content_digest: str,
+        auth_fingerprint: str,
+        persona_hash: str,
+        persona_version_hash: str,
+        pinned_memories_hash: str,
+        recent_turns_digest: str,
+        injected_memory_ids: Iterable[int] = (),
+        memory_versions: dict[int, tuple[float, int, int]] | None = None,
+        model_override: str = "",
+        timeout_sec: float = 12.0,
+    ) -> PrewarmCandidate:
+        """在常驻进程内创建隔离候选会话执行禁工具零副作用静默预读，丢弃确认回复。"""
+        if self._real_chat_inflight > 0 or self._io_lock.locked():
+            raise _PrewarmPreemptedError("backend_busy_with_chat")
+        if not self.supports_safe_silent_prewarm():
+            raise RuntimeError("acp_not_running")
+        chosen_model = (model_override or self.model_id).strip()
+        eff_timeout = max(1.0, float(timeout_sec))
+
+        async with self._io_lock:
+            if self._real_chat_inflight > 0:
+                raise _PrewarmPreemptedError("real_chat_arrived")
+            if not self.supports_safe_silent_prewarm():
+                raise RuntimeError("acp_not_running")
+            self._prewarm_preempt_event.clear()
+            self._prewarm_active_scope = scope_key
+            self._prewarm_active_sid = ""
+            t0 = time.perf_counter()
+            created_ts = self._clock()
+            proc_token = self._proc_token
+            sid = ""
+            try:
+                sid = await self._open_session(
+                    target_model=chosen_model,
+                    cancel_event=self._prewarm_preempt_event,
+                    forbid_tools=True,
+                    timeout=min(eff_timeout, 12.0),
+                )
+                self._prewarm_active_sid = sid
+                elapsed = time.perf_counter() - t0
+                remain = max(0.5, eff_timeout - elapsed)
+                result, _ack_discarded = await self._rpc_call(
+                    "session/prompt",
+                    {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
+                    timeout=remain,
+                    expected_session_id=sid,
+                    cancel_event=self._prewarm_preempt_event,
+                    forbid_tools=True,
+                )
+                if self._real_chat_inflight > 0 or self._prewarm_preempt_event.is_set():
+                    raise _PrewarmPreemptedError("preempted_after_prompt")
+                usage = result.get("usage") or {}
+                counts = token_counts(usage)
+                in_tok = int(counts.get("input") or 0)
+                out_tok = int(counts.get("output") or 0)
+                total_tok = (
+                    int(usage["totalTokens"])
+                    if type(usage.get("totalTokens")) is int and usage["totalTokens"] >= 0
+                    else (in_tok + out_tok)
+                )
+                cand = PrewarmCandidate(
+                    scope_key=scope_key,
+                    session_id=sid,
+                    model_id=chosen_model,
+                    generation=object(),
+                    process_token=proc_token,
+                    auth_fingerprint=auth_fingerprint,
+                    persona_hash=persona_hash,
+                    persona_version_hash=persona_version_hash,
+                    pinned_memories_hash=pinned_memories_hash,
+                    content_digest=content_digest,
+                    recent_turns_digest=recent_turns_digest,
+                    injected_memory_ids=frozenset(int(mid) for mid in injected_memory_ids),
+                    memory_versions=dict(memory_versions or {}),
+                    created_at=created_ts,
+                    completed_at=self._clock(),
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    total_tokens=total_tok,
+                    tools_disabled_verified=True,
+                    succeeded=True,
+                )
+                if not self.register_prewarm_candidate(cand):
+                    raise RuntimeError("candidate_registration_rejected")
+                return cand
+            except (_PrewarmPreemptedError, _PrewarmToolAttemptError, TimeoutError, asyncio.CancelledError):
+                self.discard_prewarm_candidate(scope_key)
+                if sid:
+                    await self._try_cancel_session(sid)
+                raise
+            except Exception:
+                self.discard_prewarm_candidate(scope_key)
+                if sid:
+                    await self._try_cancel_session(sid)
+                raise
+            finally:
+                self._prewarm_active_scope = ""
+                self._prewarm_active_sid = ""
+                self._prewarm_preempt_event.clear()
+
+    async def try_promote_prewarm_candidate(
+        self,
+        scope_key: str,
+        *,
+        expected_model: str,
+        expected_auth_fingerprint: str,
+        expected_persona_hash: str,
+        expected_persona_version_hash: str,
+        expected_pinned_hash: str,
+        expected_content_digest: str,
+        expected_recent_turns_digest: str,
+        max_age_sec: float = 0.0,
+        now_ts: float | None = None,
+    ) -> tuple[bool, str, PrewarmCandidate | None]:
+        """在 I/O 锁内原子校验并接管候选会话；任意校验失败立即丢弃候选并回退全量建窗。"""
+        self.preempt_prewarm(scope_key)
+        async with self._io_lock:
+            if not self.supports_safe_silent_prewarm():
+                discarded = self.discard_prewarm_candidate(scope_key)
+                return False, "process_not_running", discarded
+            ts = self._clock() if now_ts is None else float(now_ts)
+            ok, reason, cand = self.validate_prewarm_candidate(
+                scope_key,
+                expected_model=(expected_model or self.model_id).strip(),
+                expected_auth_fingerprint=expected_auth_fingerprint,
+                expected_persona_hash=expected_persona_hash,
+                expected_persona_version_hash=expected_persona_version_hash,
+                expected_pinned_hash=expected_pinned_hash,
+                expected_content_digest=expected_content_digest,
+                expected_recent_turns_digest=expected_recent_turns_digest,
+                expected_process_token=self._proc_token,
+                max_age_sec=max_age_sec,
+                now_ts=ts,
+            )
+            if not ok or cand is None:
+                discarded = self.discard_prewarm_candidate(scope_key)
+                return False, reason, discarded
+            self._prewarm_candidates.pop(scope_key, None)
+            meta = _SessionMeta(
+                session_id=cand.session_id,
+                model_id=cand.model_id,
+                tokens=cand.total_tokens,
+                turns_in_window=1,
+                created_at=cand.created_at,
+                last_used_at=cand.completed_at,
+                persona_hash=cand.persona_hash,
+                injected_memory_ids=set(cand.injected_memory_ids),
+                prewarmed=True,
+                prewarm_content_digest=cand.content_digest,
+                prewarm_auth_fingerprint=cand.auth_fingerprint,
+                prewarm_pinned_hash=cand.pinned_memories_hash,
+                prewarm_persona_version_hash=cand.persona_version_hash,
+            )
+            meta.generation = cand.generation
+            meta.memory_versions.update(cand.memory_versions)
+            self._sessions[scope_key] = cand.session_id
+            self._session_models[scope_key] = cand.model_id
+            self._session_tokens[scope_key] = cand.total_tokens
+            self._session_meta[scope_key] = meta
+            return True, "promoted", cand
 
     async def _get_or_create_session(
         self,
@@ -661,7 +907,7 @@ class AgyAcpBackend(WindowBackend):
                     meta.model_id = chosen_model
             return sid, False
         sid = await self._open_session(target_model=chosen_model)
-        now_ts = time.time()
+        now_ts = self._clock()
         self._sessions[scope_key] = sid
         self._session_models[scope_key] = chosen_model
         self._session_tokens[scope_key] = 0
@@ -674,11 +920,13 @@ class AgyAcpBackend(WindowBackend):
         return sid, True
 
     async def reset_scope(self, scope_key: str) -> None:
+        self.preempt_prewarm(scope_key)
         async with self._io_lock:
             self._sessions.pop(scope_key, None)
             self._session_models.pop(scope_key, None)
             self._session_tokens.pop(scope_key, None)
             self._session_meta.pop(scope_key, None)
+            self._prewarm_candidates.pop(scope_key, None)
 
     @staticmethod
     def _close_usage_proc_pipes(proc: asyncio.subprocess.Process) -> None:
@@ -804,6 +1052,14 @@ class AgyAcpBackend(WindowBackend):
         return {"type": "image", "data": b64, "mimeType": mime}
 
     async def generate(self, req: ReplyRequest) -> ReplyResult:
+        self._real_chat_inflight += 1
+        self.preempt_prewarm(req.scope_key)
+        try:
+            return await self._generate_locked(req)
+        finally:
+            self._real_chat_inflight = max(0, self._real_chat_inflight - 1)
+
+    async def _generate_locked(self, req: ReplyRequest) -> ReplyResult:
         async with self._io_lock:
             t0 = time.perf_counter()
             chosen_model = (req.model_override or self.model_id).strip()
@@ -842,7 +1098,7 @@ class AgyAcpBackend(WindowBackend):
                             meta.tokens = int(usage["totalTokens"])
                     if meta is not None:
                         meta.turns_in_window += 1
-                        meta.last_used_at = time.time()
+                        meta.last_used_at = self._clock()
                         if images:
                             meta.last_image_at = meta.last_used_at
                     reply, reply_bubbles, sticker, memory_op = parse_model_output_bubbles(

@@ -44,6 +44,33 @@ def normalize_switch_reason(raw: object) -> WindowSwitchReason:
 
 
 @dataclass(slots=True)
+class PrewarmCandidate:
+    """隔离候选会话的静默预读快照，仅在原子校验全部一致后才可接管为正式热窗。"""
+
+    scope_key: str
+    session_id: str
+    model_id: str
+    generation: object
+    process_token: object
+    auth_fingerprint: str
+    persona_hash: str
+    persona_version_hash: str
+    pinned_memories_hash: str
+    content_digest: str
+    recent_turns_digest: str
+    injected_memory_ids: frozenset[int]
+    memory_versions: dict[int, tuple[float, int, int]]
+    created_at: float
+    completed_at: float
+    latency_ms: float
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    tools_disabled_verified: bool = False
+    succeeded: bool = False
+
+
+@dataclass(slots=True)
 class SessionMeta:
     """每次创建底层会话都重新分配，代次标识只在本地进程内比较。"""
 
@@ -66,6 +93,11 @@ class SessionMeta:
     last_spacetime_date: str = ""
     last_runtime_sig: str = ""
     switch_reason: WindowSwitchReason = WindowSwitchReason.UNKNOWN
+    prewarmed: bool = False
+    prewarm_content_digest: str = ""
+    prewarm_auth_fingerprint: str = ""
+    prewarm_pinned_hash: str = ""
+    prewarm_persona_version_hash: str = ""
 
 
 class WindowBackend(LLMBackend):
@@ -276,3 +308,88 @@ class WindowBackend(LLMBackend):
             "spacetime_date": meta.last_spacetime_date,
             "runtime_sig": meta.last_runtime_sig,
         }
+
+    def _candidates_store(self) -> dict[str, PrewarmCandidate]:
+        store = getattr(self, "_prewarm_candidates", None)
+        if store is None:
+            store = {}
+            self._prewarm_candidates = store
+        return store
+
+    def register_prewarm_candidate(self, candidate: PrewarmCandidate) -> bool:
+        """仅登记已完成、禁工具验证通过且摘要非空的候选会话；绝不触碰正式热窗表。"""
+        if (
+            not isinstance(candidate, PrewarmCandidate)
+            or not candidate.succeeded
+            or not candidate.tools_disabled_verified
+            or not candidate.scope_key
+            or not candidate.session_id
+            or not candidate.model_id
+            or not candidate.persona_hash
+            or not candidate.content_digest
+            or not candidate.auth_fingerprint
+        ):
+            return False
+        self._candidates_store()[candidate.scope_key] = candidate
+        return True
+
+    def get_prewarm_candidate(self, scope_key: str) -> PrewarmCandidate | None:
+        return self._candidates_store().get(scope_key)
+
+    def discard_prewarm_candidate(self, scope_key: str) -> PrewarmCandidate | None:
+        return self._candidates_store().pop(scope_key, None)
+
+    def discard_all_prewarm_candidates(self) -> int:
+        store = self._candidates_store()
+        count = len(store)
+        store.clear()
+        return count
+
+    def validate_prewarm_candidate(
+        self,
+        scope_key: str,
+        *,
+        expected_model: str,
+        expected_auth_fingerprint: str,
+        expected_persona_hash: str,
+        expected_persona_version_hash: str,
+        expected_pinned_hash: str,
+        expected_content_digest: str,
+        expected_recent_turns_digest: str,
+        expected_generation: object | None = None,
+        expected_process_token: object | None = None,
+        max_age_sec: float = 0.0,
+        now_ts: float | None = None,
+    ) -> tuple[bool, str, PrewarmCandidate | None]:
+        """严格逐项校验隔离候选会话，禁止伪造热窗标志或放行过时指纹。"""
+        cand = self._candidates_store().get(scope_key)
+        if cand is None:
+            return False, "missing", None
+        if not cand.succeeded:
+            return False, "not_succeeded", cand
+        if not cand.tools_disabled_verified:
+            return False, "tools_not_disabled", cand
+        if cand.scope_key != scope_key:
+            return False, "scope_mismatch", cand
+        if expected_process_token is not None and cand.process_token is not expected_process_token:
+            return False, "process_restarted", cand
+        if expected_generation is not None and cand.generation is not expected_generation:
+            return False, "generation_mismatch", cand
+        if not expected_model or cand.model_id != expected_model:
+            return False, "model_mismatch", cand
+        if not expected_auth_fingerprint or cand.auth_fingerprint != expected_auth_fingerprint:
+            return False, "auth_mismatch", cand
+        if not expected_persona_version_hash or cand.persona_version_hash != expected_persona_version_hash:
+            return False, "persona_version_mismatch", cand
+        if not expected_pinned_hash or cand.pinned_memories_hash != expected_pinned_hash:
+            return False, "pinned_memories_mismatch", cand
+        if not expected_persona_hash or cand.persona_hash != expected_persona_hash:
+            return False, "persona_hash_mismatch", cand
+        if cand.recent_turns_digest != expected_recent_turns_digest:
+            return False, "recent_turns_mismatch", cand
+        if not expected_content_digest or cand.content_digest != expected_content_digest:
+            return False, "content_digest_mismatch", cand
+        ts = time.time() if now_ts is None else float(now_ts)
+        if max_age_sec > 0 and (ts - cand.created_at) >= max_age_sec:
+            return False, "candidate_expired", cand
+        return True, "ok", cand

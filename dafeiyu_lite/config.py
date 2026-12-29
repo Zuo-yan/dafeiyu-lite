@@ -39,6 +39,11 @@ DEFAULT_MEMORY_DEDUP_THRESHOLD = 0.88
 DEFAULT_WINDOW_MAX_TOKENS = 30000
 DEFAULT_WINDOW_MAX_TURNS = 25
 DEFAULT_WINDOW_MAX_AGE_HOURS = 48
+DEFAULT_WINDOW_LOCAL_PREP_ENABLED = True
+DEFAULT_WINDOW_SILENT_PREWARM_ENABLED = False
+DEFAULT_WINDOW_PREWARM_MAX_ATTEMPTS_PER_HOUR = 3
+DEFAULT_WINDOW_PREWARM_TIMEOUT_SEC = 12
+DEFAULT_WINDOW_PREWARM_COOLDOWN_SEC = 300
 DEFAULT_COMPACT_IDLE_MINUTES = 30
 DEFAULT_COMPACT_MIN_NEW_TURNS = 8
 DEFAULT_CONSOLIDATE_MIN_MEMORIES = 100
@@ -122,6 +127,11 @@ PERSISTED_FIELDS = (
     "window_max_tokens",
     "window_max_turns",
     "window_max_age_hours",
+    "window_local_prep_enabled",
+    "window_silent_prewarm_enabled",
+    "window_prewarm_max_attempts_per_hour",
+    "window_prewarm_timeout_sec",
+    "window_prewarm_cooldown_sec",
     "compact_idle_minutes",
     "compact_min_new_turns",
     "consolidation_enabled",
@@ -156,6 +166,9 @@ _SETTING_BOUNDS = {
     "window_max_turns": (4, 100),
     "decision_candidate_limit": (8, 40),
     "window_max_age_hours": (1, 168),
+    "window_prewarm_max_attempts_per_hour": (1, 12),
+    "window_prewarm_timeout_sec": (3, 30),
+    "window_prewarm_cooldown_sec": (30, 3600),
     "compact_idle_minutes": (5, 360),
     "compact_min_new_turns": (2, 40),
     "consolidate_min_memories": (20, 2000),
@@ -394,6 +407,11 @@ class AppConfig:
     window_max_tokens: int = DEFAULT_WINDOW_MAX_TOKENS
     window_max_turns: int = DEFAULT_WINDOW_MAX_TURNS
     window_max_age_hours: int = DEFAULT_WINDOW_MAX_AGE_HOURS
+    window_local_prep_enabled: bool = DEFAULT_WINDOW_LOCAL_PREP_ENABLED
+    window_silent_prewarm_enabled: bool = DEFAULT_WINDOW_SILENT_PREWARM_ENABLED
+    window_prewarm_max_attempts_per_hour: int = DEFAULT_WINDOW_PREWARM_MAX_ATTEMPTS_PER_HOUR
+    window_prewarm_timeout_sec: int = DEFAULT_WINDOW_PREWARM_TIMEOUT_SEC
+    window_prewarm_cooldown_sec: int = DEFAULT_WINDOW_PREWARM_COOLDOWN_SEC
     compact_idle_minutes: int = DEFAULT_COMPACT_IDLE_MINUTES
     compact_min_new_turns: int = DEFAULT_COMPACT_MIN_NEW_TURNS
     consolidation_enabled: bool = True

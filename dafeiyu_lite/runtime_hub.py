@@ -56,6 +56,7 @@ from .memory_backup import (
 from .config import AppConfig, PACKAGE_ROOT, clamp_setting
 from .context_budget import condense_tool, head_tail
 from .context_policy import detail_topic, recall_budget
+from .context_prewarm import ContextPrewarmManager
 from .decision_client import GeminiDecisionClient, PreflightDecision
 from .dynamic_router import (
     DynamicRoutePlan,
@@ -176,6 +177,7 @@ class RuntimeHub:
         self._last_memory_vector_check = 0.0
         self.compactor = ContextCompactor()
         self._memory_maintenance = MemoryMaintenance()
+        self.context_prewarm = ContextPrewarmManager()
         self.consolidator = MemoryConsolidator()
         self.reconciler = MemoryReconciler()
         self.cognition = OwnerCognitionManager(
@@ -507,6 +509,7 @@ class RuntimeHub:
         if self._startup_quota_retry_task is not None and not self._startup_quota_retry_task.done():
             pending_bg.append(self._startup_quota_retry_task)
         self._cancel_startup_quota_retry()
+        self.context_prewarm.invalidate_all(self, reason="close")
         if self._vector_sync_task is not None and not self._vector_sync_task.done():
             self._vector_sync_task.cancel()
             pending_bg.append(self._vector_sync_task)
@@ -970,6 +973,7 @@ class RuntimeHub:
             initialize_dates(self.store, self.get_user_now()[0])
         self._prompt_scopes.clear()
         self._memory_maintenance = MemoryMaintenance()
+        self.context_prewarm.invalidate_all(self, reason="restore_memories")
         if res["mode"] == "replace" and set(bound_scopes()).intersection(res["scopes_touched"]):
             self.life.clear_group_hurt()
         res["pre_restore_backup"] = pre_snap.get("name", "")
@@ -1064,6 +1068,7 @@ class RuntimeHub:
                 "max_turns": self._window_turn_limit(),
                 "max_age_hours": self.config.window_max_age_hours,
                 "incremental_enabled": self.config.incremental_window_enabled,
+                "prewarm": self.context_prewarm.get_scope_status(self, scope_key),
             },
             "summary": (
                 {
@@ -1497,6 +1502,7 @@ class RuntimeHub:
             self._backend_error = ""
             self.last_quota = None
             self._model_cooldowns.clear()
+            self.context_prewarm.invalidate_all(self, reason="switch_backend")
             await old_backend.close()
             self._schedule_startup_quota_retry(delays=(1.0,))
             return self.get_status_snapshot()
@@ -1521,12 +1527,14 @@ class RuntimeHub:
             if scope_key:
                 if isinstance(self.backend, WindowBackend):
                     self.backend.note_switch_reason(scope_key, WindowSwitchReason.MANUAL_RESET)
+                self.context_prewarm.invalidate_scope(self, scope_key, reason="manual_reset")
                 await self.backend.reset_scope(scope_key)
                 await self.backend.reset_scope(f"review:{scope_key}")
             else:
                 if isinstance(self.backend, WindowBackend):
                     for sk in list(getattr(self.backend, "_session_meta", {}).keys()):
                         self.backend.note_switch_reason(sk, WindowSwitchReason.MANUAL_RESET)
+                self.context_prewarm.invalidate_all(self, reason="manual_reset")
                 await self.backend.close()
                 await self.backend.start()
 
@@ -1574,6 +1582,7 @@ class RuntimeHub:
         finally:
             tmp.unlink(missing_ok=True)
         self._prompt_scopes.clear()
+        self.context_prewarm.invalidate_all(self, reason="persona_changed")
         return {
             "bytes": len((clean + "\n").encode("utf-8")),
             "chars": len(clean),
@@ -1717,7 +1726,8 @@ class RuntimeHub:
                 "memory_prompt_char_budget", int(payload["memory_prompt_char_budget"])
             )
         for key in ("codex_incremental_enabled", "continuation_delta_enabled",
-                    "adaptive_memory_enabled", "adaptive_window_enabled"):
+                    "adaptive_memory_enabled", "adaptive_window_enabled",
+                    "window_local_prep_enabled", "window_silent_prewarm_enabled"):
             if key in payload:
                 if type(payload[key]) is not bool:
                     raise ValueError("上下文开关必须是布尔值")
@@ -1728,6 +1738,9 @@ class RuntimeHub:
             self.config.window_max_turns = clamp_setting("window_max_turns", int(payload["window_max_turns"]))
         if "window_max_age_hours" in payload:
             self.config.window_max_age_hours = clamp_setting("window_max_age_hours", int(payload["window_max_age_hours"]))
+        for key in ("window_prewarm_max_attempts_per_hour", "window_prewarm_timeout_sec", "window_prewarm_cooldown_sec"):
+            if key in payload:
+                setattr(self.config, key, clamp_setting(key, int(payload[key])))
         if "compact_idle_minutes" in payload:
             self.config.compact_idle_minutes = clamp_setting("compact_idle_minutes", int(payload["compact_idle_minutes"]))
         if "compact_min_new_turns" in payload:
@@ -1758,6 +1771,7 @@ class RuntimeHub:
             bot_timezone=self.config.bot_timezone,
         )
         self._prompt_scopes.clear()
+        self.context_prewarm.invalidate_all(self, reason="guardrails_changed")
         return self.get_guardrails()
 
     # ---------- 主人认知、性格调教、双渠道地图与手账印象 ----------
@@ -1965,6 +1979,7 @@ class RuntimeHub:
             if not group_pair(self.config):
                 self.life.clear_group_hurt()
         self._prompt_scopes.clear()
+        self.context_prewarm.invalidate_all(self, reason="life_settings_changed")
         cognition = self.get_cognition_snapshot()
         return {"ok": True, "life": cognition["life"], "cognition": cognition}
 
@@ -2080,6 +2095,7 @@ class RuntimeHub:
 
         prof = self.cognition.update_profile(payload)
         self._prompt_scopes.clear()
+        self.context_prewarm.invalidate_all(self, reason="cognition_changed")
         if "owner" not in payload and "bot" not in payload:
             return self.get_cognition_snapshot()
         # 同步主人昵称、公开城市与双地时区到 config（绝不将详细门牌写入公开 user_location_label）
@@ -2473,6 +2489,11 @@ class RuntimeHub:
             "window_max_tokens": self.config.window_max_tokens,
             "window_max_turns": self.config.window_max_turns,
             "window_max_age_hours": self.config.window_max_age_hours,
+            "window_local_prep_enabled": self.config.window_local_prep_enabled,
+            "window_silent_prewarm_enabled": self.config.window_silent_prewarm_enabled,
+            "window_prewarm_max_attempts_per_hour": self.config.window_prewarm_max_attempts_per_hour,
+            "window_prewarm_timeout_sec": self.config.window_prewarm_timeout_sec,
+            "window_prewarm_cooldown_sec": self.config.window_prewarm_cooldown_sec,
             "compact_idle_minutes": self.config.compact_idle_minutes,
             "compact_min_new_turns": self.config.compact_min_new_turns,
             "consolidation_enabled": self.config.consolidation_enabled,
@@ -3065,6 +3086,7 @@ class RuntimeHub:
         self._active_chat_requests += 1
         self.recall_coordinator.background.mark_chat_start()
         self.yield_background_quota_refresh()
+        self.context_prewarm.preempt_for_real_message(self, scope_key)
         try:
             async with self.limiter.lock, capture_calls(trace):
                 lock_acquired = time.perf_counter()
@@ -3619,6 +3641,11 @@ class RuntimeHub:
                                 if isinstance(self.backend, WindowBackend) else None)
 
                     sent_prompt_chars = 0
+                    local_prep_hit = False
+                    prewarm_takeover = False
+                    prewarm_cost_ms = 0.0
+                    prewarm_extra_tokens = 0
+                    prewarm_reject_reason = ""
                     for idx, cand_model in enumerate(candidates_models):
                         cur_reason = ""
                         if cand_model != primary_model:
@@ -3678,6 +3705,47 @@ class RuntimeHub:
                         )
                         if early:
                             is_warm = False
+                        takeover = await self.context_prewarm.resolve_for_turn(
+                            self,
+                            backend_scope=backend_scope,
+                            scope_key=scope_key,
+                            scope_type=scope_type,
+                            scope_name=scope_name,
+                            sender_label=sender_label,
+                            is_owner=is_owner,
+                            verified_owner=verified_owner,
+                            allow_native_search=allow_native_search,
+                            allow_memory_write=allow_memory,
+                            write_policy=write_policy,
+                            target_model=cand_model,
+                            persona_text=persona_text,
+                            static_cognition_note=static_cognition_note,
+                            pinned_memories=pinned_memories,
+                            rolling_summary=active_summary,
+                            recent_turns=recent_turns,
+                            persona_hash=persona_hash,
+                            allow_mood_op=self.life.is_enabled(),
+                            owner_name=self.get_owner_display_name(),
+                            is_warm_already=is_warm,
+                            reset_prompt=reset_prompt or early,
+                            preview=preview,
+                        )
+                        local_prep_hit = takeover.local_prep_hit
+                        prewarm_takeover = takeover.prewarm_takeover
+                        prewarm_cost_ms = takeover.prewarm_cost_ms
+                        prewarm_extra_tokens = takeover.prewarm_extra_tokens
+                        prewarm_reject_reason = takeover.reject_reason
+                        if takeover.prewarm_takeover:
+                            is_warm = True
+                            effective_reset = False
+                        else:
+                            if takeover.local_prep_hit and takeover.prepared_prefix is not None:
+                                full_args["prepared_prefix"] = takeover.prepared_prefix
+                            effective_reset = reset_prompt or early or (
+                                self.config.backend == "agy_acp"
+                                and self.config.incremental_window_enabled
+                                and not is_warm
+                            )
                         if is_warm:
                             inj_mem_ids, _ = self.backend.get_session_injected_ids(backend_scope)
                             delta_state = self.backend.get_session_delta_state(backend_scope)
@@ -3744,8 +3812,7 @@ class RuntimeHub:
                             res, sent_bundle, used_delta_window = await self._generate_stage(
                                 stage="draft", context=full_args, model=cand_model, scope=backend_scope,
                                 images=images, aliases=valid_aliases, delta=delta_bundle, marker=marker(),
-                                reset=reset_prompt or early or (self.config.backend == "agy_acp"
-                                                       and self.config.incremental_window_enabled and not is_warm),
+                                reset=effective_reset,
                             )
                             sent_prompt_chars = len(sent_bundle.prompt_text)
                             if isinstance(self.backend, WindowBackend):
@@ -3991,6 +4058,7 @@ class RuntimeHub:
                                      or (final_reply and not safe_detail(final_reply)))
                 if exclude_reply:
                     self._prompt_scopes.pop(backend_scope, None)
+                    self.context_prewarm.invalidate_scope(self, scope_key, reason="exclude_reply")
                 final_bubbles = list(res.reply_bubbles) if res.reply_bubbles else ([final_reply] if final_reply else [])
                 review_badge = review_res.metric_badge()
 
@@ -4256,6 +4324,10 @@ class RuntimeHub:
                     plugin_ms=round(plugin_ms, 1),
                     processing_ms=processing_ms,
                     total_ms=total_latency_ms,
+                    local_prep_hit=local_prep_hit,
+                    prewarm_takeover=prewarm_takeover,
+                    prewarm_cost_ms=prewarm_cost_ms,
+                    prewarm_extra_tokens=prewarm_extra_tokens,
                 )
                 finalize_trace_stages(trace)
                 self.qq_health.record_turn(trace, switch_reason=trace.get("window_switch_reason"), ok=True)
@@ -4341,6 +4413,11 @@ class RuntimeHub:
                         "prompt_chars": sent_prompt_chars,
                         "memory_fast_path": memory_fast_path,
                         "episode_mode": ("none" if not recalled_episodes else ("expanded" if expand_episodes else "compact")),
+                        "local_prep_hit": local_prep_hit,
+                        "prewarm_takeover": prewarm_takeover,
+                        "prewarm_cost_ms": prewarm_cost_ms,
+                        "prewarm_extra_tokens": prewarm_extra_tokens,
+                        "prewarm_reject_reason": prewarm_reject_reason,
                     },
                     "memory_fast_path": memory_fast_path,
                     "web_search": (
@@ -4461,4 +4538,5 @@ class RuntimeHub:
                 for m in reversed(self.metrics)
             ],
             "guardrails": self.get_guardrails(),
+            "window_prewarm": self.context_prewarm.get_status_snapshot(self),
         }

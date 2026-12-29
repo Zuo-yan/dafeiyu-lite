@@ -136,3 +136,55 @@ class LLMBackend(ABC):
     def get_session_delta_state(self, scope_key: str) -> dict[str, str]:
         """返回指定作用域当前热窗口最近一次注入的状态指纹（life_hash/stickers_sig/spacetime_date）。"""
         return {}
+
+    def supports_safe_silent_prewarm(self) -> bool:
+        """当前后端是否支持在常驻进程内以隔离候选会话执行禁工具零副作用静默预读。"""
+        return False
+
+    def preempt_prewarm(self, scope_key: str = "") -> bool:
+        """真实用户消息到达时立即抢占或放弃进行中的静默预读（绝不抢占正常回复）。"""
+        return False
+
+    def discard_prewarm_candidate(self, scope_key: str) -> object | None:
+        """丢弃指定作用域尚未接管的候选预读会话。"""
+        return None
+
+    def discard_all_prewarm_candidates(self) -> int:
+        """丢弃全部尚未接管的候选预读会话。"""
+        return 0
+
+    async def prewarm_candidate_session(
+        self,
+        *,
+        scope_key: str,
+        prompt_text: str,
+        content_digest: str,
+        auth_fingerprint: str,
+        persona_hash: str,
+        persona_version_hash: str,
+        pinned_memories_hash: str,
+        recent_turns_digest: str,
+        injected_memory_ids: Iterable[int] = (),
+        memory_versions: dict[int, tuple[float, int, int]] | None = None,
+        model_override: str = "",
+        timeout_sec: float = 12.0,
+    ) -> object:
+        """在隔离候选会话中执行静默预读，默认后端不支持。"""
+        raise NotImplementedError(f"{type(self).__name__} 未实现安全静默预读")
+
+    async def try_promote_prewarm_candidate(
+        self,
+        scope_key: str,
+        *,
+        expected_model: str,
+        expected_auth_fingerprint: str,
+        expected_persona_hash: str,
+        expected_persona_version_hash: str,
+        expected_pinned_hash: str,
+        expected_content_digest: str,
+        expected_recent_turns_digest: str,
+        max_age_sec: float = 0.0,
+        now_ts: float | None = None,
+    ) -> tuple[bool, str, object | None]:
+        """原子校验并接管已完成的隔离候选预读会话；任一条件不符时丢弃并返回原因。"""
+        return False, "unsupported", None

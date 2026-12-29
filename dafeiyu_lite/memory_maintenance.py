@@ -30,20 +30,28 @@ class MemoryMaintenance:
             return now >= self._retry_at.get((sk, name), 0)
 
         try:
+            warm_valid = (
+                hub.context_prewarm.is_warm_window_valid(hub, sk, now_ts=now)
+                if hasattr(hub, "context_prewarm")
+                else False
+            )
             if last and idle >= idle_limit and ready("compact"):
                 cold = (cfg.backend == "agy_acp" and summary and not summary.cooled
                         and summary.window_started_at > 0
                         and now - summary.window_started_at >= cfg.window_max_age_hours * 3600)
                 pending = store.count_turns_since(sk, summary.last_turn_id if summary else 0)
-                # 私聊停在几句短对话时，也给细节一次事后提炼机会。
+                # 私聊停在几句短对话时，也给细节一次事后提炼机会（仅在无有效热窗或已达换窗上限时，绝不因空闲强制摧毁有效热窗）。
                 short = sk.startswith("private:") and sk != "private:sandbox" and pending > 0 and idle >= 6 * 3600
-                if cold or pending >= cfg.compact_min_new_turns or short:
+                if cold or (not warm_valid and (pending >= cfg.compact_min_new_turns or short)):
                     if cold:
                         result = await hub.compactor.cold_rollover_scope(hub, sk)
                     else:
                         result = await hub.compactor.compact_scope(hub, sk, force=short, reason="idle")
                     if result["ok"]:
                         hub._prompt_scopes.pop(sk, None)
+                        if hasattr(hub, "context_prewarm"):
+                            hub.context_prewarm.invalidate_scope(hub, sk, reason="maintenance_compaction")
+                            await hub.context_prewarm.maybe_prewarm_scope(hub, sk, now_ts=now)
                     else:
                         self._retry_at[sk, stage] = now + 1800
                     return
@@ -66,6 +74,8 @@ class MemoryMaintenance:
             stage = "classify"
             if ready(stage) and await hub._maybe_auto_classify_scope(sk, now_ts=now, latest_turn_ts=last):
                 hub._prompt_scopes.pop(sk, None)
+                if hasattr(hub, "context_prewarm"):
+                    hub.context_prewarm.invalidate_scope(hub, sk, reason="tier_classify")
                 return
 
             stage = "notebook_learn"
@@ -73,6 +83,11 @@ class MemoryMaintenance:
                 hub, sk, now_ts=now, idle_sec=idle,
             ):
                 return
+
+            # 若该作用域当前已无有效热窗（如重启或容量耗尽后），空闲时执行本地预备（以及显式开启时的可选静默预读）
+            if last and not warm_valid and hasattr(hub, "context_prewarm"):
+                if not hub.context_prewarm.has_local_prep(sk) or cfg.window_silent_prewarm_enabled:
+                    await hub.context_prewarm.maybe_prewarm_scope(hub, sk, now_ts=now)
         except Exception as err:
             # 模型忙或返回无效数据时留到下次，不能每两分钟反复消耗额度。
             self._retry_at[sk, stage] = now + 1800
@@ -81,6 +96,8 @@ class MemoryMaintenance:
     def _after_scan(self, hub: RuntimeHub, sk: str, stage: str, now: float, changes: int) -> None:
         if changes:
             hub._prompt_scopes.pop(sk, None)
+            if hasattr(hub, "context_prewarm"):
+                hub.context_prewarm.invalidate_scope(hub, sk, reason=stage)
         else:
             # 没有可安全合并的内容时不产生整理日志，容量阈值仍会命中。
             self._retry_at[sk, stage] = now + 86400
