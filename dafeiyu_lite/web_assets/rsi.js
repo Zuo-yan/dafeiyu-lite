@@ -7,6 +7,7 @@ window.FishRsiLab = (() => {
   let formDirty = false;
   let lastProposalSig = '';
   let focusedReading = false;
+  let modeNoticeOpen = false;
   let busyProposalId = '';
   let proposalFilter = 'pending';
   let bound = false;
@@ -175,9 +176,11 @@ window.FishRsiLab = (() => {
     if (summaryEl) {
       const branch = data.git_branch || 'unknown';
       const head = data.git_head || '-';
+      const model = data.resolved_model || 'gemini-4-neon-high';
+      const modeName = (data.settings?.mode || 'limited') === 'full' ? '完全递归模式' : '有限自我改进';
       summaryEl.textContent = data.running
-        ? (data.active_task?.label || `任务运行中（模型 ${data.active_task?.model_id || '-'}）`)
-        : `分支 ${branch} @ ${head} · ${data.settings?.enabled ? "每 " + cycle.interval_hours + " 小时巡检" : "已暂停巡检"}`;
+        ? (data.active_task?.label || `任务运行中（模型 ${data.active_task?.model_id || model}）`)
+        : `${modeName} · 模型 ${model} · ${data.settings?.enabled ? '每 ' + (cycle.interval_hours || 24) + ' 小时巡检' : '已暂停巡检'} · 分支 ${branch} @ ${head}`;
     }
 
     const panel = $('rsi-status-panel');
@@ -270,12 +273,12 @@ window.FishRsiLab = (() => {
     if (snapshot) renderProposals(snapshot, true);
   }
 
-  function makeFocusIcon() {
+  function makeSvgIcon(pathD, size = 16) {
     const ns = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '18');
-    svg.setAttribute('height', '18');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
     svg.setAttribute('fill', 'none');
     svg.setAttribute('stroke', 'currentColor');
     svg.setAttribute('stroke-width', '2');
@@ -283,11 +286,113 @@ window.FishRsiLab = (() => {
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', focusedReading
-      ? 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5'
-      : 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5');
+    path.setAttribute('d', pathD);
     svg.append(path);
     return svg;
+  }
+
+  function makeFocusIcon() {
+    return makeSvgIcon(focusedReading
+      ? 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5'
+      : 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5', 18);
+  }
+
+  function renderModeSwitch(data) {
+    const box = $('rsi-mode-switch');
+    const notice = $('rsi-mode-notice');
+    if (!box) return;
+    const activeMode = data?.settings?.mode || 'limited';
+    const modes = data?.modes?.length ? data.modes : [
+      { id: 'limited', name: '有限自我改进', available: true, badge: '每 24 小时', desc: '定期生成改进方案，逐条同意后先隔离验证回归测试，再备份并应用。' },
+      { id: 'full', name: '完全递归自我改进', available: false, badge: '即将开放', desc: '跨模块自主规划、元策略自演化与全自动验证晋级，待有限自我改进长期稳定后再开放。' },
+    ];
+    box.replaceChildren();
+    for (const m of modes) {
+      const isSelected = m.id === activeMode;
+      const isFull = m.id === 'full';
+      const btn = el('button', 'mode-seg-btn' + (isSelected ? ' is-selected' : '') + (m.available ? '' : ' is-locked'));
+      btn.type = 'button';
+      btn.dataset.rsiMode = m.id;
+      btn.setAttribute('aria-pressed', String(isSelected));
+      if (isSelected) {
+        btn.append(makeSvgIcon('M20 6L9 17l-5-5', 15));
+      } else if (!m.available) {
+        btn.append(makeSvgIcon('M7 11V8a5 5 0 0 1 10 0v3M6 11h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2Z', 14));
+      }
+      btn.append(el('span', 'mode-seg-label', isFull ? '完全递归' : '有限自我改进'));
+      if (!m.available) {
+        btn.append(el('span', 'mode-seg-tag', m.badge || '即将开放'));
+      }
+      btn.addEventListener('click', () => {
+        if (!m.available) {
+          modeNoticeOpen = !modeNoticeOpen;
+          renderModeSwitch(snapshot || data);
+          return;
+        }
+        modeNoticeOpen = false;
+        if (activeMode !== m.id) {
+          saveSettings({ mode: m.id }, `已切换至「${m.name}」`);
+        } else {
+          renderModeSwitch(snapshot || data);
+        }
+      });
+      box.append(btn);
+    }
+
+    if (notice) {
+      notice.replaceChildren();
+      notice.hidden = !modeNoticeOpen;
+      if (modeNoticeOpen) {
+        const fullMeta = modes.find(m => m.id === 'full');
+        const copy = el('div', 'rsi-mode-notice-copy');
+        copy.append(
+          el('strong', '', '「完全递归自我改进」暂未开放'),
+          el('p', '', fullMeta?.desc || '跨模块自主规划、元策略自演化与全自动验证晋级，待有限自我改进长期稳定后再开放。当前所有改进均在「有限自我改进」下由你逐条确认。')
+        );
+        const acts = el('div', 'rsi-mode-notice-actions');
+        acts.append(
+          button('查看策略与设置', () => { modeNoticeOpen = false; switchPage('settings'); renderModeSwitch(snapshot || data); }, 'btn btn-secondary btn-sm'),
+          button('知道了', () => { modeNoticeOpen = false; renderModeSwitch(snapshot || data); }, 'btn btn-ghost btn-sm')
+        );
+        notice.append(copy, acts);
+      }
+    }
+  }
+
+  function renderLiveBanner(data) {
+    const banner = $('rsi-live-banner');
+    if (!banner || !data) return;
+    const restart = data.restart || {};
+    const cycle = data.limited_cycle || {};
+    const checking = ['restarting', 'recovering'].includes(restart.state);
+    const problem = data.ledger?.error || data.last_error || cycle.last_cycle_error;
+    const visible = !!(data.running || checking || problem || restart.state === 'recovery_failed');
+    banner.hidden = !visible;
+    banner.replaceChildren();
+    if (!visible) return;
+    banner.className = 'rsi-live-banner' + (data.running || checking ? ' is-running' : ' is-error');
+    const left = el('div', 'rsi-live-banner-main');
+    if (data.running || checking) {
+      left.append(el('span', 'rsi-live-dot'));
+      left.append(el('span', '', checking ? restart.message : (data.active_task?.label || '正在执行自我改进任务…')));
+    } else {
+      left.append(el('strong', '', restart.state === 'recovery_failed' ? '重启恢复待核实：' : '最近任务提示：'));
+      left.append(el('span', '', restart.state === 'recovery_failed' ? restart.message : problem));
+    }
+    banner.append(left);
+    if (section !== 'history') {
+      banner.append(button('查看活动记录', () => switchPage('history'), 'btn btn-ghost btn-sm'));
+    }
+  }
+
+  function updateNavDots(data) {
+    const nav = $('review-nav');
+    if (!nav || !data) return;
+    const btns = nav.querySelectorAll('button');
+    const pendingProposals = data.limited_cycle?.pending_count ?? 0;
+    const pendingFeedback = data.limited_cycle?.pending_feedback_count ?? 0;
+    if (btns[0]) btns[0].classList.toggle('has-dot', pendingProposals > 0);
+    if (btns[1]) btns[1].classList.toggle('has-dot', pendingFeedback > 0);
   }
 
   function renderDiffPre(text) {
@@ -305,6 +410,7 @@ window.FishRsiLab = (() => {
 
   function setupWorkbench() {
     const root = $('tab-rsi');
+    const topbar = el('div', 'review-topbar');
     const nav = el('div', 'review-tabs');
     nav.id = 'review-nav';
     nav.setAttribute('role', 'group');
@@ -313,7 +419,23 @@ window.FishRsiLab = (() => {
       listOnly = i === 0;
       switchPage(keys[i]);
     })));
-    root.prepend(nav);
+    const modeSwitch = el('div', 'rsi-mode-switch');
+    modeSwitch.id = 'rsi-mode-switch';
+    modeSwitch.setAttribute('role', 'group');
+    modeSwitch.setAttribute('aria-label', '切换自我改进模式');
+    topbar.append(nav, modeSwitch);
+
+    const modeNotice = el('div', 'rsi-mode-notice');
+    modeNotice.id = 'rsi-mode-notice';
+    modeNotice.hidden = true;
+    modeNotice.setAttribute('role', 'status');
+
+    const liveBanner = el('div', 'rsi-live-banner');
+    liveBanner.id = 'rsi-live-banner';
+    liveBanner.hidden = true;
+    liveBanner.setAttribute('aria-live', 'polite');
+
+    root.prepend(topbar, modeNotice, liveBanner);
     const settings = $('rsi-form').closest('details');
     settings.open = true;
     settings.dataset.pane = 'settings';
@@ -323,6 +445,7 @@ window.FishRsiLab = (() => {
     root.querySelector('.rsi-proposals-col').dataset.pane = 'review history';
     root.querySelector('.rsi-feedback-col').dataset.pane = 'feedback';
     root.querySelector('.rsi-workbench').dataset.pane = 'review history feedback';
+    renderModeSwitch(null);
     switchPage('review');
   }
 
@@ -384,7 +507,25 @@ window.FishRsiLab = (() => {
     box.classList.toggle('is-focused', focusedReading && section === 'review');
     if (!filtered.length) {
       box.classList.remove('is-focused');
-      box.append(el('div','empty-state','没有匹配的提案。可切换到全部或生成新提案。'));
+      const empty = el('div', 'empty-state rsi-empty-card');
+      const fbPending = data.limited_cycle?.pending_feedback_count ?? 0;
+      const enabled = !!data.settings?.enabled;
+      const msg = !enabled
+        ? '自我改进当前已暂停，开启顶部开关后即可生成改进提案。'
+        : fbPending > 0 && proposalFilter === 'pending'
+        ? `当前没有待审提案，但建议箱已有 ${fbPending} 条待处理建议。`
+        : '当前筛选下没有匹配的提案。';
+      empty.append(el('p', '', msg));
+      const acts = el('div', 'rsi-empty-actions');
+      if (enabled && !data.running && proposalFilter === 'pending') {
+        acts.append(button(fbPending > 0 ? `按 ${fbPending} 条建议生成提案` : '立即生成提案', () => generateProposalsNow(), 'btn btn-primary btn-sm'));
+      }
+      if (proposalFilter !== 'all' && all.length > 0) {
+        acts.append(button(`查看全部提案（${all.length}）`, () => { proposalFilter = 'all'; renderProposals(data, true); }, 'btn btn-secondary btn-sm'));
+      }
+      acts.append(button('前往建议箱', () => switchPage('feedback'), 'btn btn-ghost btn-sm'));
+      empty.append(acts);
+      box.append(empty);
       return;
     }
     if (section === 'history') {
@@ -440,6 +581,18 @@ window.FishRsiLab = (() => {
     const valid=!!p.verification?.id && !expired && !p.stale && p.status==='pending_review';
     const alertCls = 'review-notice'
       + (failed||p.stale||p.status==='recovery_failed'||expired ? ' warning' : (valid||p.status==='deployed' ? ' positive' : ''));
+    const stepper = el('div', 'review-stepper');
+    const step2Cls = p.status === 'deployed' || valid ? 'is-done' : (failed || p.stale || expired ? 'is-fail' : 'is-active');
+    const step3Cls = p.status === 'deployed' ? 'is-done' : (valid ? 'is-active' : '');
+    for (const [num, label, stCls] of [
+      ['1', '审阅改动', 'is-done'],
+      ['2', '隔离测试', step2Cls],
+      ['3', '应用上线', step3Cls],
+    ]) {
+      const item = el('span', 'review-step ' + stCls);
+      item.append(el('i', 'review-step-dot', stCls === 'is-done' ? '✓' : num), el('span', '', label));
+      stepper.append(item);
+    }
     const alert=el('div', alertCls);
     const copy=el('div','');
     const last=p.test_checks?.find(c=>!c.ok);
@@ -500,7 +653,7 @@ window.FishRsiLab = (() => {
       }
       if (p.test_summary) body.append(el('p','muted','当前验证摘要：'+p.test_summary));
     }
-    card.append(alert,tabs,body,actions);
+    card.append(stepper,alert,tabs,body,actions);
     box.append(queue,card);
   }
 
@@ -652,6 +805,15 @@ window.FishRsiLab = (() => {
     if (!box) return;
     box.replaceChildren();
     const items = (data.feedback || []).filter(x => x.status !== 'ignored');
+    const pendingItems = items.filter(x => x.status === 'pending');
+    if (pendingItems.length > 0) {
+      const cta = el('div', 'rsi-fb-cta');
+      cta.append(el('span', '', `已有 ${pendingItems.length} 条待处理建议，生成提案时会优先针对它们设计改进方案。`));
+      const goBtn = button('立即按建议生成提案 →', () => generateProposalsNow(), 'btn btn-primary btn-sm');
+      goBtn.disabled = !!data.running || !!busyProposalId || !data.settings?.enabled;
+      cta.append(goBtn);
+      box.append(cta);
+    }
     if (!items.length) {
       box.append(el('div', 'empty-state', '暂无待处理的建议或问题。日常聊天中向大肥鱼提需求会自动收集到这里，也可以直接在上方填写。'));
       return;
@@ -685,6 +847,9 @@ window.FishRsiLab = (() => {
   function render(data, forceForm = false) {
     snapshot = data;
     updateNavBadge(data);
+    updateNavDots(data);
+    renderModeSwitch(data);
+    renderLiveBanner(data);
     renderModeCards(data);
     renderStatusPanel(data);
     syncForm(data, forceForm);
@@ -987,6 +1152,31 @@ window.FishRsiLab = (() => {
     $('rsi-cancel')?.addEventListener('click', () => {
       formDirty = false;
       if (snapshot) syncForm(snapshot, true);
+    });
+
+    document.addEventListener('keydown', e => {
+      if (state.activeTab !== 'rsi' || section !== 'review' || !snapshot) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.querySelector('#confirm-modal.open')) return;
+      if (e.key === 'Escape' && focusedReading) {
+        focusedReading = false;
+        renderProposals(snapshot, true);
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const list = (snapshot.proposals || []).filter(p => {
+          if (proposalFilter === 'pending') return APPROVAL.has(p.status) || ['testing', 'recovery_failed'].includes(p.status);
+          if (proposalFilter === 'deployed') return ['deployed', 'rolled_back', 'dismissed'].includes(p.status);
+          return true;
+        });
+        if (list.length < 2) return;
+        const idx = list.findIndex(x => x.proposal_id === selection);
+        const next = e.key === 'ArrowDown' ? (idx + 1) % list.length : (idx - 1 + list.length) % list.length;
+        e.preventDefault();
+        selection = list[next].proposal_id;
+        pane = 0;
+        renderProposals(snapshot, true);
+      }
     });
   }
 

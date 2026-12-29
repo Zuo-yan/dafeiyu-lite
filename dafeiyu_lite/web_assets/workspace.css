@@ -401,6 +401,14 @@ html[data-theme="dark"] body :is(.modal-card,.drawer-panel,dialog) {
 #tab-rsi .updater-options { background:var(--sheet); padding:20px; border-radius:22px; border:0; }
 #tab-rsi .rsi-proposals-col>.card-header { margin:0 0 16px; }
 
+#tab-rsi .review-topbar {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  flex-wrap:wrap;
+  margin-bottom:6px;
+}
 #tab-rsi .review-tabs { display:flex; gap:6px; flex-wrap:wrap; }
 #tab-rsi #review-nav {
   background:var(--sheet);
@@ -411,6 +419,7 @@ html[data-theme="dark"] body :is(.modal-card,.drawer-panel,dialog) {
   border:1px solid var(--hairline);
 }
 #tab-rsi .review-tabs button {
+  position:relative;
   font-size:14px;
   min-height:40px;
   padding:8px 16px;
@@ -420,12 +429,215 @@ html[data-theme="dark"] body :is(.modal-card,.drawer-panel,dialog) {
   border-radius:999px;
   transition:background-color .16s var(--m3-ease), color .16s var(--m3-ease), border-radius .18s var(--m3-ease), transform .14s var(--m3-ease);
 }
+#tab-rsi #review-nav button.has-dot::after {
+  content:"";
+  position:absolute;
+  top:7px;
+  right:8px;
+  width:6px;
+  height:6px;
+  border-radius:999px;
+  background:var(--accent-ink);
+}
 #tab-rsi .review-tabs button[aria-pressed=true] {
   color:var(--selected-text);
   background:var(--selection);
   font-weight:600;
 }
 #tab-rsi .review-tabs button:hover:not([aria-pressed=true]) { background:var(--wash); color:var(--ink); }
+
+/* M3 Expressive Top-Right Connected Mode Switch */
+#tab-rsi .rsi-mode-switch {
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  padding:5px;
+  border-radius:999px;
+  background:var(--sheet);
+  border:1px solid var(--hairline);
+  max-width:100%;
+  flex-wrap:wrap;
+}
+#tab-rsi .mode-seg-btn {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  min-height:38px;
+  padding:6px 14px;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+  color:var(--hint);
+  font:inherit;
+  font-size:13.5px;
+  font-weight:500;
+  cursor:pointer;
+  touch-action:manipulation;
+  transition:background-color .16s var(--m3-ease), color .16s var(--m3-ease), border-radius .18s var(--m3-ease), transform .14s var(--m3-ease);
+}
+#tab-rsi .mode-seg-btn:hover:not(.is-selected) {
+  background:var(--wash);
+  color:var(--ink);
+}
+#tab-rsi .mode-seg-btn:active {
+  transform:scale(.97);
+  border-radius:12px;
+}
+#tab-rsi .mode-seg-btn.is-selected {
+  background:var(--selection);
+  color:var(--selected-text);
+  font-weight:600;
+}
+#tab-rsi .mode-seg-btn.is-locked {
+  color:var(--hint);
+}
+#tab-rsi .mode-seg-tag {
+  font-size:11px;
+  line-height:1;
+  padding:4px 7px;
+  border-radius:999px;
+  background:var(--wash);
+  color:var(--hint);
+  font-weight:500;
+}
+#tab-rsi .rsi-mode-notice {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  flex-wrap:wrap;
+  margin:10px 0 4px;
+  padding:14px 18px;
+  border-radius:20px;
+  background:var(--sheet);
+  border:1px solid var(--hairline);
+  animation:m3PanelEnter .18s var(--m3-decel);
+}
+#tab-rsi .rsi-mode-notice-copy { flex:1 1 280px; min-width:0; }
+#tab-rsi .rsi-mode-notice-copy strong { display:block; font-size:14px; color:var(--ink); }
+#tab-rsi .rsi-mode-notice-copy p { margin:4px 0 0; font-size:13px; color:var(--hint); line-height:1.6; }
+#tab-rsi .rsi-mode-notice-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+
+/* All-Pane Live Task & Error Banner */
+#tab-rsi .rsi-live-banner {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  flex-wrap:wrap;
+  margin:10px 0 4px;
+  padding:12px 16px;
+  border-radius:18px;
+  font-size:13.5px;
+  animation:m3PanelEnter .18s var(--m3-decel);
+}
+#tab-rsi .rsi-live-banner.is-running {
+  background:var(--selection);
+  color:var(--selected-text);
+}
+#tab-rsi .rsi-live-banner.is-error {
+  background:var(--danger-bg);
+  color:var(--danger-ink);
+}
+#tab-rsi .rsi-live-banner-main {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  min-width:0;
+  flex:1 1 220px;
+}
+#tab-rsi .rsi-live-dot {
+  width:8px;
+  height:8px;
+  border-radius:999px;
+  background:var(--accent-ink);
+  flex-shrink:0;
+  animation:rsiPulse 1.4s ease-in-out infinite;
+}
+@keyframes rsiPulse {
+  0%,100% { opacity:1; transform:scale(1); }
+  50% { opacity:.4; transform:scale(.78); }
+}
+
+/* Proposal 3-Step Workflow Stepper & Actionable Empty/Feedback Bars */
+.review-stepper {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+  margin:14px 0 0;
+  padding:10px 14px;
+  border-radius:16px;
+  background:var(--wash);
+}
+.review-step {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  font-size:12.5px;
+  color:var(--hint);
+  font-weight:500;
+}
+.review-step:not(:last-child)::after {
+  content:"→";
+  margin-left:4px;
+  color:var(--md-sys-color-outline);
+}
+.review-step-dot {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:20px;
+  height:20px;
+  border-radius:999px;
+  font-style:normal;
+  font-size:11px;
+  font-weight:600;
+  background:var(--sheet);
+  color:var(--hint);
+  border:1px solid var(--hairline);
+}
+.review-step.is-done { color:var(--positive); }
+.review-step.is-done .review-step-dot {
+  background:var(--positive-bg);
+  color:var(--positive);
+  border-color:transparent;
+}
+.review-step.is-active { color:var(--accent-ink); font-weight:600; }
+.review-step.is-active .review-step-dot {
+  background:var(--accent-ink);
+  color:var(--md-sys-color-on-primary);
+  border-color:transparent;
+}
+.review-step.is-fail { color:var(--danger-ink); font-weight:600; }
+.review-step.is-fail .review-step-dot {
+  background:var(--danger-bg);
+  color:var(--danger-ink);
+  border-color:transparent;
+}
+
+.rsi-empty-card { text-align:center; }
+.rsi-empty-card p { margin:0 0 14px; }
+.rsi-empty-actions {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:8px;
+  flex-wrap:wrap;
+}
+.rsi-fb-cta {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  flex-wrap:wrap;
+  padding:14px 16px;
+  margin-bottom:12px;
+  border-radius:18px;
+  background:var(--selection);
+  color:var(--selected-text);
+  font-size:13.5px;
+}
 
 #tab-rsi #rsi-proposals-list {
   display:grid;
@@ -611,6 +823,8 @@ html[data-theme="dark"] body :is(.modal-card,.drawer-panel,dialog) {
   .tab-panel :is(.card,.integration-card,.catalog-card,.life-bond) { border-radius:22px; padding:16px; }
   .topbar .logotype svg { width:42px; height:34px; }
   #tab-rsi #review-nav { width:100%; border-radius:20px; padding:4px; }
+  #tab-rsi .rsi-mode-switch { width:100%; border-radius:20px; padding:4px; }
+  #tab-rsi .mode-seg-btn { flex:1; justify-content:center; padding:6px 8px; font-size:12.5px; }
   #tab-rsi .review-tabs { gap:2px; }
   #tab-rsi .review-tabs button { flex:1; padding:7px 5px; min-height:44px; font-size:13px; }
   #tab-rsi .review-detail .review-tabs button { padding:8px 2px; font-size:12px; }

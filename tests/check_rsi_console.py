@@ -73,6 +73,12 @@ async def exercise(browser, base, svc):
     await page.route("**/*", local_only)
     await page.goto(base + "#rsi")
     await page.wait_for_selector("#btn-rsi-propose:enabled")
+    # 顶部模式切换器首屏可见，点击「完全递归」展示说明，切回「有限自我改进」收起
+    await page.locator("#rsi-mode-switch .mode-seg-btn[data-rsi-mode='limited'][aria-pressed='true']").wait_for()
+    await page.locator("#rsi-mode-switch .mode-seg-btn[data-rsi-mode='full']").click()
+    await page.locator("#rsi-mode-notice:not([hidden])").wait_for()
+    await page.locator("#rsi-mode-switch .mode-seg-btn[data-rsi-mode='limited']").click()
+    await page.locator("#rsi-mode-notice").wait_for(state="hidden")
     async def section(name):
         await page.locator("#review-nav").get_by_role("button", name=name, exact=True).click()
 
@@ -82,6 +88,7 @@ async def exercise(browser, base, svc):
     await page.locator("#rsi-feedback-list .rsi-fb-card").wait_for()
     await page.click("#btn-rsi-propose")
     await page.locator(".rsi-proposal-card").wait_for()
+    await page.locator(".rsi-proposal-card .review-stepper").wait_for()
     await page.get_by_role("button", name="查看代码改动", exact=True).click()
     assert "return 1" in await page.inner_text(".rsi-proposal-card .rsi-diff-pre")
     pending = svc.proposal_store.list_proposals()[0]
