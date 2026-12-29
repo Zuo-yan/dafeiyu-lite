@@ -291,8 +291,13 @@ class AgyAcpBackend(WindowBackend):
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.model_id = config.agy_model
-        self.quota_guard = QuotaGuard(ttl_sec=config.quota_cache_ttl_sec)
+        self.quota_timeout_sec: float = 30.0
+        self.quota_guard = QuotaGuard(
+            ttl_sec=config.quota_cache_ttl_sec,
+            scope_key=f"agy_acp:{config.agy_sandbox_dir}",
+        )
         self._proc: asyncio.subprocess.Process | None = None
+        self._usage_procs: set[asyncio.subprocess.Process] = set()
         self._io_lock = asyncio.Lock()
         self._next_id = 1
         self._sessions: dict[str, str] = {}
@@ -300,6 +305,10 @@ class AgyAcpBackend(WindowBackend):
         self._session_tokens: dict[str, int] = {}
         self._session_meta: dict[str, _SessionMeta] = {}
         self.model_catalog: dict[str, str] = {}
+
+    def is_usable(self) -> bool:
+        """判断常驻 ACP 后端进程是否已启动且存活（独立于可选配额查询）。"""
+        return bool(self._proc is not None and self._proc.returncode is None)
 
     def _alloc_id(self) -> int:
         rid = self._next_id
@@ -357,18 +366,24 @@ class AgyAcpBackend(WindowBackend):
             stderr=asyncio.subprocess.DEVNULL,
             limit=4 * 1024 * 1024,
         )
-        await self._rpc_call(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {"name": "dafeiyu-lite", "version": __version__},
-            },
-            timeout=20.0,
-        )
+        try:
+            await self._rpc_call(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "dafeiyu-lite", "version": __version__},
+                },
+                timeout=20.0,
+            )
+        except BaseException:
+            await self._terminate_proc()
+            raise
 
     async def close(self) -> None:
-        self.quota_guard.cancel_background_refresh()
+        await self.quota_guard.aclose()
+        for uproc in list(self._usage_procs):
+            await self._reap_usage_proc(uproc)
         async with self._io_lock:
             await self._terminate_proc()
 
@@ -665,8 +680,49 @@ class AgyAcpBackend(WindowBackend):
             self._session_tokens.pop(scope_key, None)
             self._session_meta.pop(scope_key, None)
 
+    @staticmethod
+    def _close_usage_proc_pipes(proc: asyncio.subprocess.Process) -> None:
+        for stream_name in ("stdin", "stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        transport = getattr(proc, "_transport", None)
+        if transport is not None and hasattr(transport, "close"):
+            try:
+                if not transport.is_closing():
+                    transport.close()
+            except Exception:
+                pass
+
+    async def _reap_usage_proc(self, proc: asyncio.subprocess.Process) -> None:
+        """强制终止并回收 usage 子进程与管道，绝不触碰常驻 ACP 进程（self._proc）。"""
+        try:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                async with asyncio.timeout(3.0):
+                    await proc.wait()
+            except (TimeoutError, ProcessLookupError, OSError):
+                pass
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                raise
+        finally:
+            self._close_usage_proc_pipes(proc)
+            self._usage_procs.discard(proc)
+
     async def _fetch_quota_snapshot(self) -> QuotaSnapshot:
-        """执行 `agy usage --json` 查询配额；若超时直接止损，不叠加第二次进程卡顿。"""
+        """执行 `agy usage --json` 查询配额；超时、取消或退出时干净回收子进程与管道，超时绝不紧接文本版。"""
         if not self.config.agy_bin:
             raise FileNotFoundError("未找到 agy 可执行文件")
         last_err: Exception | None = None
@@ -677,19 +733,19 @@ class AgyAcpBackend(WindowBackend):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
+            self._usage_procs.add(proc)
             try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=self.quota_timeout_sec)
             except TimeoutError:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await proc.wait()
-                except Exception:
-                    pass
-                # 首次 --json 已 30s 超时时直接抛出，避免紧接着再跑 30s 文本版拖死小机内存
-                raise TimeoutError(f"agy {' '.join(args)} 查询超时（>30s）")
+                await self._reap_usage_proc(proc)
+                # 首次 --json 已超时时直接止损抛出，严禁紧接着再跑文本版 `agy usage`
+                raise TimeoutError(f"agy {' '.join(args)} 查询超时（>{self.quota_timeout_sec:g}s）")
+            except BaseException:
+                await self._reap_usage_proc(proc)
+                raise
+            finally:
+                self._close_usage_proc_pipes(proc)
+                self._usage_procs.discard(proc)
             if proc.returncode != 0:
                 last_err = RuntimeError(f"agy {' '.join(args)} 退出码 {proc.returncode}")
                 continue
@@ -702,8 +758,29 @@ class AgyAcpBackend(WindowBackend):
                     raise
         raise last_err or RuntimeError("agy usage 查询失败")
 
-    async def check_quota(self, *, force: bool = False, defer_refresh: bool = False) -> tuple[bool, QuotaSnapshot]:
+    async def check_quota(
+        self,
+        *,
+        force: bool = False,
+        defer_refresh: bool = False,
+    ) -> tuple[bool, QuotaSnapshot | None]:
         return await self.quota_guard.check(self._fetch_quota_snapshot, force=force, defer_refresh=defer_refresh)
+
+    def start_background_quota_refresh(
+        self,
+        *,
+        is_busy: Callable[[], bool] | None = None,
+    ) -> asyncio.Task[QuotaSnapshot] | None:
+        """在空闲期单飞触发一次后台配额刷新（与启动、定时、延迟和手动刷新共用同一单飞通道）。"""
+        return self.quota_guard.start_background_refresh(
+            self._fetch_quota_snapshot,
+            is_busy=is_busy,
+            respect_cooldown=True,
+        )
+
+    def yield_background_quota_refresh(self) -> bool:
+        """真实对话到达时取消后台 usage 查询并让出资源，不影响常驻 ACP 进程。"""
+        return self.quota_guard.yield_to_chat()
 
     def schedule_deferred_quota_refresh(
         self,

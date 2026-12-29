@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -155,19 +156,73 @@ def restore_backup(root: Path, archive: Path, manifest: Path, *, written: dict |
     return len(restored)
 
 
-def poll_health(port: int, expected: str, previous_boot: str, timeout: float = 65) -> bool:
+def _readiness_ok(readiness: dict) -> bool:
+    """校验结构化就绪状态：区分进程存活、QQ 连接与模型可用，且不因短暂额度未知/不可用误判失败。"""
+    if readiness.get("process_alive") is False:
+        return False
+    if readiness.get("hub_started") is False:
+        return False
+    if readiness.get("startup_complete") is False:
+        return False
+    if readiness.get("model_usable") is False:
+        return False
+    if readiness.get("chat_ready") is False:
+        return False
+    if readiness.get("qq_required") is True and readiness.get("qq_connected") is False:
+        return False
+    return True
+
+
+def _check_status_readiness(opener: urllib.request.OpenerDirector, port: int, expected: str) -> bool:
+    """向本机 /api/status 核验聊天核心就绪状态，避免仅凭端口监听就认定可用；404 时兼容最小健康端点。"""
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
+            status_data = json.loads(resp.read(65536))
+    except urllib.error.HTTPError as err:
+        return err.code == 404
+    except (OSError, ValueError):
+        return False
+    if not isinstance(status_data, dict):
+        return False
+    if "version" in status_data and status_data.get("version") != expected:
+        return False
+    readiness = status_data.get("readiness")
+    if isinstance(readiness, dict):
+        return _readiness_ok(readiness)
+    return True
+
+
+def poll_health(
+    port: int,
+    expected: str,
+    previous_boot: str,
+    timeout: float = 65,
+    *,
+    interval: float = 2.0,
+) -> bool:
     deadline = time.monotonic() + timeout
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         try:
             with opener.open(f"http://127.0.0.1:{port}/api/self-updater/health", timeout=3) as resp:
-                data = json.loads(resp.read(2048))
+                data = json.loads(resp.read(4096))
                 if (isinstance(data, dict) and data.get("version") == expected
                         and isinstance(data.get("boot"), str) and data["boot"] and data["boot"] != previous_boot):
-                    return True
+                    readiness = data.get("readiness")
+                    if isinstance(readiness, dict):
+                        if _readiness_ok(readiness):
+                            return True
+                    elif "chat_ready" in data or "model_usable" in data or "hub_started" in data:
+                        if _readiness_ok(data):
+                            return True
+                    elif _check_status_readiness(opener, port, expected):
+                        return True
         except (OSError, ValueError):
             pass
-        time.sleep(2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
     return False
 
 

@@ -153,11 +153,17 @@ class RuntimeHub:
         self.agy_model_catalog: dict[str, str] = {}
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
         self.qq_ready: bool = False
+        self._qq_mode: bool = False
+        self._backend_ready: bool = False
+        self._backend_error: str = ""
+        self._startup_complete: bool = False
+        self._active_chat_requests: int = 0
         self.last_quota: QuotaSnapshot | None = None
         self.metrics: deque[TurnMetric] = deque(maxlen=50)
         self.qq_health = QQHealth()
         self._started = False
         self._startup_quota_retry_task: asyncio.Task[None] | None = None
+        self._startup_quota_gen: int = 0
         self._vector_sync_task: asyncio.Task[None] | None = None
         self._vector_sync_lock = asyncio.Lock()
         self._last_memory_vector_check = 0.0
@@ -252,36 +258,144 @@ class RuntimeHub:
             },
         }
 
+    def is_chat_busy(self) -> bool:
+        """判断当前是否有正在进行或排队等待的对话请求，供后台任务避让。"""
+        return bool(self._active_chat_requests > 0 or self.limiter.lock.locked())
+
+    def is_model_usable(self) -> bool:
+        """区分后端是否已完成必要初始化并处于可用状态（绝不提前伪造就绪）。"""
+        if hasattr(self.backend, "is_usable"):
+            try:
+                return bool(self.backend.is_usable())
+            except Exception:
+                return False
+        return bool(self._backend_ready and not self._backend_error)
+
+    def yield_background_quota_refresh(self) -> bool:
+        """真实消息到达时立即取消后台额度查询并让出资源，不误杀常驻模型进程。"""
+        if hasattr(self.backend, "yield_background_quota_refresh"):
+            return bool(self.backend.yield_background_quota_refresh())
+        guard = getattr(self.backend, "quota_guard", None)
+        if guard is not None and hasattr(guard, "yield_to_chat"):
+            return bool(guard.yield_to_chat())
+        return False
+
+    def get_quota_status_snapshot(self) -> dict:
+        """返回结构化配额状态（明确区分 unknown / fresh / stale / exhausted，绝不伪造 100%）。"""
+        guard = getattr(self.backend, "quota_guard", None)
+        if guard is not None and hasattr(guard, "status"):
+            pool_key = pool_key_for_model(self.config.agy_model) if self.config.backend == "agy_acp" else ""
+            return guard.status(pool_key=pool_key)
+        return {
+            "scope_key": self.config.backend,
+            "state": "unknown" if self.last_quota is None else "fresh",
+            "known": self.last_quota is not None,
+            "stale": False,
+            "exhausted": False,
+            "exhausted_pools": [],
+            "age_sec": None,
+            "refreshing": False,
+            "refresh_pending": False,
+            "in_cooldown": False,
+            "cooldown_remaining_sec": 0.0,
+            "last_error": "",
+        }
+
+    def get_readiness_snapshot(self) -> dict:
+        """区分进程存活、QQ 连接、模型可用与配额未知四类状态，禁止提前伪造就绪。"""
+        model_usable = self.is_model_usable()
+        quota_st = self.get_quota_status_snapshot()
+        qq_required = bool(self._qq_mode)
+        chat_ready = bool(
+            self._started
+            and self._startup_complete
+            and model_usable
+            and (self.qq_ready or not qq_required)
+        )
+        return {
+            "process_alive": True,
+            "hub_started": bool(self._started),
+            "startup_complete": bool(self._startup_complete),
+            "qq_required": qq_required,
+            "qq_connected": bool(self.qq_ready),
+            "model_usable": model_usable,
+            "chat_ready": chat_ready,
+            "backend_error": self._backend_error,
+            "quota_state": quota_st["state"],
+            "quota_known": bool(quota_st["known"]),
+            "quota_refreshing": bool(quota_st["refreshing"]),
+            "quota_in_cooldown": bool(quota_st["in_cooldown"]),
+            "quota_last_error": str(quota_st.get("last_error") or ""),
+        }
+
     def _cancel_startup_quota_retry(self) -> None:
+        self._startup_quota_gen += 1
         task = self._startup_quota_retry_task
         self._startup_quota_retry_task = None
         if task is not None and not task.done():
             task.cancel()
 
+    def _trigger_idle_quota_refresh(self) -> asyncio.Task[QuotaSnapshot] | None:
+        """通过后端单飞通道在空闲窗口刷新配额（启动、定时与延迟刷新统一汇流）。"""
+        if not self._started or self.is_chat_busy():
+            return None
+        if hasattr(self.backend, "start_background_quota_refresh"):
+            task = self.backend.start_background_quota_refresh(is_busy=self.is_chat_busy)
+            if task is not None:
+                def _sync_snap(t: asyncio.Task[QuotaSnapshot]) -> None:
+                    if not t.cancelled() and t.exception() is None:
+                        snap = t.result()
+                        if snap is not None:
+                            self.last_quota = snap
+                task.add_done_callback(_sync_snap)
+            return task
+        guard = getattr(self.backend, "quota_guard", None)
+        if guard is not None and hasattr(guard, "in_failure_cooldown") and guard.in_failure_cooldown():
+            return None
+        return None
+
     def _schedule_startup_quota_retry(self, delays: tuple[float, ...] = (15.0, 45.0)) -> None:
-        """启动预热查配额失败时，在系统空闲后后台自动补刷，避免控制台长时间无配额数据。"""
+        """将启动期非必要额度查询移至空闲阶段后台执行，严格遵守单飞与失败冷却。"""
+        if not delays:
+            return
         if self._startup_quota_retry_task is not None and not self._startup_quota_retry_task.done():
             return
+
+        self._startup_quota_gen += 1
+        gen = self._startup_quota_gen
 
         async def _retry() -> None:
             try:
                 for delay in delays:
-                    if not self._started or self.last_quota is not None:
+                    if self._startup_quota_gen != gen or not self._started or self.last_quota is not None:
                         return
                     if delay > 0:
                         await asyncio.sleep(delay)
-                    if not self._started or self.last_quota is not None:
+                    if self._startup_quota_gen != gen or not self._started or self.last_quota is not None:
                         return
-                    # 若此时正在处理对话则避让，绝不与推理并发抢占内存
-                    if self.limiter.lock.locked():
+                    # 聊天忙碌时主动避让，不与推理并发抢占内存
+                    if self.is_chat_busy():
                         continue
-                    try:
-                        _, snap = await self.backend.check_quota(force=True)
-                        self.last_quota = snap
-                        print(f"Startup quota retry ok: {snap.raw_summary}", flush=True)
+                    guard = getattr(self.backend, "quota_guard", None)
+                    if guard is not None and hasattr(guard, "in_failure_cooldown") and guard.in_failure_cooldown():
                         return
+                    try:
+                        if hasattr(self.backend, "start_background_quota_refresh"):
+                            task = self._trigger_idle_quota_refresh()
+                            if task is None:
+                                continue
+                            snap = await asyncio.shield(task)
+                        else:
+                            _, snap = await self.backend.check_quota(force=True)
+                        if self._startup_quota_gen != gen or not self._started:
+                            return
+                        if snap is not None:
+                            self.last_quota = snap
+                            print(f"Startup quota retry ok: {snap.raw_summary}", flush=True)
+                            return
                     except asyncio.CancelledError:
-                        raise
+                        # 被真实对话抢占让出时，交由对话结束后的延迟空闲刷新接管，不视为失败
+                        return
                     except Exception as err:
                         print(
                             f"Startup quota retry deferred ({self.config.backend}): {type(err).__name__}: {err}",
@@ -290,7 +404,8 @@ class RuntimeHub:
             except asyncio.CancelledError:
                 raise
             finally:
-                self._startup_quota_retry_task = None
+                if self._startup_quota_gen == gen and self._startup_quota_retry_task is asyncio.current_task():
+                    self._startup_quota_retry_task = None
 
         try:
             loop = asyncio.get_running_loop()
@@ -302,6 +417,9 @@ class RuntimeHub:
         if self._started:
             return
         self._started = True
+        self._startup_complete = False
+        self._backend_ready = False
+        self._backend_error = ""
         self.qq_health.start()
         try:
             self.store.sync_special_days_from_memories()
@@ -310,16 +428,17 @@ class RuntimeHub:
         if warmup_backend:
             try:
                 await self.backend.start()
+                self._backend_ready = True
+                self._backend_error = ""
             except Exception as err:
+                self._backend_ready = False
+                self._backend_error = f"{type(err).__name__}: {err}"[:200]
                 print(f"Backend start deferred ({self.config.backend}): {err}", flush=True)
-            try:
-                _, snap = await self.backend.check_quota(force=True)
-                self.last_quota = snap
-            except Exception as err:
-                print(f"Backend warmup deferred ({self.config.backend}): {err}", flush=True)
-                self._schedule_startup_quota_retry(delays=quota_retry_delays)
+            # 非必要额度查询移出启动关键路径，交由空闲阶段单飞刷新，绝不阻塞 QQ READY
+            self._schedule_startup_quota_retry(delays=quota_retry_delays)
             self._schedule_integration_refresh(delay_sec=2.0)
             self._start_lifecycle_watcher()
+        self._startup_complete = True
 
     def _schedule_integration_refresh(self, *, delay_sec: float = 2.0) -> None:
         """启动后异步预热已启用的第三方集成状态缓存，绝不阻塞启动。"""
@@ -345,6 +464,8 @@ class RuntimeHub:
 
     async def close(self) -> None:
         self._started = False
+        self._startup_complete = False
+        self._backend_ready = False
         self.qq_health.stop()
         self._cancel_startup_quota_retry()
         if self._vector_sync_task is not None and not self._vector_sync_task.done():
@@ -406,7 +527,7 @@ class RuntimeHub:
         except Exception as err:
             logger.warning("后台巡检聊天派发盯梢任务跳过: %s", err)
         if (ts - self._last_catalog_refresh) >= 21600.0 and isinstance(self.backend, AgyAcpBackend):
-            if self._started and not self.limiter.lock.locked():
+            if self._started and not self.is_chat_busy():
                 self._last_catalog_refresh = ts
                 try:
                     refreshed = await self.backend.refresh_catalog()
@@ -414,6 +535,10 @@ class RuntimeHub:
                         self.agy_model_catalog = filter_and_sort_models(refreshed)
                 except Exception as err:
                     logger.debug("后台刷新 ACP 模型目录跳过: %s", err)
+        if self._started and not self.is_chat_busy() and isinstance(self.backend, AgyAcpBackend):
+            q_st = self.backend.quota_guard.status()
+            if (not q_st["known"] or q_st["stale"]) and not q_st["in_cooldown"] and not q_st["refreshing"]:
+                self._trigger_idle_quota_refresh()
         async with self._lifecycle_lock:
             if not self._started or self.limiter.lock.locked():
                 return
@@ -1268,7 +1393,6 @@ class RuntimeHub:
             new_backend = self._build_backend(backend_name)
             try:
                 await new_backend.start()
-                _, snap = await new_backend.check_quota(force=True)
                 self.config.save_persisted_settings()
             except Exception:
                 # 切换失败时回滚配置
@@ -1277,25 +1401,30 @@ class RuntimeHub:
                 self.config.codex_effort = old_codex
                 await new_backend.close()
                 raise
+            self._cancel_startup_quota_retry()
             self.backend = new_backend
-            self.last_quota = snap
+            self._backend_ready = True
+            self._backend_error = ""
+            self.last_quota = None
             self._model_cooldowns.clear()
             await old_backend.close()
+            self._schedule_startup_quota_retry(delays=(1.0,))
             return self.get_status_snapshot()
 
     async def refresh_quota(self) -> QuotaSnapshot:
-        async with self.limiter.lock:
-            _, snap = await self.backend.check_quota(force=True)
-            self.last_quota = snap
-            if isinstance(self.backend, AgyAcpBackend):
-                try:
-                    refreshed = await self.backend.refresh_catalog()
-                    if refreshed:
-                        self.agy_model_catalog = filter_and_sort_models(refreshed)
-                        self._last_catalog_refresh = time.time()
-                except Exception:
-                    pass
-            return snap
+        _, snap = await self.backend.check_quota(force=True)
+        if snap is None:
+            raise RuntimeError("配额查询未返回有效快照")
+        self.last_quota = snap
+        if isinstance(self.backend, AgyAcpBackend) and not self.is_chat_busy():
+            try:
+                refreshed = await self.backend.refresh_catalog()
+                if refreshed:
+                    self.agy_model_catalog = filter_and_sort_models(refreshed)
+                    self._last_catalog_refresh = time.time()
+            except Exception:
+                pass
+        return snap
 
     async def reset_sessions(self, scope_key: str = "") -> None:
         async with self.limiter.lock:
@@ -2504,12 +2633,12 @@ class RuntimeHub:
 
     def _build_candidate_models(
         self,
-        quota_snap: QuotaSnapshot,
+        quota_snap: QuotaSnapshot | None,
         *,
         primary_override: str = "",
         now: float | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        """按「动态首选 -> 主模型 -> 备选1 -> 保底」构造本轮尝试队列，自动跳过缺额度池并把短熔断模型后置。"""
+        """按「动态首选 -> 主模型 -> 备选1 -> 保底」构造本轮尝试队列，自动跳过明确 0% 耗尽池并把短熔断模型后置。"""
         base_primary = self.config.agy_model
         primary = (primary_override or base_primary).strip() or base_primary
         if self.config.backend != "agy_acp":
@@ -2537,7 +2666,7 @@ class RuntimeHub:
         depleted_models: list[str] = []
         for mid in raw_chain:
             pool_key = pool_key_for_model(mid)
-            if guard is not None and hasattr(guard, "is_pool_healthy"):
+            if quota_snap is not None and guard is not None and hasattr(guard, "is_pool_healthy"):
                 if not guard.is_pool_healthy(quota_snap, pool_key):
                     skip_reasons[mid] = f"{pool_key} 额度池已耗尽"
                     depleted_models.append(mid)
@@ -2843,6 +2972,8 @@ class RuntimeHub:
         user_recorded = False
         late_failure = None
         backend_scope = None
+        self._active_chat_requests += 1
+        self.yield_background_quota_refresh()
         try:
             async with self.limiter.lock, capture_calls(trace):
                 queue_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -2893,12 +3024,15 @@ class RuntimeHub:
                 try:
                     if not self.limiter.try_acquire():
                         raise RuntimeError("已达每小时请求硬上限，请稍后再试。")
+                    quota_started = time.perf_counter()
                     with measure_stage("quota_wait"):
                         if isinstance(self.backend, AgyAcpBackend):
                             healthy, snap = await self.backend.check_quota(defer_refresh=True)
                         else:
                             healthy, snap = await self.backend.check_quota()
-                    self.last_quota = snap
+                    trace["quota_ms"] = round((time.perf_counter() - quota_started) * 1000, 1)
+                    if snap is not None:
+                        self.last_quota = snap
 
                     candidates_models, skip_reasons = [self.current_model_label()], {}
 
@@ -3541,6 +3675,8 @@ class RuntimeHub:
                                 if len(self._prompt_scopes) > 128:
                                     self._prompt_scopes.pop(next(iter(self._prompt_scopes)))
                             self._model_cooldowns.pop(cand_model, None)
+                            self._backend_ready = True
+                            self._backend_error = ""
                             routed_reason = cur_reason if cand_model != primary_model else ""
                             break
                         except Exception as model_err:
@@ -4110,10 +4246,11 @@ class RuntimeHub:
                 late_failure(err)
             raise
         finally:
-            if isinstance(self.backend, AgyAcpBackend):
+            self._active_chat_requests = max(0, self._active_chat_requests - 1)
+            if isinstance(self.backend, AgyAcpBackend) and not self.is_chat_busy():
                 self.backend.schedule_deferred_quota_refresh(
                     delay_sec=4.0,
-                    is_busy=self.limiter.lock.locked,
+                    is_busy=self.is_chat_busy,
                 )
             if persist_turns:
                 self.schedule_vector_sync(delay_sec=3.0)
@@ -4173,6 +4310,8 @@ class RuntimeHub:
             "cognition_mood": self.life.get_snapshot(bot_tz=self.config.bot_timezone)["mood_label"],
             "strict_tos_mode": self.config.strict_tos_mode,
             "quota": quota_dict,
+            "quota_status": self.get_quota_status_snapshot(),
+            "readiness": self.get_readiness_snapshot(),
             "stickers_total": len(stickers_all),
             "stickers_enabled": len(stickers_enabled),
             "scopes": self.console_scopes(),

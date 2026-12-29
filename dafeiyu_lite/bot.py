@@ -137,6 +137,7 @@ class DafeiyuLiteClient(botpy.Client):
     def __init__(self, hub: RuntimeHub, **kwargs) -> None:
         super().__init__(**kwargs)
         self.hub = hub
+        self.hub._qq_mode = True
         self.webui = WebUIServer(hub)
         self._webui_started = False
         self._inbox = QQInbox(self._dispatch_batch, on_busy=self._busy_notice)
@@ -151,24 +152,28 @@ class DafeiyuLiteClient(botpy.Client):
         self.media_token = None
 
     async def on_ready(self) -> None:
+        # 先完成必要后端初始化（不含阻塞式额度查询），再暴露 WebUI 健康端口，避免裸端口开放被误判就绪
+        if not self.hub._started:
+            await self.hub.start(warmup_backend=True)
+        self.hub.qq_ready = True
         if not self._webui_started:
-            self._webui_started = True
             port = await self.webui.start()
+            self._webui_started = True
             print(
                 f"dafeiyu-lite WebUI ready: http://{self.hub.config.webui_host}:{port}/",
                 flush=True,
             )
-            await self.hub.start(warmup_backend=True)
-        self.hub.qq_ready = True
         # 主动消息依赖账号权限与用户设置。未明确开启时只回复当前事件。
         if qq_push_authorized() and (self._festival_task is None or self._festival_task.done()):
             self._festival_task = asyncio.create_task(self._festival_proactive_loop())
         if (qq_push_authorized() and self.owner_private_openid
                 and (self._reminder_task is None or self._reminder_task.done())):
             self._reminder_task = asyncio.create_task(self._reminder_loop())
+        readiness = self.hub.get_readiness_snapshot()
         print(
             f"dafeiyu-lite QQ READY (backend={self.hub.config.backend}, "
-            f"model={self.hub.current_model_label()}, strict_tos_mode={self.hub.config.strict_tos_mode})",
+            f"model={self.hub.current_model_label()}, strict_tos_mode={self.hub.config.strict_tos_mode}, "
+            f"model_usable={readiness['model_usable']}, quota_state={readiness['quota_state']})",
             flush=True,
         )
 
@@ -628,6 +633,8 @@ class DafeiyuLiteClient(botpy.Client):
                           sender_id=item.sender_id, is_owner=item.is_owner):
             record_meeting(self.hub.store, incoming_date(getattr(item.message, "timestamp", None),
                                                        self.hub.get_user_now()[0]))
+        # 真实消息到达时立即让出后台额度查询资源，不等到合并窗口结束
+        self.hub.yield_background_quota_refresh()
         if not hasattr(self, "_inbox"):
             self._inbox = QQInbox(self._dispatch_batch, on_busy=self._busy_notice)
         cfg = self.hub.config
