@@ -773,6 +773,8 @@ class RuntimeHub:
         snap = self.self_updater.get_snapshot(settings)
         if snap["restart_pending"]:
             return {"ok": False, "error": "上次部署尚未完成重启，请检查服务状态后再同步"}
+        if snap.get("version_block") and not (push_to_github and snap.get("outbound_only")):
+            return {"ok": False, "error": snap["version_block"]}
         has_work = bool(snap["behind_count"] or (push_to_github and snap.get("ahead_count")))
         if not expected_sha or expected_sha != snap["last_remote_sha"] or not has_work:
             return {"ok": False, "error": "更新目标已变化，请重新检查远端提交"}

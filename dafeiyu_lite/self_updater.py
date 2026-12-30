@@ -363,6 +363,15 @@ def _git_blob_sha1(raw: bytes, rel_path: str, *, normalize_crlf: bool = False) -
     return hashlib.sha1(header + data).hexdigest()
 
 
+def _version_block(local: str, remote: str) -> str:
+    """提交数量不能证明版本前进。仅接受可比较的数字版本。"""
+    if not _VERSION_RE.fullmatch(local) or not _VERSION_RE.fullmatch(remote):
+        return "本地或远端版本缺失或无效，无法安全更新，请核对 VERSION"
+    if is_newer_version(local, remote):
+        return f"远端版本 v{remote} 低于当前部署版本 v{local}，无法反向更新"
+    return ""
+
+
 def _read_version_file(root: Path) -> str:
     vp = root / "VERSION"
     if vp.is_file():
@@ -689,6 +698,13 @@ class SelfUpdater:
         snap["restart_pending"] = (snap.get("last_deployed_at", 0) > self._started_at
                                    or snap["status"] in ("restart_failed", "rollback_failed"))
         snap["local_version"] = _read_version_file(self.app_root)
+        reason = _version_block(snap["local_version"], snap.get("remote_version") or "") if snap.get("last_remote_sha") else ""
+        snap["version_block"] = reason
+        snap["outbound_only"] = bool(reason and not snap["behind_count"] and snap["ahead_count"]
+                                     and _VERSION_RE.fullmatch(snap["local_version"])
+                                     and _VERSION_RE.fullmatch(snap["remote_version"]))
+        if reason and not snap["running"] and not snap["restart_pending"]:
+            snap.update(status="version_blocked", stage="version_blocked", stage_message=reason, ready_to_deploy=False)
         snap["git_available"] = bool(shutil.which("git"))
         snap["node_available"] = bool(shutil.which("node"))
         snap["backups"] = self.list_backups()
@@ -1111,7 +1127,11 @@ class SelfUpdater:
                 self._state["pending_commits"] = pending
                 self._state["last_error"] = ""
                 self._state["last_troubleshoot"] = {}
-                if behind_count and self._state.get("ready_to_deploy"):
+                reason = _version_block(self._state["local_version"], remote_ver)
+                if reason:
+                    self._state.update(status="version_blocked", stage="version_blocked",
+                                       stage_message=reason, ready_to_deploy=False, last_verify_report={})
+                elif behind_count and self._state.get("ready_to_deploy"):
                     self._state.update(status="ready_to_deploy", stage="ready_to_deploy",
                                        stage_message="已验证此提交，等待确认部署")
                 elif behind_count > 0 and ahead_count > 0:
@@ -1141,7 +1161,8 @@ class SelfUpdater:
                 self._save_state()
                 return {
                     "ok": True,
-                    "has_update": behind_count > 0,
+                    "has_update": behind_count > 0 and not reason,
+                    "version_block": reason,
                     "behind_count": behind_count,
                     "ahead_count": ahead_count,
                     "local_changed_files": local_changed_files,
@@ -1741,9 +1762,14 @@ class SelfUpdater:
                             ahead_count = 0
 
                 local_ver = _read_version_file(self.app_root)
-                local_newer_for_push = bool(allow_push and ahead_count > 0 and _VERSION_RE.fullmatch(local_ver))
-                if not _VERSION_RE.fullmatch(remote_ver) or (is_newer_version(local_ver, remote_ver) and not local_newer_for_push):
-                    raise SelfUpdateError("远端版本缺失、无效或低于当前版本，已阻止自动降级")
+                # Only a strictly outbound fast-forward can publish a newer local version.
+                local_newer_for_push = bool(allow_push and ahead_count > 0 and behind_count == 0
+                                            and _VERSION_RE.fullmatch(local_ver) and _VERSION_RE.fullmatch(remote_ver))
+                reason = _version_block(local_ver, remote_ver)
+                if reason and not local_newer_for_push:
+                    self._state.update(last_remote_sha=remote_sha, remote_version=remote_ver,
+                                       local_version=local_ver, behind_count=behind_count, ahead_count=ahead_count)
+                    raise SelfUpdateError(reason)
                 if scheduled and apply_deploy and self._auto_deploy_blocker(settings):
                     raise SelfUpdateError(self._auto_deploy_blocker(settings))
                 _iter_managed_files(self.repo_dir)
@@ -1905,6 +1931,10 @@ class SelfUpdater:
                     candidate = await asyncio.to_thread(candidate_snapshot)
                     verify = await self._verify_staging(run_unit_tests=settings.run_unit_tests)
 
+                if _read_version_file(self.app_root) != local_ver:
+                    raise SelfUpdateError("验证期间部署版本已变化，请重新检查更新")
+                if _read_version_file(self.repo_dir) != expected_ver:
+                    raise SelfUpdateError("验证期间目标版本发生变化，请重新检查更新")
                 self._state["last_verify_report"] = verify
                 if not verify["ok"]:
                     err_txt = f"上线前门禁校验未通过，已拦截本次部署：\n{verify['error_summary'][:1000]}"

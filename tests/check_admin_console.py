@@ -130,6 +130,17 @@ async def exercise(browser, server, hub, output):
         await page.goto(root + "#changelog")
         await page.wait_for_selector(".changelog-card.is-latest")
         await check_palette(page, mode, [".is-latest .changelog-card-title", ".is-latest .changelog-highlights li"])
+    # Reproduce a divergent history whose remote release is older than the running version.
+    snap = hub.get_self_updater_status()
+    snap.update(status="version_blocked", version_block="远端版本低于当前版本，无法反向更新",
+                stage_message="远端版本低于当前版本，无法反向更新", behind_count=23,
+                ahead_count=20, last_remote_sha="a"*40, remote_version="0.53.4")
+    await page.evaluate("s => renderSelfUpdaterPanel(s)", snap)
+    assert "无法反向更新" in await page.locator("#updater-panel").inner_text()
+    for action in ("deploy", "stage", "merge-and-push"):
+        assert await page.locator(f'[data-updater-action="{action}"]').is_disabled()
+    assert await page.locator('[data-updater-action="check"]').is_enabled()
+    await page.evaluate("s => renderSelfUpdaterPanel(s)", hub.get_self_updater_status())
     switch = page.locator("#updater-enabled")
     update_toggle = page.locator("#tab-changelog .updater-card .toggle-slider")
     await page.wait_for_selector("#updater-enabled:enabled")

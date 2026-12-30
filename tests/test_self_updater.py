@@ -562,6 +562,35 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             self.assertEqual(chk_after["behind_count"], 0)
             self.assertEqual(chk_after["ahead_count"], 0)
 
+    def test_remote_lower_version_overrides_commit_counts(self):
+        with tempfile.TemporaryDirectory() as td:
+            bare, author, live = _init_sample_upstream_and_live(Path(td))
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            cfg = UpdateSettings(repo_url=str(bare), auto_restart=False)
+            asyncio.run(updater.check_updates(cfg))
+            _write_lf(live / "VERSION", "0.55.2\n")
+            _write_lf(author / "VERSION", "0.53.4\n")
+            _git(["commit", "-am", "older release with new commit"], author)
+            _git(["push", "origin", "main"], author)
+            result = asyncio.run(updater.check_updates(cfg))
+            self.assertTrue(result["ok"], result)
+            self.assertGreater(result["behind_count"], 0)
+            self.assertGreater(result["ahead_count"], 0)
+            self.assertFalse(result["has_update"])
+            self.assertIn("无法反向更新", result["version_block"])
+            self.assertEqual(updater.get_snapshot(cfg)["status"], "version_blocked")
+            for deploy, push in [(False, False), (True, False), (True, True)]:
+                res = asyncio.run(updater.run_update(cfg, apply_deploy=deploy, push_to_github=push))
+                self.assertFalse(res["ok"])
+                self.assertIn("低于", res["error"])
+            self.assertEqual((live / "VERSION").read_text().strip(), "0.55.2")
+            _write_lf(author / "VERSION", "0.55.3\n")
+            _git(["commit", "-am", "new release"], author)
+            _git(["push", "origin", "main"], author)
+            fresh = asyncio.run(updater.check_updates(cfg))
+            self.assertTrue(fresh["has_update"])
+            self.assertFalse(fresh["version_block"])
+
     def test_local_only_update_and_secret_push_guard(self):
         with tempfile.TemporaryDirectory() as td:
             bare, author, live = _init_sample_upstream_and_live(Path(td))

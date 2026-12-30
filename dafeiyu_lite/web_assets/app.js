@@ -6704,6 +6704,7 @@ function renderSelfUpdaterPanel(snap) {
     checking: ['检查中…', 'gemini'],
     up_to_date: ['已是最新', 'ok'],
     local_ahead: [`本地领先 ${localFiles.length || ahead} 项`, 'warn'],
+    version_blocked: [snap.version_block?.includes('低于') ? '无法反向更新' : '版本不可用', 'warn'],
     update_available: [ahead > 0 ? `双向待合并（↑${localFiles.length || ahead} / ↓${behind}）` : `有 ${behind} 条新提交`, 'warn'],
     running: ['自动合并中…', 'gemini'],
     pushing: ['推送至 GitHub 中…', 'gemini'],
@@ -6718,8 +6719,8 @@ function renderSelfUpdaterPanel(snap) {
   };
   const [stLabel, stCls] = snap.enabled ? (statusMap[st] || [st, '']) : ['已关闭', ''];
   const disabled = running || !snap.enabled || !snap.git_available;
-  const canDeploy = !disabled && !snap.restart_pending && behind > 0 && !!snap.last_remote_sha;
-  const canPush = !disabled && !snap.restart_pending && ahead > 0 && !!snap.last_remote_sha;
+  const canDeploy = !disabled && !snap.version_block && !snap.restart_pending && behind > 0 && !!snap.last_remote_sha;
+  const canPush = !disabled && (!snap.version_block || snap.outbound_only) && !snap.restart_pending && ahead > 0 && !!snap.last_remote_sha;
   const reason = snap.restart_pending && !running ? '请先完成服务重启并确认运行状态，再继续部署。'
     : snap.enabled && snap.sync_mode === 'auto' ? snap.auto_deploy_blocker : '';
   const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'lijial74-sudo/-';
@@ -6728,10 +6729,10 @@ function renderSelfUpdaterPanel(snap) {
   const remoteVer = snap.remote_version || '';
   const stageText = !snap.enabled ? '同步已暂停' : (snap.stage_message || '可以检查更新');
   const remoteSha = (snap.last_remote_sha || '').slice(0, 8);
-  const deployBtnLabel = snap.ready_to_deploy ? '确认部署' : '验证并部署';
+  const deployBtnLabel = snap.version_block ? '版本受限' : snap.ready_to_deploy ? '确认部署' : '验证并部署';
 
   const pending = Array.isArray(snap.pending_commits) ? snap.pending_commits : [];
-  const pendingHtml = pending.length ? `
+  const pendingHtml = !snap.version_block && pending.length ? `
     <div class="updater-subblock">
       <div class="updater-subhead">待合入上游提交（${behind || pending.length} 条）</div>
       <ul class="updater-commits-list">
@@ -6849,7 +6850,7 @@ function renderSelfUpdaterPanel(snap) {
       <div class="updater-kv"><span>上次检查</span><strong>${esc(formatUpdaterTs(snap.last_checked_at))}</strong></div>
       <div class="updater-kv"><span>环境依赖</span><strong>${snap.git_available ? 'git 正常' : '缺少 git'} · ${snap.node_available ? 'node 正常' : '无 node'}</strong></div>
     </div>
-    <div class="updater-stage-bar ${running ? 'is-running' : (snap.last_error ? 'is-error' : '')}">
+    <div class="updater-stage-bar ${running ? 'is-running' : (snap.last_error || snap.version_block ? 'is-error' : '')}">
       <span>${esc(stageText)}</span>
     </div>
     ${reason ? `<div class="updater-hint">${esc(reason)}</div>` : ''}
@@ -6904,7 +6905,9 @@ async function handleSelfUpdaterAction(action, btnEl) {
       showToast('正在重置更新缓存并重新连接 GitHub…', 'info');
       const res = await api('/api/self-updater/reset-staging', { method: 'POST' });
       if (res.status) renderSelfUpdaterPanel(res.status);
-      if (res.has_update) {
+      if (res.version_block) {
+        showToast(res.version_block, 'err');
+      } else if (res.has_update) {
         showToast(`基线已重置，检测到 ${res.behind_count} 条新提交（远端 v${res.remote_version || '?'}）`, 'ok');
       } else {
         showToast('更新缓存已重置，当前代码已是最新版本', 'ok');
@@ -6915,7 +6918,9 @@ async function handleSelfUpdaterAction(action, btnEl) {
       showToast('正在连接 GitHub 检查仓库提交…', 'info');
       const res = await api('/api/self-updater/check', { method: 'POST' });
       if (res.status) renderSelfUpdaterPanel(res.status);
-      if (res.has_update) {
+      if (res.version_block) {
+        showToast(res.version_block, 'err');
+      } else if (res.has_update) {
         showToast(`发现 ${res.behind_count} 条新提交（远端 v${res.remote_version || '?'}）`, 'ok');
       } else {
         showToast('当前代码已是仓库最新版本', 'ok');
