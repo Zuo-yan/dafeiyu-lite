@@ -85,7 +85,14 @@ async def check_reader(page):
 
 async def check_life(page):
     await page.goto(page.url.split("#")[0] + "#cognition")
-    await page.locator('.life-tl-item').first.wait_for()
+    # The phone layout intentionally hides earlier slots until expanded.
+    await page.locator('.life-tl-item:visible').first.wait_for()
+    expand = page.locator('#timeline-expand')
+    if await expand.is_visible():
+        await page.locator('.life-tl-item.is-now').wait_for()
+        await expand.click()
+        await page.locator('.life-tl-item').first.wait_for()
+        await expand.click()
     for key in ("impression", "address", "tuning", "today"):
         await page.locator(f'[data-section="{key}"]').click()
         await page.locator(f'#tab-cognition [data-panel="{key}"]').wait_for()
