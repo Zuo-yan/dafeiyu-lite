@@ -1,4 +1,4 @@
-"""Instance-wide, one-time 2027 New Year invitation, independent of browser storage."""
+"""Per-visitor, per-browser one-time 2027 New Year invitation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-SEEN_FILENAME = "new-year-2027.seen"
+SEEN_COOKIE = "dfy_new_year_2027_seen"
+SEEN_COOKIE_VALUE = "1"
+SEEN_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
 SOUNDTRACK_FILENAME = "new_year_2027.mp3"
 
 
@@ -24,35 +26,47 @@ def eligible(now: datetime | None = None) -> bool:
     return dt.year == 2027
 
 
-def pending(runtime: Path | None, now: datetime | None = None) -> bool:
-    """Return True iff 2027 is active in Asia/Shanghai and this instance has not yet claimed the invitation."""
-    if runtime is None:
-        return False
-    return eligible(now) and not (runtime / SEEN_FILENAME).exists()
+def has_seen_cookie(request: web.Request | None) -> bool:
+    """Return True iff the requesting browser already carries the 2027 seen cookie."""
+    return bool(request is not None and request.cookies.get(SEEN_COOKIE) == SEEN_COOKIE_VALUE)
 
 
-def claim(runtime: Path | None, now: datetime | None = None) -> bool:
-    """Atomically claim the instance-wide 2027 New Year invitation once across concurrent clients."""
-    if runtime is None or not eligible(now):
-        return False
-    runtime.mkdir(parents=True, exist_ok=True)
-    try:
-        (runtime / SEEN_FILENAME).touch(mode=0o600, exist_ok=False)
-    except FileExistsError:
-        return False
-    return True
+def pending(request: web.Request | None = None, now: datetime | None = None) -> bool:
+    """Return True iff 2027 is active in Asia/Shanghai and this browser has not yet claimed the invitation."""
+    return eligible(now) and not has_seen_cookie(request)
 
 
-def register(app: web.Application, runtime: Path | None, assets: Path) -> None:
-    """Register the New Year claim and soundtrack endpoints on the WebUI aiohttp app."""
+def _is_secure_request(request: web.Request) -> bool:
+    forwarded_proto = request.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+    return bool(
+        request.secure
+        or request.headers.get("X-Dafeiyu-Public") == "1"
+        or forwarded_proto == "https"
+    )
+
+
+def register(app: web.Application, assets: Path) -> None:
+    """Register the per-visitor New Year claim and soundtrack endpoints on the WebUI aiohttp app."""
 
     async def take(request: web.Request) -> web.Response:
         if request.headers.get("X-New-Year") != "2027":
             raise web.HTTPBadRequest(text="invalid header")
-        return web.json_response(
-            {"claimed": claim(runtime)},
-            headers={"Cache-Control": "no-store"},
+        claimed = pending(request)
+        response = web.json_response(
+            {"claimed": claimed},
+            headers={"Cache-Control": "no-store", "Vary": "Cookie"},
         )
+        if claimed:
+            response.set_cookie(
+                SEEN_COOKIE,
+                SEEN_COOKIE_VALUE,
+                max_age=SEEN_COOKIE_MAX_AGE,
+                path="/",
+                httponly=True,
+                samesite="Lax",
+                secure=_is_secure_request(request),
+            )
+        return response
 
     async def soundtrack(_request: web.Request) -> web.StreamResponse:
         audio = assets / SOUNDTRACK_FILENAME

@@ -1,9 +1,8 @@
-"""Unit and HTTP API tests for the 2027 New Year easter egg."""
+"""Unit and HTTP API tests for the per-visitor 2027 New Year easter egg."""
 
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 import shutil
@@ -31,83 +30,102 @@ class NewYearTests(unittest.TestCase):
         ):
             self.assertEqual(new_year.eligible(datetime.fromisoformat(stamp)), expected)
 
-    def test_pending_and_atomic_claim(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp) / "nested-runtime"
-            with patch.object(new_year, "eligible", return_value=False):
-                self.assertFalse(new_year.pending(folder))
-                self.assertFalse(new_year.claim(folder))
-                self.assertFalse(folder.exists())
-
-            with patch.object(new_year, "eligible", return_value=True):
-                self.assertTrue(new_year.pending(folder))
-                with ThreadPoolExecutor(max_workers=8) as pool:
-                    results = list(pool.map(new_year.claim, [folder] * 16))
-                self.assertEqual(sum(results), 1)
-                self.assertTrue((folder / new_year.SEEN_FILENAME).is_file())
-                self.assertFalse(new_year.pending(folder))
-                self.assertFalse(new_year.claim(folder))
-
-    def test_missing_runtime_dir_returns_false(self) -> None:
-        with patch.object(new_year, "eligible", return_value=True):
-            self.assertFalse(new_year.pending(None))
-            self.assertFalse(new_year.claim(None))
-
+    def test_register_endpoints_per_visitor_and_cookie_flags(self) -> None:
         async def run() -> None:
-            app = web.Application()
-            new_year.register(app, None, ASSETS_DIR)
-            async with TestClient(TestServer(app)) as client:
-                with patch.object(new_year, "eligible", return_value=True):
-                    resp = await client.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
-                    self.assertEqual(resp.status, 200)
-                    self.assertEqual(await resp.json(), {"claimed": False})
+            with tempfile.TemporaryDirectory() as tmp:
+                assets = Path(tmp) / "assets"
+                assets.mkdir()
+
+                app = web.Application()
+                new_year.register(app, assets)
+                server = TestServer(app)
+                await server.start_server()
+                try:
+                    async with (
+                        TestClient(server) as client1,
+                        TestClient(server) as client2,
+                        TestClient(server) as pub_client,
+                        TestClient(server) as fwd_client,
+                    ):
+                        # Missing header -> 400
+                        res = await client1.post("/api/new-year/claim")
+                        self.assertEqual(res.status, 400)
+
+                        # Missing soundtrack -> clean 404
+                        res = await client1.get("/api/new-year/music")
+                        self.assertEqual(res.status, 404)
+
+                        # Present soundtrack -> 200 + private cache
+                        (assets / new_year.SOUNDTRACK_FILENAME).write_bytes(b"ID3fake-mp3")
+                        res = await client1.get("/api/new-year/music")
+                        self.assertEqual(res.status, 200)
+                        self.assertEqual(res.headers.get("Cache-Control"), "private, max-age=86400")
+                        self.assertEqual(await res.read(), b"ID3fake-mp3")
+
+                        # Outside 2027 -> claimed=False, no cookie set
+                        with patch.object(new_year, "eligible", return_value=False):
+                            r0 = await client1.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
+                            self.assertEqual(r0.status, 200)
+                            self.assertEqual(r0.headers.get("Cache-Control"), "no-store")
+                            self.assertEqual(r0.headers.get("Vary"), "Cookie")
+                            self.assertEqual(await r0.json(), {"claimed": False})
+                            self.assertNotIn(new_year.SEEN_COOKIE, r0.cookies)
+
+                        # Inside 2027: Client 1 claims once and receives HttpOnly SameSite=Lax cookie
+                        with patch.object(new_year, "eligible", return_value=True):
+                            r1 = await client1.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
+                            self.assertEqual(r1.status, 200)
+                            self.assertEqual(r1.headers.get("Cache-Control"), "no-store")
+                            self.assertEqual(r1.headers.get("Vary"), "Cookie")
+                            self.assertEqual(await r1.json(), {"claimed": True})
+                            cookie = r1.cookies.get(new_year.SEEN_COOKIE)
+                            self.assertIsNotNone(cookie)
+                            self.assertEqual(cookie.value, new_year.SEEN_COOKIE_VALUE)
+                            self.assertTrue(cookie["httponly"])
+                            self.assertEqual(cookie["samesite"], "Lax")
+                            self.assertFalse(bool(cookie["secure"]))
+
+                            # Client 1 repeat -> False
+                            r1_repeat = await client1.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
+                            self.assertEqual(r1_repeat.status, 200)
+                            self.assertEqual(await r1_repeat.json(), {"claimed": False})
+
+                            # Client 2 (independent browser / cookie jar) on the SAME server -> STILL True!
+                            r2 = await client2.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
+                            self.assertEqual(r2.status, 200)
+                            self.assertEqual(await r2.json(), {"claimed": True})
+                            r2_repeat = await client2.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
+                            self.assertEqual(r2_repeat.status, 200)
+                            self.assertEqual(await r2_repeat.json(), {"claimed": False})
+
+                            # Public / HTTPS proxy header -> Secure cookie attribute enabled
+                            rp = await pub_client.post(
+                                "/api/new-year/claim",
+                                headers={"X-New-Year": "2027", "X-Dafeiyu-Public": "1"},
+                            )
+                            self.assertEqual(await rp.json(), {"claimed": True})
+                            self.assertTrue(bool(rp.cookies[new_year.SEEN_COOKIE]["secure"]))
+
+                            rf = await fwd_client.post(
+                                "/api/new-year/claim",
+                                headers={"X-New-Year": "2027", "X-Forwarded-Proto": "https, http"},
+                            )
+                            self.assertEqual(await rf.json(), {"claimed": True})
+                            self.assertTrue(bool(rf.cookies[new_year.SEEN_COOKIE]["secure"]))
+                finally:
+                    await server.close()
 
         asyncio.run(run())
 
-    def test_register_endpoints_and_404_when_missing_audio(self) -> None:
+    def test_webui_status_ignores_legacy_seen_file_and_isolates_visitors(self) -> None:
         async def run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 runtime = root / "runtime"
-                assets = root / "assets"
-                assets.mkdir()
+                runtime.mkdir(parents=True, exist_ok=True)
+                # Leftover global seen file from v0.56.0 must NOT block any visitor
+                (runtime / "new-year-2027.seen").touch()
 
-                app = web.Application()
-                new_year.register(app, runtime, assets)
-
-                async with TestClient(TestServer(app)) as client:
-                    # Missing header -> 400
-                    res = await client.post("/api/new-year/claim")
-                    self.assertEqual(res.status, 400)
-
-                    # Missing soundtrack -> clean 404
-                    res = await client.get("/api/new-year/music")
-                    self.assertEqual(res.status, 404)
-
-                    # Present soundtrack -> 200 + private cache
-                    (assets / new_year.SOUNDTRACK_FILENAME).write_bytes(b"ID3fake-mp3")
-                    res = await client.get("/api/new-year/music")
-                    self.assertEqual(res.status, 200)
-                    self.assertEqual(res.headers.get("Cache-Control"), "private, max-age=86400")
-                    self.assertEqual(await res.read(), b"ID3fake-mp3")
-
-                    # Claim succeeds once in 2027 with Cache-Control: no-store
-                    with patch.object(new_year, "eligible", return_value=True):
-                        r1 = await client.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
-                        self.assertEqual(r1.status, 200)
-                        self.assertEqual(r1.headers.get("Cache-Control"), "no-store")
-                        self.assertEqual(await r1.json(), {"claimed": True})
-
-                        r2 = await client.post("/api/new-year/claim", headers={"X-New-Year": "2027"})
-                        self.assertEqual(r2.status, 200)
-                        self.assertEqual(await r2.json(), {"claimed": False})
-
-        asyncio.run(run())
-
-    def test_webui_status_and_assets_integration(self) -> None:
-        async def run() -> None:
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
                 persona = root / "persona_v2.md"
                 src = AppConfig().persona_path
                 if not src.is_file():
@@ -115,39 +133,58 @@ class NewYearTests(unittest.TestCase):
                 shutil.copy2(src, persona)
                 cfg = AppConfig(
                     db_path=root / "db.sqlite3",
-                    runtime_dir=root / "runtime",
-                    settings_path=root / "runtime" / "settings.json",
+                    runtime_dir=runtime,
+                    settings_path=runtime / "settings.json",
                     persona_path=persona,
                     stickers_dir=root / "stickers",
                 )
                 hub = RuntimeHub(cfg)
-                server = WebUIServer(hub)
+                server_obj = WebUIServer(hub)
+                test_server = TestServer(server_obj.app)
+                await test_server.start_server()
                 try:
-                    async with TestClient(TestServer(server.app)) as client:
+                    async with TestClient(test_server) as visitor_a, TestClient(test_server) as visitor_b:
                         # Static lazy assets & bundled mp3 are served cleanly
                         for path in ("/assets/new_year.js", "/assets/new_year.css", "/api/new-year/music"):
-                            resp = await client.get(path)
+                            resp = await visitor_a.get(path)
                             self.assertEqual(resp.status, 200, path)
 
-                        # Status exposes new_year_2027=False outside 2027
+                        # Status exposes no-store + Vary: Cookie + False outside 2027
                         with patch.object(new_year, "eligible", return_value=False):
-                            st = await (await client.get("/api/status")).json()
+                            sr = await visitor_a.get("/api/status")
+                            self.assertEqual(sr.headers.get("Cache-Control"), "no-store")
+                            self.assertEqual(sr.headers.get("Vary"), "Cookie")
+                            st = await sr.json()
                             self.assertFalse(st["new_year_2027"])
 
-                        # Status flips from True to False once claimed in 2027
+                        # In 2027: Visitor A sees True -> claims -> Visitor A sees False
                         with patch.object(new_year, "eligible", return_value=True):
-                            st1 = await (await client.get("/api/status")).json()
-                            self.assertTrue(st1["new_year_2027"])
+                            st_a1 = await (await visitor_a.get("/api/status")).json()
+                            self.assertTrue(st_a1["new_year_2027"])
 
-                            claim_resp = await client.post(
+                            claim_a = await visitor_a.post(
                                 "/api/new-year/claim",
                                 headers={"X-New-Year": "2027"},
                             )
-                            self.assertEqual(await claim_resp.json(), {"claimed": True})
+                            self.assertEqual(await claim_a.json(), {"claimed": True})
 
-                            st2 = await (await client.get("/api/status")).json()
-                            self.assertFalse(st2["new_year_2027"])
+                            st_a2 = await (await visitor_a.get("/api/status")).json()
+                            self.assertFalse(st_a2["new_year_2027"])
+
+                            # Visitor B on the SAME server STILL sees True -> claims -> sees False
+                            st_b1 = await (await visitor_b.get("/api/status")).json()
+                            self.assertTrue(st_b1["new_year_2027"])
+
+                            claim_b = await visitor_b.post(
+                                "/api/new-year/claim",
+                                headers={"X-New-Year": "2027"},
+                            )
+                            self.assertEqual(await claim_b.json(), {"claimed": True})
+
+                            st_b2 = await (await visitor_b.get("/api/status")).json()
+                            self.assertFalse(st_b2["new_year_2027"])
                 finally:
+                    await test_server.close()
                     await hub.close()
 
         asyncio.run(run())

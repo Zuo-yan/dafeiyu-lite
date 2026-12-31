@@ -1,9 +1,8 @@
-"""Playwright E2E checks for the 2027 New Year easter egg (lazy load, triggers, perf, restore, mobile)."""
+"""Playwright E2E checks for the 2027 New Year easter egg (lazy load, per-visitor triggers, perf, restore, mobile)."""
 
 from __future__ import annotations
 
 from pathlib import Path
-import sys
 from unittest.mock import patch
 
 from aiohttp.test_utils import TestServer
@@ -56,37 +55,75 @@ async def exercise(browser, server: TestServer, hub, _output) -> None:
         finally:
             await ctx.close()
 
-    # 2. Beijing 2027 first-open invite, atomic claim, and zero repeat on reload
+    # 2. Beijing 2027 multi-visitor first-open invite (per-browser cookie + localStorage dedup)
     with patch.object(new_year, "eligible", return_value=True):
-        ctx = await browser.new_context(viewport={"width": 1360, "height": 900})
+        # Even if a legacy seen file exists on disk, neither visitor is blocked
+        (hub.config.runtime_dir / "new-year-2027.seen").touch()
+
+        ctx_a = await browser.new_context(viewport={"width": 1360, "height": 900})
+        ctx_b = await browser.new_context(viewport={"width": 1360, "height": 900})
         try:
-            page = await ctx.new_page()
-            page.set_default_timeout(12000)
-            attach_guards(page)
+            page_a = await ctx_a.new_page()
+            page_a.set_default_timeout(12000)
+            attach_guards(page_a)
 
-            await page.goto(base + "/#overview")
-            invite = page.locator("#new-year-invite")
-            await invite.wait_for(state="visible")
-            invite_text = await invite.inner_text()
+            await page_a.goto(base + "/#overview")
+            invite_a = page_a.locator("#new-year-invite")
+            await invite_a.wait_for(state="visible")
+            invite_text = await invite_a.inner_text()
             assert "新年快乐" in invite_text and "43 秒" in invite_text, invite_text
-            assert (hub.config.runtime_dir / new_year.SEEN_FILENAME).is_file()
 
-            # Click "有声播放" from invite banner, verify playback starts, then skip and verify no repeat on reload
-            await invite.locator('[data-ny-action="play"]').click()
-            await invite.wait_for(state="detached")
-            await page.locator("#magic #desk").wait_for(state="visible")
-            await page.locator("#magic #skip").click()
-            await page.locator("#magic").wait_for(state="detached")
+            # Click "有声播放" from invite banner, verify playback starts, then skip
+            await invite_a.locator('[data-ny-action="play"]').click()
+            await invite_a.wait_for(state="detached")
+            await page_a.locator("#magic #desk").wait_for(state="visible")
+            await page_a.locator("#magic #skip").click()
+            await page_a.locator("#magic").wait_for(state="detached")
 
-            claim_calls: list[str] = []
-            page.on("request", lambda req: claim_calls.append(req.url) if "/api/new-year/claim" in req.url else None)
-            await page.reload()
-            await page.locator("#kpi-model").wait_for()
-            await page.wait_for_timeout(400)
-            assert not claim_calls, f"Reload should not re-call claim after seen: {claim_calls}"
-            assert await page.locator("#new-year-invite").count() == 0
+            # Reload Visitor A: no re-claim and no repeat invite
+            claim_calls_a: list[str] = []
+            page_a.on(
+                "request",
+                lambda req: claim_calls_a.append(req.url) if "/api/new-year/claim" in req.url else None,
+            )
+            await page_a.reload()
+            await page_a.locator("#kpi-model").wait_for()
+            await page_a.wait_for_timeout(400)
+            assert not claim_calls_a, f"Visitor A reload should not re-call claim: {claim_calls_a}"
+            assert await page_a.locator("#new-year-invite").count() == 0
+
+            # Clear cookies on Visitor A (localStorage remains): still no re-claim and no repeat invite
+            await ctx_a.clear_cookies()
+            await page_a.reload()
+            await page_a.locator("#kpi-model").wait_for()
+            await page_a.wait_for_timeout(400)
+            assert not claim_calls_a, f"Visitor A with localStorage should not re-call claim after clearing cookies: {claim_calls_a}"
+            assert await page_a.locator("#new-year-invite").count() == 0
+
+            # Visitor B (separate browser/context/IP) on the SAME server STILL receives the invite!
+            page_b = await ctx_b.new_page()
+            page_b.set_default_timeout(12000)
+            attach_guards(page_b)
+
+            await page_b.goto(base + "/#overview")
+            invite_b = page_b.locator("#new-year-invite")
+            await invite_b.wait_for(state="visible")
+            await invite_b.locator('[data-ny-action="skip"]').click()
+            await invite_b.wait_for(state="detached")
+
+            claim_calls_b: list[str] = []
+            page_b.on(
+                "request",
+                lambda req: claim_calls_b.append(req.url) if "/api/new-year/claim" in req.url else None,
+            )
+            await page_b.reload()
+            await page_b.locator("#kpi-model").wait_for()
+            await page_b.wait_for_timeout(400)
+            assert not claim_calls_b, f"Visitor B reload should not re-call claim: {claim_calls_b}"
+            assert await page_b.locator("#new-year-invite").count() == 0
         finally:
-            await ctx.close()
+            await ctx_a.close()
+            await ctx_b.close()
 
     # 3. Manual triggers + progressive video loading + pause/scrub/skip + exact restore
     with patch.object(new_year, "eligible", return_value=False):
@@ -229,7 +266,7 @@ async def exercise(browser, server: TestServer, hub, _output) -> None:
             await ctx.close()
 
     assert not errors, errors
-    print("PASS NewYear 2027 E2E: idle zero-fetch, 2027 atomic invite, all 4 triggers, progressive clips, scrub/restore, mobile 390px dark")
+    print("PASS NewYear 2027 E2E: idle zero-fetch, multi-visitor independent invite, localStorage dedup, all 4 triggers, progressive clips, scrub/restore, mobile 390px dark")
 
 
 async def main(tmp: str) -> None:

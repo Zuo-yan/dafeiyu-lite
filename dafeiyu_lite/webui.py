@@ -276,7 +276,7 @@ class WebUIServer:
         app.router.add_post("/api/life/meeting/confirm", self._handle_confirm_meeting)
         app.router.add_post("/api/life/deployed/confirm", self._handle_confirm_deployed)
         app.router.add_post("/api/sandbox/chat", self._handle_sandbox_chat)
-        new_year.register(app, getattr(self.hub.config, "runtime_dir", None), ASSETS_DIR)
+        new_year.register(app, ASSETS_DIR)
         return app
 
     async def start(self) -> int:
@@ -337,11 +337,14 @@ class WebUIServer:
             raise web.HTTPNotFound(text="表情包文件不存在")
         return web.FileResponse(path)
 
-    async def _handle_status(self, _request: web.Request) -> web.Response:
-        return web.json_response({
-            **self.hub.get_status_snapshot(),
-            "new_year_2027": new_year.pending(getattr(self.hub.config, "runtime_dir", None)),
-        })
+    async def _handle_status(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                **self.hub.get_status_snapshot(),
+                "new_year_2027": new_year.pending(request),
+            },
+            headers={"Cache-Control": "no-store", "Vary": "Cookie"},
+        )
 
     async def _handle_switch_backend(self, request: web.Request) -> web.Response:
         body = await request.json()

@@ -78,10 +78,27 @@ const ASSET_VER_QUERY = (() => {
 
 /* ==================== 2027 新年彩蛋按需懒加载入口（闲置零资源开销） ==================== */
 window.NewYear2027 = (() => {
+  const SEEN_STORAGE_KEY = 'dfy_new_year_2027_seen';
   let impl = null;
   let loadPromise = null;
   let inviteAttempted = false;
   let launching = false;
+
+  function hasSeenLocally() {
+    try {
+      return window.localStorage?.getItem(SEEN_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function markSeenLocally() {
+    try {
+      window.localStorage?.setItem(SEEN_STORAGE_KEY, '1');
+    } catch {
+      // Ignore storage access errors in restricted browsing modes.
+    }
+  }
 
   function loadStylesheet(href) {
     return new Promise((resolve, reject) => {
@@ -148,6 +165,11 @@ window.NewYear2027 = (() => {
 
   async function invite() {
     if (inviteAttempted || launching || impl?.isRunning?.() || document.hidden) return;
+    if (hasSeenLocally()) {
+      inviteAttempted = true;
+      if (state.status) state.status.new_year_2027 = false;
+      return;
+    }
     inviteAttempted = true;
     try {
       const result = await api('/api/new-year/claim', {
@@ -156,6 +178,7 @@ window.NewYear2027 = (() => {
       });
       if (state.status) state.status.new_year_2027 = false;
       if (!result.claimed || launching || impl?.isRunning?.()) return;
+      markSeenLocally();
       const mod = await ensureLoaded();
       mod.showInvite();
     } catch {
